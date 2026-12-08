@@ -1625,3 +1625,14 @@ from 1.3M errors to 0. Bytes identical. `tests/bench/results/call_profile.txt`.
 one large gap: the panel gate. With the panel forced live, subpel_pan is 73% smaller, shake 21%, fence_pan 7% (30–60
 frame clips): the panel starts asleep and probes every 8th frame, so on short motion clips it wakes late. Next
 compression item ahead of header coding. Results in RESULTS.md "Tuning matrix, first run".
+
+## 57. Panel gate start after a keyframe (in progress)
+
+Trace (subpel_pan): the panel saves 96–99% of every frame once live (t-2 is an exact 1-px shift), but it starts asleep and
+the first dry-run probe is frame 8, so frames 1–9 cost ~100× a live frame. Variants (switch `MREF_START`):
+1 = probe every frame for the first MREF_EARLY frames; 2 = start live, sleep after MREF_PATIENCE judged frames that do
+not pay. On the 10 tuning clips + 24 stress clips: start-live recovers all of the forced-live gain on startup-bound clips
+(subpel_pan −73.1%, fence_pan −7.4%, rotate −3.4%, parallax3 −3.1%, zoom −2.5%), but costs +0.07…+0.11% on bbb / clip /
+scroll, suspected cause: sleeping after the live start counts as a failed wake and backs off later probes. Testing
+start-live without that backoff (MREF_NOINITFAIL) and with probes every 4th frame (shake: forced live −21%), on the
+tuning set, the stress set, a real held-out set and a form-factor set (`tests/bench/scripts/make_heldout.sh`).

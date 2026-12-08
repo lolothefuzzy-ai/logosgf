@@ -9,7 +9,8 @@ tests/bench/
   dashboard.html        interactive view of every results table (offline, one file: scripts/dashboard.py)
   charts/q*_*.png|svg   question-driven panel (scripts/panel.py): one chart per question, see RESULTS.md
   charts/*.png|svg      reference heatmaps and stress charts (scripts/plot.py)
-  versions/             the saved source of each iteration (logos_pack.c v0.6 .. v0.10-dev)
+  VERSIONS.md           version history: what each saved source is, and whether it is in use, an anchor or research
+  versions/             the saved source of each iteration (v0.6 .. v10sk2)
   scripts/
     lp_mx.c             links any iteration (shared API only): encode timed once, decode best of 2 timed passes after a
                         verifying pass (memcmp), peak-RSS growth of encoder and of decoder (decoder in a forked child)
@@ -19,6 +20,8 @@ tests/bench/
                         clip, a canary job before every clip block (drift check)
     campaign.sh         the timing campaign: 1-thread matrix, thread tiers, sizing sweeps, slow codecs
     bytes_phase.py      size-only runs on parallel lanes (sizes are deterministic; its times are never used)
+    make_heldout.sh     held-out set: new real clips (Xiph 4:4:4, unseen capture frames) + 9 form factors (portrait,
+                        ultrawide, 4:3, VGA, square, non-tile-aligned sizes)
     gen_stress.py       24 synthetic stress clips, each isolating one mechanism (manifest.csv says what it attacks)
     jobs_*.txt          job lists (L = logos_pack configuration, C = reference codec)
     collect.py          raw logs -> results/*.csv
