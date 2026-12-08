@@ -14,14 +14,15 @@ Bitstream 10 is unreleased, so versions after v0.10 changed the format without a
 
 | tag | status | what |
 |---|---|---|
-| `src/logos_pack.c` | **IN USE** | v10sk2 + gate-start switch `MREF_START` (default 0 = v10sk2 behaviour, bytes identical). Under test: start the panel live after a keyframe (spec §57, in progress) |
-| v10sk2 | **IN USE** (last snapshot) | v10sk + panel slots not zeroed at allocation, value-map remap only of readable buffers (memcheck clean). Spec §56 |
+| `src/logos_pack.c` | **IN USE** | = v10sk3 (+ analysis-only `LP_IBCPROBE`, off by default) |
+| v10sk3 | **IN USE** (last snapshot) | panel gate starts live after a keyframe, no probe backoff for that start, probes every 4th frame. Spec §57 |
 
 ## Main line (newest first)
 
 | tag | bitstream | status | what it added | spec |
 |---|---|---|---|---|
-| v10sk2 | 10 | IN USE | see above | §56 |
+| v10sk3 | 10 | IN USE | see above | §57 |
+| v10sk2 | 10 | LINEAGE | panel slots not zeroed at allocation, value-map remap only of readable buffers (memcheck clean) | §56 |
 | v10sk | 10 | LINEAGE | skip map coded: L/U/previous-frame contexts, 6-bit probability address per context, binary rANS | §52 |
 | v10mref5 | 10 | LINEAGE | gate depth fix + code audit (−373 lines; all removed code is in v10mr4_preaudit) | §49–50 |
 | v10mref4 | 10 | LINEAGE | coupled decode-cost gate (decayed sums, cache-sim-fitted cost model) | §49 |
@@ -52,7 +53,7 @@ Bitstream 10 is unreleased, so versions after v0.10 changed the format without a
 | v10mrprobe | LP_MRPROBE multi-reference study: best match in t-2..t-32 per tile, ref-index cost, bi-prediction, cheap ref selection | led to the panel design (v10mref) | `results/multiref_probe.txt` |
 | v10gate | phase-correlation gate at 3 quiet frames | rejected: −2.75% lost on mc3; 6 shipped (v10gate6) | spec §48 |
 | v10hc | v0.10-dev with the hill-climb refinement of phase-correlation peaks | replaced by the exhaustive window (v10dev) | `README.md`, sweeps |
-| gate variants (scratchpad, not saved yet) | panel gate start: probe densely (MREF_START 1), start live (2), no probe backoff for the start (MREF_NOINITFAIL), probe every 4th frame | in test (spec §57) | `results/gate_*` (pending) |
+| gate-start variants (not saved; the code is in v10sk3 behind MREF_START / MREF_NOINITFAIL / MREF_PROBE, except dense early probing) | dense probing after a keyframe (MREF_START 1, MREF_EARLY 8/16), start live without the backoff fix | start live + no backoff + probe 3 shipped; dense probing rejected | `results/gate_start*.{txt,csv}` |
 
 Analysis switches still in the live source (off by default, produce no bitstream change): `LP_PTPROBE` (8×8 partition
 probe), `LP_DUMP` (entropy-context dumps), `LP_HDUMP` (header and skip-map dumps), `MREF_FORCE` (panel always live,

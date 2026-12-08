@@ -1626,13 +1626,34 @@ one large gap: the panel gate. With the panel forced live, subpel_pan is 73% sma
 frame clips): the panel starts asleep and probes every 8th frame, so on short motion clips it wakes late. Next
 compression item ahead of header coding. Results in RESULTS.md "Tuning matrix, first run".
 
-## 57. Panel gate start after a keyframe (in progress)
+## 57. Panel gate start after a keyframe (v10sk3)
 
-Trace (subpel_pan): the panel saves 96–99% of every frame once live (t-2 is an exact 1-px shift), but it starts asleep and
-the first dry-run probe is frame 8, so frames 1–9 cost ~100× a live frame. Variants (switch `MREF_START`):
-1 = probe every frame for the first MREF_EARLY frames; 2 = start live, sleep after MREF_PATIENCE judged frames that do
-not pay. On the 10 tuning clips + 24 stress clips: start-live recovers all of the forced-live gain on startup-bound clips
-(subpel_pan −73.1%, fence_pan −7.4%, rotate −3.4%, parallax3 −3.1%, zoom −2.5%), but costs +0.07…+0.11% on bbb / clip /
-scroll, suspected cause: sleeping after the live start counts as a failed wake and backs off later probes. Testing
-start-live without that backoff (MREF_NOINITFAIL) and with probes every 4th frame (shake: forced live −21%), on the
-tuning set, the stress set, a real held-out set and a form-factor set (`tests/bench/scripts/make_heldout.sh`).
+Trace (subpel_pan): the panel saves 96–99% of every frame once live (t-2 is an exact 1-px shift), but it started asleep
+with the first dry-run probe at frame 8, so frames 1–9 cost ~100× a live frame.
+
+**Built:** after a keyframe the panel starts live (MREF_START 2) and sleeps after MREF_PATIENCE judged frames that do
+not pay; sleeping after that start is not counted as a failed wake (no probe backoff, MREF_NOINITFAIL); a sleeping
+panel is probed every 4th frame instead of every 8th (MREF_PROBE 3).
+
+**Measured** (66 clips incl. 5 real held-out clips and 9 form factors; 330 + 636 verified cells): subpel_pan −73.1%,
+shake −9.9%, fence_pan −7.4%, rotate −3.4%, parallax3 −3.1%, zoom −2.5%; tuning clips −0.13% (worst bbb +0.065%); real
+held-out and form factors within 0.25%, never larger. The startup loss was the whole effect on short motion clips; on
+real footage the old gate was already near the forced-live bound. Cost: encode +3%; decode +0.5% on game content,
++3.8% on a 30-frame UI clip (cache-sim). Rejected: probing densely after a keyframe (recovers 75% of the startup loss at
+encode cost only, but start-live recovers all of it). Remaining gap to forced-live: shake (bursty motion), mc3 −1.8%:
+the gate trades those for decode time by design. `tests/bench/results/gate_start.txt`.
+
+## 58. Intra block copy and 8×8 split, measured on today's codec (LP_IBCPROBE)
+
+Exact copies from the already coded part of the same frame, per coded tile, against the encoder's cost of the tile's
+chosen coding (`tests/bench/results/ibc_probe.txt`, 28 clips). Share of whole-clip bytes (120 frames ≈ a keyframe every
+2 s at 60 fps): text_scroll IBC16 32% + exact 8×8 quarters 21%; desktop_idle 10.6% + 24.7%; mc3 1.6% + 1.4%; UI form
+factors and hui 0.3–0.7% + 1.4–2.4%; games ≤ 0.4%; camera 0. The §25 figure (−20.5%) was one mc3 keyframe; today's
+mc3 keyframe: 13.1% whole tiles, 21.9% with quarters.
+
+**Decision: one mechanism for both items.** A split tile = four 8×8 quarters, each with its own prediction source
+(vector into t-1, a panel frame, or the current frame = IBC), and one 16×16 residual through the existing payload
+coder. Whole-tile IBC = the copy-only case. Free header values: 0x9_, 0xB_, 0xF_ (kinds 1/3/7 with the cc bit).
+In-frame vectors need ±8191 px (4K/v2): 28 bits. Build order: whole-tile IBC (text/desktop gains, decode = memcpy),
+then the split (UI quarters + sc/mc3 motion partitions, spec §51). Positioning (archive and datasets first, real-time
+capture second; target content = pristine synthetic RGB) makes both worth more than on camera footage, where they are 0.

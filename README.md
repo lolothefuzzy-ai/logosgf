@@ -2,7 +2,7 @@
 
 **Status:** research codec. This repository holds the documentation only for now; the source (C, CMake) follows
 once testing is complete. Paths such as `src/`, `include/`, `tests/` and `build/` refer to the source tree. The format is not frozen: bitstream 10 still changes without a version bump until release. Current
-source = v10sk2 ([version history](docs/bench/VERSIONS.md): what is in use, what is a benchmark anchor, what is archived
+source = v10sk3 ([version history](docs/bench/VERSIONS.md): what is in use, what is a benchmark anchor, what is archived
 research). Open items before release: [PREFLIGHT.md](docs/PREFLIGHT.md).
 
 Header-shaped tile packages for lossless video. The tile header byte chooses the residual operator

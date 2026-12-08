@@ -1,0 +1,24 @@
+# panel gate start after a keyframe (v10sk2 -> v10sk3). 66 clips: 10 tuning + 4 value-mapped (tuned), 24 stress, 5 real held-out
+# (Xiph park_joy / old_town_cross / in_to_tree, frames 120-239 of hgame / hui), 9 form factors (make_heldout.sh). <=120 frames,
+# h17, 1 slice, x86-64-v3 build. 330 cells (m4) + 6-variant runs m1-m3 (636 cells); every cell a verified round trip.
+## trace (subpel_pan): once live the panel saves 96-99% of each frame (t-2 = exact 1 px shift); asleep at start, first probe frame 8
+## -> frames 1-9 cost ~100x a live frame.
+## geometric-mean size vs v10sk2:      tuned    held-out(all 47)   notes
+## start live (MREF_START 2)           -0.083   -3.93              sprites +0.45, scroll/bbb/clip +0.07..0.11: sleep after start counted as failed wake
+## + no backoff for the start          -0.099   -3.96              sprites -0.53
+## + probe every 4th frame (SHIPPED)   -0.127   -4.22              shake -9.9; worst clip bbb +0.065
+## panel always live (reference)       -0.539   -4.58              shake -21.2, mc3 -1.8 (decode cost not paid)
+## earlier variants (m1-m3): probe densely for 8/16 frames after a key: -0.03 tuned / -3.8 stress; real held-out and form factors:
+##   every variant within 0.25% (start live -0.05% mean, never larger); forced live -0.11..-0.14%.
+## per clip, shipped setting: subpel_pan -73.1  fence_pan -7.4  shake -9.9  rotate -3.4  parallax3 -3.1  zoom -2.5  checker_dither -1.5
+##   odd_size -1.3  pan -1.0  grain_static -0.8  sprites -0.5  mc3 -0.25  vga_cam -0.24; worst bbb +0.065, scroll +0.014
+## cost: encode +3% (contended lanes, sum of encode times); decode by cache-sim est. cycles (Ir+10*L1miss+100*LLmiss), 30 frames:
+##   hgame_late +0.46%, portrait_ui +3.8% (live start frames are a large share of 30 frames; less on longer clips)
+## new defaults: MREF_START 2, MREF_NOINITFAIL 1, MREF_PROBE 3 (was 7). Bytes = tested variant (5 clips), -Werror build + tests pass.
+hgame_late_1920x1080.base decode_est_cycles 13557253496 enc 18756064600
+hgame_late_1920x1080._DMREF_NOINITFAIL_1_DMREF_START_2 decode_est_cycles 13619564037 enc 18897376451
+hgame_late_1920x1080._DMREF_NOINITFAIL_1_DMREF_PROBE_3_DMREF_START_2 decode_est_cycles 13620226561 enc 19265954815
+portrait_ui_608x1080.base decode_est_cycles 667342950 enc 1203785495
+portrait_ui_608x1080._DMREF_NOINITFAIL_1_DMREF_START_2 decode_est_cycles 692778919 enc 1204263521
+portrait_ui_608x1080._DMREF_NOINITFAIL_1_DMREF_PROBE_3_DMREF_START_2 decode_est_cycles 692789717 enc 1205438156
+csgo.base decode_est_cycles 66221544936 enc 155729439985
