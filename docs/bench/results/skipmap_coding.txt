@@ -1,0 +1,24 @@
+# skip map coding (v10sk vs v10mr5). Study: LP_HDUMP skip-map dump, 60 frames h17 S1, 10 clips + 24 stress; tools/skm_an*.py
+## model study (% of raw 1-bit map, P frames)
+#              order0  runs  xor-runs  ctx L,U,prev static  adaptive  nibble-rANS     ctx L,U only   L,U,UL,UR
+# clip          34.8   25.4   28.3       14.8              14.6      21.2            22.1          21.8
+# pan           71.1   26.6   13.6       11.0              10.5      11.6            19.8          18.3
+# scroll        58.6   31.0   29.0       17.3              17.1      24.1            25.9          24.9
+# hui           27.5   19.6   26.2       16.5              16.3      20.0            17.2          17.4
+# sc            29.3    8.5    1.4        1.8               1.2       1.5             7.2           6.6
+# => context left/above/previous-frame bit, one 6-bit probability address per context per frame ~= adaptive coding
+## format: mode byte 0 raw | 1 coded, ctx L/U/prev | 2 coded, prev taken as 0 (batch encoding) | 3 nothing skipped;
+##   coded = 8 x 6-bit addresses into a fixed 64-entry log-odds table of 12-bit probabilities (6 B) + u32 length + binary rANS.
+##   Encoder picks raw when smaller. Batch decode: the header scan decodes all maps in order (context chain) before the workers.
+## size, 120 frames h17 S1, all PASS
+bbb    -0.635%   clip -1.827%   csgo -0.046%   ducks -0.030%   hgame -0.505%
+hui    -1.916%   mc3  -0.794%   pan  -2.546%   sc    -0.103%   scroll -1.713%
+## stress (all frames, h17, 4 slices 4 threads), all PASS, none larger:
+text_scroll -15.57%  desktop_idle -15.56%  static -2.04%  sprites -1.07%  cuts_abab -0.84%  odd_size -0.78%  checker_dither -0.67%
+shake -0.43%  int_pan_large -0.37%  parallax3 -0.28%  subpel_pan -0.20%  two_fast_layers -0.20%  fence_pan -0.19%  others -0.1..0%  tiny 0%
+## decode cost
+callgrind (40f, est. cycles): hui/clip/scroll +0.6..0.7% (first version). Decode loop reworked (no modulo, left bit in a
+  register): skm_read 9.29M -> 7.45M Ir on hui 20f (46 Ir/tile, 0.97% of decode). Wall clock hui best-of-7 mean (24 runs,
+  interleaved): 209.8 -> 208.0 fps (-0.9%); single-run medians swing +-10% on this machine.
+## tests: test_batch now also runs with panel -1 (with the default panel on it had been testing serial coding only);
+## batch encode/decode panel-off 4T round trips PASS (hui, mc3, pan).

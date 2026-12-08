@@ -1,0 +1,18 @@
+# entropy-context probe (12 frames, frame 0 excluded, per-frame static entropy + 97 bits per used context per frame; debug dump LP_DUMP)
+ducks: MSB 1.20 MB/f  LSB raw 0.42 MB/f  (LSB share 26%)
+   ctx T  : MSB -0.37%  -> payload -0.28%
+   ctx B  : MSB -0.09%  -> payload -0.06%
+   ctx TB : MSB +0.08%  -> payload +0.06%
+   top LSB bit adaptive: by sym -0.32%   by ctx+sym -0.40% of payload (raw top bits 14.5% of payload bits)
+csgo: MSB 2.30 MB/f  LSB raw 0.51 MB/f  (LSB share 18%)
+   ctx T  : MSB -0.65%  -> payload -0.53%
+   ctx B  : MSB -0.55%  -> payload -0.45%
+   ctx TB : MSB -0.67%  -> payload -0.55%
+   top LSB bit adaptive: by sym -0.52%   by ctx+sym -0.78% of payload (raw top bits 10.2% of payload bits)
+sc: MSB 0.57 MB/f  LSB raw 0.07 MB/f  (LSB share 11%)
+   ctx T  : payload -0.51%   ctx B: -0.42%   ctx TB: -0.00%   top LSB bit adaptive: by sym -0.23%  by ctx+sym -0.33%
+mc3: MSB 0.16 MB/f  LSB raw 0.03 MB/f  (LSB share 17%)
+   ctx T  : payload +0.07%   ctx B: -0.01%   ctx TB: +1.72%   top LSB bit adaptive: by sym -0.32%  by ctx+sym -0.53%
+hui: MSB 0.01 MB/f (tiny payload: table cost dominates)
+   ctx T  : payload +7.36%   ctx B: +11.59%  ctx TB: +28.43%  top LSB bit adaptive: by sym -0.45%  by ctx+sym -1.71%
+# T = previous-frame tile heat (4 quantile buckets + not coded), B = adjacent-tile edge heat for tile-border pixels

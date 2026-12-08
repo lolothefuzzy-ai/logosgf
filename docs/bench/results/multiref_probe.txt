@@ -1,0 +1,121 @@
+# LP_MRPROBE (debug build): per tile, best quarter-pel match in frames t-2..t-8 vs the chosen t-1 coding. 120 frames, h17 S1 1T.
+# gain0 = ref index free (upper bound); gain1 = +1 byte per tile for the index. base_bytes = encoder cost estimate (actual: sc 52155624, mc3 13231999).
+# x264 veryslow qp0 same 120 frames: sc 49375358 (ref=1: 52133678), mc3 13305756 (ref=1: 14896006)
+## sc
+MRPROBE tiles 402672 base_bytes 52942478
+MRPROBE dist 2 win0 114331 gain0 708621 win1 93952 gain1 604639
+MRPROBE dist 3 win0 101012 gain0 771146 win1 82494 gain1 679565
+MRPROBE dist 4 win0 91102 gain0 639141 win1 74044 gain1 556659
+MRPROBE dist 5 win0 85140 gain0 613281 win1 69360 gain1 536244
+MRPROBE dist 6 win0 78399 gain0 443810 win1 63368 gain1 373059
+MRPROBE dist 7 win0 74047 gain0 552580 win1 60601 gain1 485401
+MRPROBE dist 8 win0 68314 gain0 387535 win1 55222 gain1 325860
+MRPROBE any win0 206436 gain0 1648547 win1 181141 gain1 1454631
+## mc3
+MRPROBE tiles 128097 base_bytes 12327861
+MRPROBE dist 2 win0 15865 gain0 158839 win1 13793 gain1 144020
+MRPROBE dist 3 win0 11530 gain0 126478 win1 10091 gain1 115671
+MRPROBE dist 4 win0 10739 gain0 154604 win1 9529 gain1 144482
+MRPROBE dist 5 win0 8190 gain0 109887 win1 7167 gain1 102220
+MRPROBE dist 6 win0 7113 gain0 100117 win1 6195 gain1 93476
+MRPROBE dist 7 win0 6483 gain0 89589 win1 5656 gain1 83526
+MRPROBE dist 8 win0 6003 gain0 85555 win1 5289 gain1 79909
+MRPROBE any win0 25660 gain0 348314 win1 22860 gain1 324063
+## x264 ablation
+sc base 49375358
+sc ref1 52133678
+sc bf0 49375358
+sc partnone 50757700
+sc fullpel 51930430
+sc cavlc 59242098
+sc ourset 52885929
+sc ourset_fp 55351943
+mc3 base 13305756
+mc3 ref1 14896006
+mc3 bf0 13305756
+mc3 partnone 14605239
+mc3 fullpel 14790189
+mc3 cavlc 15349697
+mc3 ourset 16357459
+mc3 ourset_fp 17758419
+
+## run 2: panels 2..32 + paths (log2N bits column = index cost per alt tile; bi = 2nd vector 3B + 1B idx; bi_t1+t2 = 3B)
+### sc
+MRPROBE tiles 402672 base_bytes 52942478
+MRPROBE panel  2  free: win 114331 gain 708621 | log2N bits: win 111673 gain 694486 | +1B: win 93952 gain 604639
+MRPROBE panel  4  free: win 173455 gain 1253526 | log2N bits: win 166930 gain 1210956 | +1B: win 147539 gain 1093020
+MRPROBE panel  8  free: win 206436 gain 1648547 | log2N bits: win 196920 gain 1572860 | +1B: win 181141 gain 1454631
+MRPROBE panel 16  free: win 225014 gain 1904689 | log2N bits: win 213528 gain 1795007 | +1B: win 201634 gain 1691166
+MRPROBE panel 32  free: win 234250 gain 2076586 | log2N bits: win 221003 gain 1934225 | +1B: win 212679 gain 1852872
+MRPROBE path longterm_f0   win 16493 gain 53726
+MRPROBE path bi_t1+best32  win 84860 gain 675482
+MRPROBE path bi_t1+t2      win 57266 gain 373567
+MRPROBE path all_paths     win 224128 gain 1936714
+MRPROBE dist_gain(+1B) 2:604639 3:679565 4:556659 5:536244 6:373059 7:485401 8:325860 9:331492 10:293132 11:285195 12:280909 13:273749 14:253506 15:253230 16:259728 17:245608 18:235650 19:226844 20:206925 21:190626 22:182752 23:164394 24:169468 25:164654 26:164356 27:161112 28:157706 29:152835 30:136932 31:125573 32:115096
+### mc3
+MRPROBE tiles 128097 base_bytes 12327861
+MRPROBE panel  2  free: win 15865 gain 158839 | log2N bits: win 15606 gain 156871 | +1B: win 13793 gain 144020
+MRPROBE panel  4  free: win 22742 gain 291576 | log2N bits: win 22068 gain 285971 | +1B: win 20142 gain 270144
+MRPROBE panel  8  free: win 25660 gain 348314 | log2N bits: win 24586 gain 338887 | +1B: win 22860 gain 324063
+MRPROBE panel 16  free: win 27434 gain 414553 | log2N bits: win 25966 gain 401204 | +1B: win 24578 gain 388570
+MRPROBE panel 32  free: win 28685 gain 483819 | log2N bits: win 26825 gain 466471 | +1B: win 25795 gain 456603
+MRPROBE path longterm_f0   win 3397 gain 83079
+MRPROBE path bi_t1+best32  win 16631 gain 168365
+MRPROBE path bi_t1+t2      win 13168 gain 126358
+MRPROBE path all_paths     win 30036 gain 507637
+MRPROBE dist_gain(+1B) 2:144020 3:115671 4:144482 5:102220 6:93476 7:83526 8:79909 9:73542 10:72883 11:84509 12:109753 13:104617 14:80425 15:66465 16:63624 17:57461 18:55511 19:56069 20:52203 21:47617 22:46670 23:50173 24:60692 25:80295 26:78905 27:65061 28:35678 29:30038 30:23013 31:29656 32:29176
+
+## run 3: cheap ref selection (integer SAD at 4 scaled candidates, full search on top M only)
+### sc
+MRPROBE panel  2  free: win 114331 gain 708621 | log2N bits: win 111673 gain 694486 | +1B: win 93952 gain 604639
+MRPROBE panel  4  free: win 173455 gain 1253526 | log2N bits: win 166930 gain 1210956 | +1B: win 147539 gain 1093020
+MRPROBE panel  8  free: win 206436 gain 1648547 | log2N bits: win 196920 gain 1572860 | +1B: win 181141 gain 1454631
+MRPROBE panel 16  free: win 225014 gain 1904689 | log2N bits: win 213528 gain 1795007 | +1B: win 201634 gain 1691166
+MRPROBE panel 32  free: win 234250 gain 2076586 | log2N bits: win 221003 gain 1934225 | +1B: win 212679 gain 1852872
+MRPROBE select panel  2 (log2N bits)  top1 gain 694486 | top2 gain 694486 | top3 gain 694486
+MRPROBE select panel  4 (log2N bits)  top1 gain 1007217 | top2 gain 1153902 | top3 gain 1210956
+MRPROBE select panel  8 (log2N bits)  top1 gain 1268446 | top2 gain 1415209 | top3 gain 1470004
+MRPROBE select panel 16 (log2N bits)  top1 gain 1352577 | top2 gain 1501657 | top3 gain 1561547
+MRPROBE select panel 32 (log2N bits)  top1 gain 1402197 | top2 gain 1552369 | top3 gain 1613777
+### mc3
+MRPROBE panel  2  free: win 15865 gain 158839 | log2N bits: win 15606 gain 156871 | +1B: win 13793 gain 144020
+MRPROBE panel  4  free: win 22742 gain 291576 | log2N bits: win 22068 gain 285971 | +1B: win 20142 gain 270144
+MRPROBE panel  8  free: win 25660 gain 348314 | log2N bits: win 24586 gain 338887 | +1B: win 22860 gain 324063
+MRPROBE panel 16  free: win 27434 gain 414553 | log2N bits: win 25966 gain 401204 | +1B: win 24578 gain 388570
+MRPROBE panel 32  free: win 28685 gain 483819 | log2N bits: win 26825 gain 466471 | +1B: win 25795 gain 456603
+MRPROBE select panel  2 (log2N bits)  top1 gain 156871 | top2 gain 156871 | top3 gain 156871
+MRPROBE select panel  4 (log2N bits)  top1 gain 240539 | top2 gain 267095 | top3 gain 285971
+MRPROBE select panel  8 (log2N bits)  top1 gain 276893 | top2 gain 301709 | top3 gain 320266
+MRPROBE select panel 16 (log2N bits)  top1 gain 327502 | top2 gain 351213 | top3 gain 370164
+MRPROBE select panel 32 (log2N bits)  top1 gain 376377 | top2 gain 402353 | top3 gain 420085
+### sc
+MRPROBE select panel 16 (log2N bits)  top1 gain 1352577 | top2 gain 1501657 | top3 gain 1561547
+MRPROBE select panel 32 (log2N bits)  top1 gain 1402197 | top2 gain 1552369 | top3 gain 1613777
+MRPROBE study panel 16: full 1795007 | A top3+neighbours 1614457 | frameSAD top3 1333079 | prev-oracle top3 1018304 | prev-oracle top3+t-2 1267273 | oracle top3 1406824 | oracle top5 1574790
+MRPROBE study panel 32: full 1934225 | A top3+neighbours 1677701 | frameSAD top3 1330754 | prev-oracle top3 1018267 | prev-oracle top3+t-2 1263243 | oracle top3 1412624 | oracle top5 1591234
+MRPROBE neighbour: left tile also multi-ref 154488 of 221003 alt tiles, same ref 24390 (15.8%); distinct winning refs per frame 27.1
+### mc3
+MRPROBE select panel 16 (log2N bits)  top1 gain 327502 | top2 gain 351213 | top3 gain 370164
+MRPROBE select panel 32 (log2N bits)  top1 gain 376377 | top2 gain 402353 | top3 gain 420085
+MRPROBE study panel 16: full 401204 | A top3+neighbours 378504 | frameSAD top3 266375 | prev-oracle top3 233154 | prev-oracle top3+t-2 305628 | oracle top3 362999 | oracle top5 389614
+MRPROBE study panel 32: full 466471 | A top3+neighbours 429661 | frameSAD top3 266432 | prev-oracle top3 224401 | prev-oracle top3+t-2 297799 | oracle top3 400333 | oracle top5 440437
+MRPROBE neighbour: left tile also multi-ref 9619 of 26825 alt tiles, same ref 5007 (52.1%); distinct winning refs per frame 16.8
+### sc (bucket study)
+MRPROBE bucket panel 16: pairs 144299 | delta 0:18.8% 1:17.6% 2:13.0% 3-4:18.2% 5-8:20.7% 9-16:11.7% 17+:0.0% | soft hit 23.3% | win+-1 44.3% | win+-2 58.3%
+MRPROBE bucket panel 16 gain kept: full 1795007 | top3 1561547 | top3+nb 1665015 | top3+nb+-1 1697991 | top1+nb+-2 1668455
+MRPROBE bucket panel 32: pairs 154488 | delta 0:15.8% 1:13.9% 2:10.1% 3-4:14.2% 5-8:16.9% 9-16:18.2% 17+:10.9% | soft hit 19.4% | win+-1 36.5% | win+-2 48.0%
+MRPROBE bucket panel 32 gain kept: full 1934225 | top3 1613777 | top3+nb 1748991 | top3+nb+-1 1789478 | top1+nb+-2 1759678
+### mc3 (bucket study)
+MRPROBE bucket panel 16: pairs 9269 | delta 0:55.8% 1:15.8% 2:8.0% 3-4:8.1% 5-8:8.7% 9-16:3.6% 17+:0.0% | soft hit 61.1% | win+-1 76.7% | win+-2 83.4%
+MRPROBE bucket panel 16 gain kept: full 401204 | top3 370164 | top3+nb 382302 | top3+nb+-1 385115 | top1+nb+-2 370361
+MRPROBE bucket panel 32: pairs 9619 | delta 0:52.1% 1:14.5% 2:7.7% 3-4:7.4% 5-8:7.9% 9-16:5.5% 17+:4.9% | soft hit 57.5% | win+-1 72.1% | win+-2 78.8%
+MRPROBE bucket panel 32 gain kept: full 466471 | top3 420085 | top3+nb 436254 | top3+nb+-1 439580 | top1+nb+-2 424405
+
+== partition probe (LP_PTPROBE, panel off, 60 frames, h17 S1): 8x8 quarter-pel sub-vectors vs chosen 16x16 tile ==
+gain as share of stream, extra side per sub-vector 1B/2B/3B (raw header bytes)
+sc PT tiles 127076 base 19970387B | side 1B/vec: win 19565 gain 148563B | 2B: win 11271 gain 103895B | 3B: win 7277 gain 76724B
+mc3 PT tiles 69208 base 6978350B | side 1B/vec: win 24043 gain 297117B | 2B: win 18494 gain 233848B | 3B: win 14495 gain 184721B
+pan PT tiles 14226 base 1324934B | side 1B/vec: win 347 gain 2503B | 2B: win 213 gain 1684B | 3B: win 125 gain 1182B
+csgo PT tiles 399717 base 119511688B | side 1B/vec: win 147931 gain 1652834B | 2B: win 114667 gain 1261355B | 3B: win 89422 gain 956519B
+clip PT tiles 16851 base 2620357B | side 1B/vec: win 602 gain 5092B | 2B: win 395 gain 3622B | 3B: win 281 gain 2631B
+bbb PT tiles 53590 base 6902919B | side 1B/vec: win 13000 gain 142679B | 2B: win 9409 gain 109444B | 3B: win 6848 gain 85273B

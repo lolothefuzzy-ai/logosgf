@@ -1,0 +1,11 @@
+clip,enc_session_vs_campaign,dec_session_vs_campaign,bytes_equal
+bbb,1.091,1.08,yes
+clip,0.937,1.021,yes
+csgo,1.125,1.177,yes
+ducks,1.062,1.043,yes
+hgame,0.994,1.016,yes
+hui,0.95,1.027,yes
+mc3,1.103,1.082,yes
+pan,0.956,1.014,yes
+sc,1.107,1.142,yes
+scroll,0.963,1.031,yes

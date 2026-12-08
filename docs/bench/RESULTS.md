@@ -1,0 +1,299 @@
+# logos_pack benchmark results
+
+All numbers are measured on this machine:
+- 4-core Xeon VM at 2.1 GHz, ffmpeg 6.1.1, libaom 3.8.2;
+- every cell verified lossless (memcmp or md5).
+
+Method and reproduction: [README.md](README.md). Raw tables: `results/*.csv`. Charts: `charts/*.png` (and `.svg`).
+
+Interactive: `dashboard.html` (Overview, Compare any two configurations, Frontier per clip, Versions, Stress,
+Reliability; hover for values, table view, light/dark). Chart panel, one question each:
+
+| question | chart |
+|---|---|
+| Are we winning on balance (speed and size together)? | `charts/q1_quadrant` |
+| Win or loss per clip against the best of 16 codecs | `charts/q2_size_vs_best` |
+| What is the speed/size frontier on each clip? | `charts/q3_frontier_encode`, `q3_frontier_decode` |
+| What did each iteration buy, and what did it cost the decoder? | `charts/q4_versions` |
+| Which feature buys what ratio, at what encode time? | `charts/q5_waterfall` |
+| Can the timings be trusted? | `charts/q6_reliability` (+ `results/interference.csv`) |
+| Does it scale with threads? | `charts/q7_threads` |
+| Where does extra effort stop paying? | `charts/q8_sweeps` |
+| Is every codec actually lossless? | `charts/q9_lossless_status` |
+
+## Since v0.10: current source v10sk (bitstream 10, unreleased; spec §49–55)
+
+Field and stress tables further down are still v0.10 / v0.10-dev numbers; re-run once the format is frozen.
+
+| step | what | measured (120 frames, h17, 1 slice; size vs previous step) | results file |
+|---|---|---|---|
+| v10mr4 | multi-reference panel t-2..t-17 + coupled decode-cost gate | sc −3.10%, pan −1.80%, clip −1.21%, csgo −0.83%, mc3 −0.11%, scroll −0.10%; decode flat (noise) | `multiref_probe.txt`, `timing_v10mr4.txt` |
+| v10mr5 | gate depth fix (judge a live panel only once it holds the deepest winning frame) | scroll −1.12%, mc3 −0.38%, bbb −0.02%; decode 0.998× / 1.005× (cache-sim) | `code_audit.txt` |
+| audit | dead / reasonless code removed (−373 lines, −11%), batch path tested with panel off | bytes identical | `code_audit.txt` |
+| v10sk | skip map coded: 3 contexts (left, above, previous frame), 6-bit address per context into a fixed probability table, binary rANS | pan −2.55%, hui −1.92%, clip −1.83%, scroll −1.71%, mc3 −0.79%, bbb −0.64%, hgame −0.51%, sc −0.10%; stress text_scroll / desktop_idle −15.6%; decode +0.6% (cache-sim) | `skipmap_coding.txt` |
+| v10sk2 | call/tail-call check: no recursion, call overhead < 0.3%; panel slots no longer zeroed at allocation; value-map remap only of readable buffers | bytes identical; ~1–1.5 ms less per decoder open; memcheck 1.3M errors → 0 | `call_profile.txt` |
+
+Studies (not built): sc gap to x264 decomposed (`sc_gap.txt`: 8×8 partitions with own reference 2.4% of x264's
+2.36% lead); tile-header entropy coding (`header_entropy.txt`: headers −50% with no lookahead, ~0.4–1.5% of file).
+
+Robustness this round: new tests `test_far_ref` (long-distance reference, exposed the gate bug), `test_batch` and
+`test_integrity` with panel −1; a CRC-valid mutation fuzz (3000 frames, panel on/off, ASan + UBSan) found nothing.
+
+### Tuning matrix, first run (v10sk, `scripts/tune_matrix.py`, `results/tune_*.csv`)
+
+24 variants × 38 clips (10 tuning clips + 4 value-mapped variants = "tuned"; 24 synthetic stress clips = "held-out"),
+≤ 120 frames, h17, 1 slice; 912 cells, all verified lossless. Geometric-mean size change vs shipped settings
+(negative = smaller):
+
+| variant | tuned | held-out | all |
+|---|---|---|---|
+| panel_off | +0.961% | +6.798% | +4.610% |
+| panel_8 | +0.040% | -0.024% | -0.000% |
+| panel_32 | +0.124% | +0.095% | +0.106% |
+| lambda_05 | -0.160% | -0.072% | -0.104% |
+| lambda_2 | +0.313% | +0.043% | +0.143% |
+| decay_075 | -0.044% | +0.000% | -0.016% |
+| decay_094 | +0.116% | +0.000% | +0.043% |
+| ramp_2 | +0.000% | +0.000% | +0.000% |
+| ramp_8 | +0.000% | -0.000% | -0.000% |
+| patience_2 | +0.064% | +0.000% | +0.024% |
+| patience_8 | -0.089% | -0.000% | -0.033% |
+| wake_200 | +0.029% | +0.000% | +0.011% |
+| wake_500 | +0.000% | +0.000% | +0.000% |
+| force_live | -0.539% | -7.089% | -4.727% |
+| top_2 | +0.091% | +0.087% | +0.088% |
+| top_5 | -0.030% | -0.106% | -0.078% |
+| eval_1 | +0.096% | +0.052% | +0.068% |
+| eval_3 | -0.014% | -0.021% | -0.018% |
+| bar_12 | +0.607% | +0.172% | +0.332% |
+| pcgate_3 | +0.253% | +0.058% | +0.130% |
+| pcgate_12 | -0.027% | -0.088% | -0.066% |
+| qfilt_bil | +0.193% | +0.527% | +0.404% |
+| qfilt_bic | +0.428% | +0.126% | +0.237% |
+
+Findings:
+- **The gate loses big on short motion clips.** Panel forced live: subpel_pan −73.1%, shake −21.2%, fence_pan −7.4%
+  (30–60 frames). The panel starts asleep and the dry-run probe runs every 8th frame, so on short clips it wakes late or
+  not at all. Panel off: subpel_pan +183%, fence_pan +31.5%: the panel itself is the mechanism; the gate is the gap.
+  Next: wake on the first dry-run win from frame 1, or probe densely while the panel is young (decode cost to be
+  re-checked with the cache-sim model).
+- No OVERFIT flags: no knob step helps the tuning clips while hurting held-out ones.
+- Small consistent wins: MREF_LAMBDA 0.5 (−0.16% / −0.07%; weighs decode cost less: needs a decode-cost check),
+  MREF_TOP 5, MREF_EVAL 3, PC_GATE 12 (−0.03…−0.11%, encode cost not measured here).
+- Shipped settings confirmed: panel 16 (8: ±0.04%, 32: +0.1%), both quarter-pel filters (+0.2…+0.5% for one),
+  MREF_BAR 16 (12: +0.3%), MREF_RAMP / MREF_WAKE flat.
+- Held-out is synthetic only; real held-out clips are still needed.
+
+
+<!-- MATRIX -->
+## v0.10 against the field (isolated timing, 1 thread)
+
+`v0.10+h17+S1`: bitstream 10 (CRC-32C, value map with in-frame extension, phase-correlation gate 6, direct symbol table +
+16-bit rANS refill, quarter-pel motion with a per-tile bilinear/bicubic filter), history 2^17, 1 slice, 120 frames, best of 3,
+pinned to CPU 2 with nothing else running. Competitors: best of the 16 reference codecs on each clip by ratio (slow codecs'
+sizes from the bytes phase, their speed only timed on mc3 and pan). Every cell lossless.
+
+| clip | logos_pack v0.10 ratio | enc fps | dec fps | best other codec | its ratio | its enc / dec fps | ratio vs best |
+|---|---|---|---|---|---|---|---|
+| bbb | 41.544 | 19.6 | 113.6 | x264-veryslow | 38.619 | 3.23 / 48.5 | ✓ +7.6% |
+| clip | 130.141 | 75.4 | 289.6 | aom-lossless-c6 | 113.828 | — / — | ✓ +14.3% |
+| csgo | 2.758 | 2.6 | 17.9 | jxl-e7 | 2.576 | — / — | ✓ +7.1% |
+| ducks | 1.859 | 7.0 | 42.7 | vp9-lossless | 1.887 | 0.24 / 6.47 | ✕ -1.5% |
+| hgame | 56.138 | 21.2 | 99.4 | vp9-lossless | 37.176 | 1.0 / 39.55 | ✓ +51.0% |
+| hui | 133.565 | 82.1 | 343.5 | vp9-lossless | 115.533 | 2.63 / 129.59 | ✓ +15.6% |
+| mc3 | 56.416 | 24.5 | 105.4 | x264-veryslow | 56.097 | 4.71 / 64.83 | ✓ +0.6% |
+| pan | 179.128 | 55.0 | 407.8 | aom-lossless-c6 | 161.026 | 4.0 / 265.49 | ✓ +11.2% |
+| sc | 6.361 | 11.2 | 47.9 | x264-veryslow | 6.719 | 3.4 / 21.24 | ✕ -5.3% |
+| scroll | 125.665 | 53.1 | 245.9 | vp9-lossless | 112.023 | 2.12 / 120.24 | ✓ +12.2% |
+
+**8 wins of 10** (was 6 before this round: csgo and mc3 flipped). Losses: sc −5.3% to x264-veryslow (detailed texture;
+x264 has 6-tap sub-pel, multi-reference and partitions), ducks −1.5% to VP9 (natural camera noise). Where that rival
+was timed at 1 thread (8 clips), we encode 3.3–31× and decode 1.5–6.6× faster than it.
+
+### What this round changed (same session, against v0.10-dev re-timed alongside)
+
+| clip | size | encode speed | decode speed | 4 threads, auto slices: enc / dec |
+|---|---|---|---|---|
+| bbb | −6.75% | 0.64× | 1.29× | 1.20× / 3.23× |
+| csgo | −12.01% (value map + quarter-pel) | 0.59× | 1.34× | 1.62× / 3.47× |
+| sc | −3.16% | 0.82× | 1.42× | 1.99× / 3.88× |
+| mc3 | −1.94% | 0.75× | 1.05× | 1.18× / 2.24× |
+| ducks | −1.35% | 0.71× | 1.61× | 1.79× / 3.84× |
+| hgame | −0.19% | 0.84× | 1.26× | 1.66× / 2.89× |
+| pan | −0.09% | 0.72× | 1.08× | 1.05× / 1.34× |
+| clip / hui / scroll | −0.02 to −0.04% | 1.32× / 1.30× / 1.01× (gate) | 1.15× / 1.26× / 1.10× | 1.9× / 2.1× |
+
+- **Decode:** 1.05–1.61× faster. The direct slot→symbol table and the 16-bit refill each give 1.07–1.27×, together
+  1.15–1.51× (`results/decode_ab_lut_r16.txt`). Against v0.6 the decoder is back to ×0.69 (was ×0.52), see `q4_versions`.
+- **Encode:** quarter-pel search with both filters costs 16–41% on motion clips; the gate saves 0–32% on static ones.
+  `fast1` recovers only 3–17%: it does not touch the sub-pel search. A fast preset needs a single-filter search.
+- **Session drift:** the same v0.10-dev build ran 0.94–1.13× (encode) and 1.01–1.18× (decode) the campaign's speed in this
+  session (`results/v10_session_drift.csv`), so cross-session speed comparisons carry about ±15%. The table above compares
+  within one session only.
+
+### Measured this round (results/*.txt)
+
+| change | result | file |
+|---|---|---|
+| PC gate 3 → 6 quiet frames | mc3 +2.75% → 0.00%, bbb +1.0% → +0.04% vs always-on; keeps 22–51% encode saving on static clips | — (in-source comment) |
+| Preset sweep | fast1 ≤ 0.2% size except bbb +2.6%; fast2 +5–9% (rejected); history off +4–10% (rejected) | `bytes_presets` (raw) |
+| Symbol table + 16-bit refill | decode 1.15–1.51×, size −0.001…−0.008% | `decode_ab_lut_r16.txt` |
+| Quarter-pel, bilinear | bbb −6.6%, csgo −4.2%, sc −2.5%, mc3 −1.7%, ducks −1.3% | `qpel_ab.txt` |
+| + bicubic, chosen per tile | bbb −6.8%, csgo −4.5%, sc −3.2%, mc3 −1.9%, ducks −1.4% | `qpel_ab.txt` |
+| Entropy contexts (prev-frame heat, tile border, top low bit) | all < 1% even scored generously; would cost decode speed: rejected | `entropy_context_probe.txt` |
+| 8×8 motion partitions | 0.2–2.0% at honest header cost, encode +20–40%: rejected | `partition_probe.txt` |
+| Value-map extension instead of drop | 1-pixel overlay +4.29% → +0.05% | `smoke_overlay.txt`, `smoke_vmap_matrix.txt` |
+
+### Open flaws (measured, not fixed)
+
+- **Value map keeps unused ranks:** 12 one-frame values cost csgo +2.6% for the rest of the stream (a map never shrinks).
+- **Composite streams:** a 384×216 full-range webcam inset on csgo removes the whole value-map gain (one map per channel per
+  frame is the wrong scope). Bicubic-scaled game windows have no value lattice at all.
+- **Encode speed on motion content:** csgo 2.6 fps, ducks 7 fps at 1 thread. Realtime capture is out of reach; we are an
+  archive transcoder.
+<!-- /MATRIX -->
+
+## Stress suite: which mechanism breaks which codec
+
+24 synthetic clips (`scripts/gen_stress.py`; manifest in the generator's output), each isolating one mechanism:
+- 1 thread;
+- 7 logos_pack configurations and 13 reference codecs;
+- 480 cells, sizes only (deterministic).
+
+Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to the clip's best) and
+`charts/stress_gaps.png` (logos_pack vs the best other codec, per mechanism). Table: `results/stress_summary.csv`.
+
+**Average gap over the 24 mechanisms** (geometric mean of size ÷ best size on that clip):
+
+| codec | mean gap | best on | worst clip (gap) |
+|---|---|---|---|
+| **logos_pack v0.10-dev hist 17, 1 slice** | **×1.29** | 8 | subpel_pan (×12.9) |
+| logos_pack v0.10-dev hist 17 (9 slices) | ×1.31 | 0 (ties the 1-slice row) | subpel_pan (×12.9) |
+| x264 veryslow qp 0 | ×1.38 | 3 | grain_pan_fast (×3.41) |
+| logos_pack v0.10-dev, no history | ×1.38 | 0 | subpel_pan (×12.9) |
+| x265 slow lossless | ×1.43 | 4 | text_scroll (×3.17) |
+| logos_pack v0.10-dev, no phase correlation | ×1.45 | 0 | subpel_pan (×12.9) |
+| VP9 lossless (cpu-used 0) | ×1.47 | 1 | checker_dither (×5.83) |
+| logos_pack v0.9 | ×1.53 | 0 | subpel_pan (×12.9) |
+| AV1 libaom lossless (cpu-used 6) | ×1.54 (22 clips) | 3 | checker_dither (×6.67); **2 FAIL** |
+| logos_pack v0.6 | ×1.75 | 0 | subpel_pan (×15.4) |
+| ZMBV | ×3.60 | 3 | subpel_pan (×26.9) |
+| JPEG XL e7 / WebP / FFV1 / PNG / UT Video / JPEG-LS / QOI / QT RLE | ×4.7 to ×8.9 | 0–1 | static, desktop_idle (×50 to ×195) |
+
+- logos_pack has the smallest average gap of any codec, but also the single worst cell of any inter codec.
+- The trend across iterations is monotone: v0.6 ×1.75 → v0.9 ×1.53 → v0.10 ×1.29.
+  - Phase correlation alone: ×1.45 → ×1.31.
+  - History: ×1.38 → ×1.31.
+
+### Where logos_pack loses (ranked) and why
+
+| clip | gap | winner | mechanism | evidence / probe |
+|---|---|---|---|---|
+| subpel_pan | ×12.9 | x264 | 0.5 px/frame pan: frame t−2 is an exact 1-px shift of t. x264 reaches it with 16 references; LOGOS has 1. | Probe `mref`: 98.7% of changed tiles have an exact match only in t−2. Synthetic: on real clips only 0–1.4% (see Direction probes). |
+| fence_pan | ×1.99 | x265 | disocclusion: background uncovered behind moving posts, visible 3–4 frames earlier off-grid; motion edges inside 16×16 tiles | `mref`: 6.2% of changed tiles exact only in t−3/t−4; 34% have no exact match anywhere (needs partitions smaller than 16×16) |
+| tiny (40×24) | ×1.59 | ZMBV | fixed per-frame cost (header, skip map, 44 B per slice) | review C4: about 100 B/frame floor at tiny sizes |
+| shake | ×1.54 | x264 | random camera jumps of up to ±24 px | `mref`: 8.6% exact only in t−2..t−4 |
+| checker_dither | ×1.49 | ZMBV | 1-px patterns and 4-level dither: MED mispredicts every pixel; LZ (zlib) wins | review C5: no palette / value-map mode |
+| zoom / rotate / fade | ×1.47 / ×1.42 / ×1.39 | x265 | no sub-pel, no affine motion, no weighted prediction | review C3; `subpel` probe |
+| desktop_idle | ×1.28 | AV1 | per-frame floor: raw skip-map bits (1020 B at 1080p) | review C4 |
+| water | ×1.15 | JPEG XL | natural texture with no block motion: the intra context model decides | JPEG XL's MA-tree contexts beat MED + heat-context rANS; FFV1 ×1.13 |
+| parallax3 | ×1.12 | VP9 | 3 motion layers; LOGOS sends 2 global vectors | — |
+
+### Where logos_pack wins and why
+
+- **cuts_abab ×0.47 vs VP9:**
+  - The scenes return 19 frames later, beyond x264's 16 references; x264 is at ×2.67 and AV1 at ×2.41.
+  - The v0.9 tile store re-finds them. Without history LOGOS is at ×2.28.
+- **gray_grain ×0.93:** R = G = B. libx264rgb, x265, VP9 and AV1 code 3 independent planes and land at ×2.8–2.9. LOGOS codes R and B from G; FFV1's RCT gives ×1.10.
+- **two_fast_layers ×0.91, grain_pan_fast ×0.99:**
+  - Phase correlation finds ±150 px vectors. Without it LOGOS is at ×2.47 and ×4.11.
+  - x264 is at ×3.41 on grain_pan_fast because the motion is beyond its search range.
+- **static ×0.90, odd_size ×0.89, hue_shift ×0.96, int_pan_large ×0.99:** skips, edge tiles, cross-channel temporal residuals, and global vectors.
+
+### Competitors' flaws exposed
+
+- **AV1 (libaom 3.8.2, `lossless=1`) is not reliably lossless:**
+  - **noise:** the encoder emitted 1 of 30 frames, with no error at warning level; that frame is +42% larger than raw.
+  - **tiny (40×24):** frames 26, 36, 46 and 59 are off by ±1 on 29 values. The dav1d and libaom decoders agree, so the encoder wrote it.
+  - **Real clip sc (StarCraft, 720p, 120 frames):** frame 61 has 24,968 values off by ±1; the other 119 frames are exact.
+    It is the only failure on the 10 real clips. Its size is reported but excluded from "best" and from averages.
+- **RGB as three independent planes** (libx264rgb, x265 gbrp, VP9, AV1): ×2.8–2.9 on monochrome content.
+- **Transform-based lossless on 1-px patterns:** VP9 ×5.83 and AV1 ×6.67 on checker_dither (4×4 WHT).
+- **x265:** ×3.17 on text_scroll and ×2.76 on desktop_idle (screen content).
+- **ZMBV:** best on 3 screen clips (text_scroll, checker_dither, tiny), but ×10–41 on natural motion (shake ×18, fence ×10).
+- **Intra-only codecs:** ×12 to ×195 on anything temporal. JPEG XL is the best intra codec (it wins water).
+
+## Adversarial review (spec §46)
+
+- **No losslessness bug found.** Checked with ASan, UBSan and TSan, scalar and clang builds, and edge sizes from 1×1 to 4K.
+- **Fixed:**
+  - **C1:** the phase-correlation refinement missed up to 111/128 fast pans on grain, noise and text. The refinement is now an exhaustive ±d window; real clips are neutral at −0.04% to +0.09%. The pre-fix build is benchmarked as `v0.10-dev+h17+hc`.
+  - **R1:** batch decode's success count depended on the thread count.
+  - Stale spectra after a batch encode.
+- **Open:**
+  - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
+  - **C2–C6, S1–S3:** see spec §46.
+
+## Direction probes (measure before building)
+
+`probes/mref.c`, `probes/subpel.c`.
+
+**Extra reference frames (t−2..t−4).** Share of changed tiles by the first category that applies:
+
+| clip | exact in t−1 | already in tile store | **new: off-grid, only in t−2..t−4** | no exact match |
+|---|---|---|---|---|
+| clip | 2.2% | 38.3% | **0.0%** | 59.5% |
+| scroll | 44.5% | 20.1% | **0.0%** | 35.4% |
+| mc3 | 7.6% | 24.2% | **0.2%** | 68.0% |
+| pan | 83.1% | 8.4% | **1.4%** | 7.1% |
+| other 6 real clips | 0–4% | — | ≤ 0.2% | 96–100% |
+| subpel_pan (synthetic) | 0.1% | 0.0% | **98.7%** | 1.3% |
+| shake / fence_pan (synthetic) | 81% / 55% | 0.7% / 4.8% | **8.6% / 6.2%** | 9.5% / 34% |
+
+**Verdict:** on real content the v0.9 tile store already captures what extra references would. Multi-reference
+frames would only fix the synthetic cases, so they are **not a priority**.
+
+**Sub-pel motion.** Residual cost proxy Σ log2(1+2|r|), with each tile taking the best of intra, integer MC and
+half-pel or quarter-pel bilinear (an exact integer filter):
+
+| clip | half-pel vs integer | quarter-pel vs integer |
+|---|---|---|
+| mc3 | −2.6% | **−6.2%** |
+| ducks | −2.3% | −3.7% |
+| sc | −2.5% | −3.4% |
+| csgo | −1.6% | −2.6% |
+| clip / scroll / pan / hgame / hui / bbb | −0.3 … −1.1% | −0.6 … −2.2% |
+| subpel_pan (synthetic) | −48% | −50% |
+
+**Verdict:** quarter-pel is worth about 1–6% on real content (an upper bound on the motion part). It costs a bilinear
+filter on sub-pel tiles in the decoder: a real but second-tier item.
+
+## Value map (v0.10-dev, bitstream 10)
+
+`lp_config.vmap`:
+- **Keyframes:** a channel that uses ≤ 232 values is coded as ranks, signalled by a 33-byte bitmap.
+- **New value later:** if the channel's values still fit (≤ 232), the map is extended inside an ordinary frame (1 byte +
+  32-byte bitmap per channel); only an overflow drops the channel's map (1 byte). Encoder and decoder both convert the
+  reference frame and the tile store (rank → new rank, or rank → value) and rehash the store. A forced keyframe would cost
+  far more: it threw away the reference and history, and mc3 grew by 16%. Drop-on-first-new-value cost csgo +4.29% for a
+  single stray pixel; extension costs +0.05% (`results/smoke_overlay.txt`).
+- **vmap = 0 (default):** the map is kept only if a trial of the keyframe coded both ways comes out smaller (the sign
+  matched the whole clip's on every test clip).
+- **vmap = 1:** always map.
+- **vmap = −1:** off.
+- Batch calls code frame by frame only while a map is live, so multithreaded batches lose nothing when the trial declines.
+
+Sizes, 1 thread, history 17, 1 slice, every cell lossless:
+
+| clip | off (−1) | always map (1) | trial (0, default) |
+|---|---|---|---|
+| csgo | 307,632,904 | 283,370,150 (−7.9%) | **−7.9%** |
+| checker_dither | 2,300,650 | 1,872,670 (−18.6%) | **−18.6%** |
+| sparse_hist | 33,082,189 | 30,427,600 (−8.0%) | **−8.0%** |
+| text_scroll | 143,297 | +19.6% (per-channel ranks break R = G = B on gray text) | **±0** |
+| desktop_idle | 159,296 | +15.3% (all of it in the keyframe) | **±0** |
+| mc3 / ducks / sc / tiny / water | — | +18 B … +0.15% | **±0** |
+| bbb, hui, 19 other stress clips | — | identical (no channel qualifies) | identical |
+
+The trial never loses. It costs 2 extra intra encodes per keyframe, plus a histogram pass per frame while a map is live.
+A shared map across channels (union) fixed text_scroll but halved the checker_dither gain, so it is not used.

@@ -1,0 +1,1627 @@
+# LOGOS Core Spec — transcribed from Notes 2025-26 (handwritten)
+
+Status: draft v0.1. Every rule marked **[verified]** was checked exhaustively by script.
+Items marked **[open]** need the author's confirmation before they are coded.
+
+---
+
+## 1. Units
+
+| Unit | Bits | Field / structure |
+|---|---|---|
+| bit | 1 | GF(2). `0` = Persist (P, identity), `1` = Change (X, invert) |
+| tib | 2 | 4 states `00 01 10 11` |
+| trib | 3 | 8 states |
+| nibble | 4 | 16 states = root tib + leaf tib |
+| byte | 8 | 4 tibs / 2 nibbles |
+
+## 2. The tib transition rule (notes p.3, p.16) — the core of the 8→6 claim
+
+`result = first ⊕ next` (2-bit XOR). **[verified]** The table on p.16 is exactly XOR:
+
+```
+      00 01 10 11
+  00  00 01 10 11     00 × any = any            P   (persist)
+  01  01 00 11 10     01 × [1,2] = hold 1 flip 2 PX
+  10  10 11 00 01     10 × [1,2] = flip 1 hold 2 XP
+  11  11 10 01 00     11 × any = flip both       X
+```
+
+- "Without contention" = this table is a **Latin square** (every row and column is a
+  permutation). That is the property that makes any two of {context, input, result}
+  recover the third. XOR (Klein 4-group) is one choice; addition mod 4 (Z4) is the other
+  group-based Latin square of order 4 (p.3 shows both `|i−j|` / `i+j` considerations).
+  - XOR preserves **bit** structure (bitplanes, flags, UI masks).
+  - Z4 add preserves **arithmetic** structure (gradients, pixel deltas).
+  - **[open]** Make the operator selectable per tile/stream: `op ∈ {XOR, ADD4}`.
+- 8→6 condition (p.16): "if the context and/or output buckets are maintained".
+  Information-theoretically: 2 of the 8 bits are elided **only when the decoder can
+  derive them from state it already holds**. Savings are bounded by how often that
+  prediction is right, and the mode decision must be signalled (see §6).
+
+## 3. Root-tib buckets (p.7, p.13) — this is Morton (Z-order) de-interleave
+
+Bucket of a nibble `b3 b2 b1 b0` = `(b3, b1)`; leaf = `(b2, b0)`. **[verified]**
+
+```
+bucket 00: 0000 0001 0100 0101
+bucket 01: 0010 0011 0110 0111
+bucket 10: 1000 1001 1100 1101
+bucket 11: 1010 1011 1110 1111
+```
+
+Implementation: `bucket = pext(nib, 0b1010)`, `leaf = pext(nib, 0b0101)` (BMI2, 1 cycle),
+or SWAR masks `0xAA…/0x55…` over 64-bit words. Same op = 2-D Morton code, so a 4×4 tib
+grid indexed this way is Z-curve ordered → cache-friendly tiling for free.
+
+## 4. Nibble→byte expansion (p.14) — a linear [8,4,2] code
+
+Rule: output tib k = `(b_k, b_{(k−1) mod 4})`. **[verified]** against all 16 rows; the map is
+linear over GF(2) **[verified]**; minimum distance 2 **[verified]**.
+
+```
+0000→00000000  0100→01100000  1000→10000001  1100→11100001
+0001→00000110  0101→01100110  1001→10000111  1101→11100111
+0010→00011000  0110→01111000  1010→10011001  1110→11111001
+0011→00011110  0111→01111110  1011→10011111  1111→11111111
+```
+
+Consequence: a byte is a valid expansion iff its 4-bit **syndrome** is 0
+(low bit of tib k == high bit of tib k−1). A codeword byte costs 4 bits (8:4);
+any byte = (codeword, syndrome) — this is syndrome source coding.
+**[open]** Compare against extended Hamming [8,4,4] (same rate, better distance) and
+choose whichever has higher syndrome-0 hit rate on real data.
+
+## 5. Kernel lattice (p.7, p.9)
+
+| Kernel | Descriptor | Descriptor count | Notes |
+|---|---|---|---|
+| 2×2 | 1 B | 256 | = raw cost; never compresses — use only as a building block |
+| 3×3 | 1.5 B | 4,096 | 2×2 core + top tib + low tib + corner |
+| 4×4 | 2 B | 65,536 | 2×2 + top/low nibble + top×low |
+| 5×5 | 2.5 B | 1,048,576 | 4×4 + top tib + low tib |
+| 6×6 | 3 B | 16,777,216 | 4×4 + top/low nibble |
+| 8×8 / 12×12 (p.14) | 2 B / 3 B | 65,536 / 16.7M | via 4→8 expansion of top/low nibbles |
+
+Generated kernels collide (p.11: "4,096 generated, some colliding (wrap/symmetrical)").
+**[open]** Canonicalise descriptors to remove collisions — for rank-1 forms this saves
+~1.6 bits (GF(4)) to ~3.9 bits (GF(16)) per descriptor.
+
+## 6. Packing / header nibble (p.18, p.21–22)
+
+Each byte = 6-bit body + 2-bit tail. A 4-bit header code selects how many tails in a
+group are elided (tail implied by bucket state) and nests groups recursively:
+
+| Header | Pattern | Ratio |
+|---|---|---|
+| 1000 | 6+2 | 8:8 (passthrough) |
+| 0000 | 6+6+2 | 14:16 |
+| 0001 | 6+6+2+2 | 16:16 |
+| 0010 / 0011 | 6+6+6+2+2 | 22:24 |
+| 0100 | 6+6+6+2+2+2 | 24:24 |
+| 0101 / 1001 | (0101)(0101) | 28:32 |
+| 0110 / 1010 | (0101)(0001) | 30:32 |
+| 0111 | (0001)(0001) | 32:32 |
+| 1011 | (0111)(0111) | 64:64 |
+| 1100 | (0111)(1001) | 60:64 |
+| 1101 | (0111)(1010) | 62:64 |
+| 1110 | (1011)(1011) | 128:128 |
+| 1111 | (1110)(1110) | 256:256 |
+
+Ceiling = 6:8 (25%) when every tail is implied. Header nibble amortises over 16–256 bits.
+**[open]** (a) Which tib is the tail — MSB or LSB tib? (b) Exactly what state predicts it?
+Recommendation: apply to **prediction residuals** (MED / ∂²f/∂x∂y, zigzagged); there the
+**top** tib is almost always `00`, so eliding the top tib is cheap and reliable, whereas the
+low tib of raw pixels is the noisiest bit pair.
+
+## 7. Selector-indexed 4→8 tables (p.18–20)  **[open]**
+
+Pages list (tib pair, 4-bit selector) → byte. Reading: 16 selectors × 16 data values =
+256 → bijective iff the 16 coset tables partition the byte space. Compression arises when
+a selector **persists** across many bytes (send once, then 4 bits/byte). Harness will
+check the partition property automatically once the tables are typed in.
+
+## 8. MTL operations (p.17) — kernel instruction set
+
+`Call C[k]`, `Index I[K]n`, `Hold/Open H`, `Delta Δ[kn,ki] = |kn−ki| ± prefix`,
+`Grab G`, `Connect X[ki,kn]`, `NOT N(A)`, `Select S`, `Key E`, `Bind B`,
+`Position/Move P_i/P_n/P_k` (permutations of [ni,nn,nk]).
+Codec relevance: Delta, Connect, Position/Move, NOT map onto decoder ops. `Select`,
+`Key`, `Bind` (model tuning / text tokens) belong to the wider LOGOS system — out of scope
+for the video codec.
+
+## 9. Corrections vs. the Gemini diagram
+
+- Tibs `00..11` are **not** the GF(4) subfield of GF(16) under x⁴+x+1
+  (e.g. 2·3 = 6 in GF(16), = 1 in GF(4)). Subfield is {0000,0001,0110,0111}.
+  Use an explicit embedding map or a tower construction.
+- "Persist8" set (Rule A) = even-parity nibbles = [4,3] parity code; the "catalyst" bit
+  is its syndrome. Consistent with §4.
+
+## 10. Test plan (harness, in order)
+
+1. Exhaustive unit tests for §2–§4, §7 (bijectivity, round-trip, Latin-square property).
+2. On real frames, per tile and per content class:
+   - tail-predictability rate for §6 (MSB-tib vs LSB-tib, raw vs residual)
+   - syndrome-0 rate: §4 code vs Hamming [8,4,4]
+   - XOR vs ADD4 operator hit rate (§2)
+   - generator hit rate: GF(16) rank-1+bias, outer-XOR, outer-sum mod 16
+3. Net bits incl. headers vs. Rice / zstd baselines; encode/decode MB/s.
+
+---
+
+## 11. Results run 1 — top-tib drop on real frames (2026-12-05)
+
+Source: `2021-12-27_17-02-21.mkv`, 1920×1080p60 stream capture (desktop UI + webcam),
+H.264-decoded → RGB24, 12 sampled frames. Caveat: source is lossy H.264, so the webcam
+region carries codec noise; true lossless capture will differ. Python/numpy, ratio only
+(no throughput numbers — those need the C build).
+
+Bits per byte (8.00 = no gain). Group header = 4 bits.
+
+| Stream (full frame) | Top-tib drop G32 | Rice64 | Adaptive width G16 | Order-0 H | zstd-1 |
+|---|---|---|---|---|---|
+| raw | 6.66 | 5.79 | — | 5.51 | 1.00 |
+| MED residual | 6.22 | 1.79 | **1.30** | 1.36 | 0.85 |
+| temporal residual | 6.13 | 1.08 | **0.18** (G64) | 0.12 | 0.06 |
+
+| Region | MED: tib-drop / Rice / adaptive | Temporal: tib-drop / Rice / adaptive | Exact 16×16 skip |
+|---|---|---|---|
+| webcam | 6.23 / 2.73 / **2.87** (G8) | 6.13 / 1.56 / **1.21** (G16) | 58.8% |
+| UI | 6.21 / 1.64 / **1.06** (G16) | 6.12 / 1.05 / **0.09** (G64) | 94.0% |
+
+Findings:
+1. Top-tib persistence is real: on residuals 95–100% of 32-byte groups have top tib = 00.
+   Fixed 6:8 therefore hits its ceiling (~6.13 b/B) — but the ceiling is the limit.
+2. Persistence goes deeper than one tib: top **nibble** is zero in most groups (4.1–4.5 b/B).
+3. Generalising the drop to **adaptive width** (header nibble = bit width 0–8 of the group)
+   beats Rice on every stream except MED-webcam, and beats order-0 entropy on MED-full.
+   It is fixed-width-per-group → SIMD bit-packing (cf. Lemire SIMD-BP128 / FastPFor,
+   multi-GB/s decode) instead of Rice's serial unary loop.
+4. 94% of desktop tiles are exact skips — skip layer dominates stream capture.
+5. Syndrome-code membership (p.14 code vs Hamming) is high on residuals only because 0 is
+   a codeword; not discriminating. Deprioritise.
+
+Decision proposal: header nibble codes 0–8 = bit width, 9–15 = modes (skip, op XOR/ADD,
+const, raw). Group size G=16 spatial, G=32–64 temporal.
+
+## 12. Results run 2 — header-shaped packages, C reference (`logos_pack/`)
+
+Header layout implemented: skip bit per tile; tile nibble = op(MED/LEFT/TSUB/TXOR) × shape
+(row 16×1 / col 1×16 / 4×4 / 8×2); width nibble per 16-value group; group payload =
+w bitplanes × 16 bits = exactly 2w bytes (byte-aligned, SSSE3 movemask pack/unpack).
+
+Same 120 frames (1080p60 RGB24, 712 MiB), one thread, this machine:
+
+| Codec | Ratio | Enc fps | Dec fps |
+|---|---|---|---|
+| **logos_pack v0.1** | 68.2:1 | **161** | **614** |
+| x264 lossless ultrafast | 75.6:1 | 69 | 195 |
+| x264 lossless medium | 107.2:1 | 24 | — |
+| FFV1 L3 | 16.0:1 | 24 | — |
+| UtVideo | 5.5:1 | 42 | — |
+| zstd -1 per frame | 8.0:1 | 83 | — |
+
+(ffmpeg figures include raw read; logos figures exclude I/O. Bit-exact verified on all frames.)
+Tests: unit (SIMD == scalar pack), round-trip at odd sizes, truncation/bit-flip fuzz under
+ASan+UBSan, GCC/Clang, scalar-only build.
+
+Shape selection used every one of the 16 nibble codes; TSUB/4x4 most common (26%).
+Gap to x264-ultrafast ratio (≈10%) is motion: no motion vectors yet (GMV/IBC next).
+
+## 13. Results run 3 — N = T·L(D)·O(S) · n!·sⁿ·p (polyomino package space)
+
+p = polyomino count for n cells (fixed, n=16: 104,592,937 → 26.6 header bits/group if free).
+Tested whether richer partitions pay for their header (same frames, bits/byte, skip included):
+
+| Partition library (per tile, + op MED/TSUB) | log2 K | full | webcam | UI |
+|---|---|---|---|---|
+| 4 rectangles (current) | 3.00 | 0.0731 | 0.7835 | 0.0304 |
+| + 2×8 | 3.32 | 0.0725 | 0.7779 | 0.0300 |
+| + 2 diagonal bands | 3.81 | 0.0724 | 0.7778 | 0.0300 |
+| quadtree: each 8×8 picks {8×2,2×8,4×4} (sⁿ, n=4) | 7.34 | 0.0729 | 0.7791 | 0.0311 |
+| square group size n ∈ {4,16,64,256} | 3.00 | 0.0744 | 0.7853 | 0.0337 |
+| shapes × sizes | 4.00 | 0.0717 | 0.7677 | 0.0302 |
+
+Conclusion: group geometry saturates fast — best case ≈2% over the 4-shape library.
+n! (group order) gives 0 by construction (payload = sum of widths). Arbitrary-polyomino
+groups cannot recover 26.6 bits/group from widths of 16 values. Keep: 5 rectangles + size
+choice (≤16 codes). Spend effort on operators/motion and width-header coding instead.
+
+## 14. Results run 4 — motion modes (logos_pack v0.2)
+
+Added: frame header with two global vectors (G0 = row/column profile match, G1 = dominant
+vector of previous frame); tile kinds COPY(candidate), MC_RES(candidate), COPY(mv),
+MC_RES(mv); candidates = G0, G1, left-tile MV, top-tile MV (merge-style, 2 bits);
+explicit MV via candidate-seeded diamond search with AVX2 SAD. Encoder residuals rewritten
+branch-free on deinterleaved planes (MED = median(a,b,a+b−c)); shape cost via 64-bit OR folds.
+
+Test clips built from the real capture: `pan` = 1280×720 window moving (+4,+2)/frame over
+the live clip; `scroll` = list region scrolling 6 px/frame, rest of frame live.
+One thread, bit-exact on all frames:
+
+| Clip | logos v0.2 ratio | enc fps | dec fps | x264 ultrafast ratio / enc / dec | x264 medium ratio / enc / dec |
+|---|---|---|---|---|---|
+| clip (static desktop) | 69.0 | 136 | 605 | 75.6 / 69 / 195 | 107.2 / 24 / — |
+| pan 720p | 70.8 | 282 | 1445 | 90.5 / 239 / 410 | 137.6 / 48 / 288 |
+| scroll 1080p | 62.0 | 135 | 503 | 66.6 / 109 / 191 | 98.2 / 25 / 114 |
+
+Motion detection works: pan G0 = (4,2) exact, 63% of tiles are header-only copies;
+scroll G1 = (0,6).
+
+Byte share (pan): MC_RES payload 66%, width nibbles 25%, tile header bytes 7%.
+Remaining ratio gap vs x264 = entropy coding (x264 CABAC vs our raw fixed-width groups)
++ uncoded side info (width nibbles, repeated tile headers).
+Next: (1) header persistence — run-length of repeated tile headers ("same as previous");
+(2) width-nibble prediction from neighbour groups; (3) optional fast entropy stage
+(rANS/tANS) on side info first, payload only in an archival profile.
+
+## 15. Results run 5 — side-info persistence (logos_pack v0.3)
+
+Frame split into three streams (H tile headers / W widths / P payload).
+- H: kind 6 REPEAT(n) = "same entry as previous tile" run (persistence principle on headers).
+- W: per tile (min,max) byte, then each width as (w−min) in bitlen(max−min) bits
+  (the adaptive-width rule applied recursively to its own side information).
+
+| Clip | v0.2 ratio | **v0.3 ratio** | x264 ultrafast | x264 medium | v0.3 byte share hdr / widths / payload |
+|---|---|---|---|---|---|
+| clip | 69.0 | **74.0** | 75.6 | 107.2 | 0.7% / 9.9% / 88.1% |
+| pan | 70.8 | **84.5** | 90.5 | 137.6 | 2.2% / 16.8% / 79.6% |
+| scroll | 62.0 | **66.8** | 66.6 | 98.2 | 0.7% / 10.1% / 88.0% |
+
+Speed unchanged within noise (shared VM varies ±30% run to run: pan 245–271 enc fps,
+1020–1390 dec fps). Now at parity with x264-ultrafast on ratio (ahead on scroll), with
+2–3× faster decode. Remaining gap to x264-medium is payload entropy (88% of bytes).
+
+## 16. Gemini "heat / multi-stage" ideas vs measured payload slack
+
+Gemini (v4.0–4.2) proposed: Stage-0 heatmap (Meta Heat = residual energy) routing modes
+without search; k-depth from energy `k = ⌊log2(0.7μ)⌋`; HEAT_DELTA_FOLD = fixed low-k bit
+section + separate anchor/overflow section; multi-stage seed→expand keys; GF4→16→8 cascade
+(gains measured on raw bitplanes only).
+
+Measured on non-skip-tile residuals (heat-gated MED vs temporal/MC per tile), payload bits
+per residual byte:
+
+| Packing | clip | pan |
+|---|---|---|
+| max-width groups (current) | 1.246 | 0.671 |
+| **PFor: searched k + exceptions (index + high bits)** | **0.939** | **0.452** |
+| heat rule k=⌊log2(0.7μ)⌋, no search | 1.814 | 1.383 |
+| Rice, best k per group | 1.678 | 1.422 |
+| order-0 entropy, per-tile model (rANS bound) | 0.858 | 0.431 |
+
+Findings:
+1. Current packing is 45–56% above the entropy bound; the cause is one outlier setting
+   the whole group's width.
+2. Two-stage package (base low-k planes + exception patch) gets within 5–10% of the bound
+   → entropy coding (rANS) is not worth its decode cost; PFor captures nearly all of it.
+3. The 0.7μ heat formula is a Rice-parameter rule; wrong for bit-packing (worse than current).
+   Keep heat only as an encoder router (energy estimate → skip hopeless candidates);
+   choose k by exact search (9 candidates, OR/compare ops — cheap).
+4. Expected effect: payload −25% (clip) / −33% (pan) → ratio ≈ 95:1 clip, ≈ 115:1 pan
+   (side-info for k/exceptions not yet modelled precisely).
+
+## 17. Results run 6 — two-stage package (logos_pack v0.4)
+
+Group = stage 1 base (low k bitplanes, payload stream) + stage 2 exception patch (high parts
+of values exceeding k, side stream). k by exact per-group cost search; shape chosen by exact
+two-stage cost; exception count coded 1/3/6 bits (1 / 2–3 / 4–16).
+
+| Clip | v0.3 | **v0.4** | x264 ultrafast | x264 medium | v0.4 enc / dec fps (1T) |
+|---|---|---|---|---|---|
+| clip | 74.0 | **80.7** | 75.6 | 107.2 | ~85 / ~510 |
+| pan | 84.5 | **95.5** | 90.5 | 137.6 | ~155 / 800–1175 |
+| scroll | 66.8 | **72.9** | 66.6 | 98.2 | ~77 / ~440 |
+
+Now ahead of x264-ultrafast on all three clips (+5–10%), with faster encode and 2–3× decode.
+Gain smaller than the §16 model predicted (−9% bytes vs −25%): side info for k and
+exceptions costs more than modelled (k coding ~9%, exception count/hw/indices ~18% of bits).
+Encode slowed (exact shape costing); decode ~25% slower (patch loop + side bitstream).
+Open levers: k prediction across channels (R/G/B groups correlate), cheaper exception
+indices, SIMD patch.
+
+## 18. Gulp sizing (recovered notes) → codec mapping
+
+Notes: Gulp = output batch window, stepped 8/8 → 14/16 → 16/16 → 28/32 → 32/32 (… 256);
+"Generation cycles per gulp" caps search passes; "Buckets define level of decomp";
+heat (Meta H0–H3, Delta ΔH) sets persistence density; heat-map granularity scales with canvas.
+
+Search-space curve N(n) = n!·Sⁿ·p with S = 4: 4, 32, 768, 43,008, 2,211,840 for n = 1..5
+→ implies p = 1, 1, 2, 7, 18 = **one-sided polyomino counts** (verified). Header cost if
+all options are signalled: log2 N = 2, 5, 9.6, 15.4, 21.1 bits.
+
+| Note concept | Codec element (v0.4) | Status |
+|---|---|---|
+| Gulp ratio table (6+2 tails) | §6 header table; generalised to adaptive k + exceptions | built |
+| Bucket = level of decomposition | base width k per group (persistence level) | built |
+| ΔH = 0 → idle | skip map / COPY / header repeat runs | built |
+| Meta heat per scope | residual energy (SAD / L1) per tile | computed, not used for routing |
+| Generation cycles per gulp | encoder search budget (ops × candidates × shapes × k) | fixed, not tunable |
+| Velocity vs density under stress | live vs archival profiles | not built |
+| Granularity ∝ canvas size | tile 16 at 1080p, 32 at 4K | untested at 4K |
+| Gulp as output batch | transport batch / FEC block (LTP-RS) | transport not integrated |
+
+## 19. v0.5 — cross-channel residuals (R,B relative to G)
+
+Flag = bit 3 of the tile kind (kinds 0/2/4); the encoder tries cc ∈ {0,1} per op (TXOR is excluded) and keeps the exact cheaper package.
+Decoder: `ev = unzz(res); if cc: R += G, B += G; cur = pred + ev`.
+Tests: ctest, ASan+UBSan, scalar (-mno-ssse3 -mno-avx2), and clang -mavx2 all pass. Every clip is bit-exact.
+
+| Clip | v0.4 | **v0.5** | Δ | x264 ultrafast | x264 medium | cc tiles | v0.5 enc / dec fps (1T) |
+|---|---|---|---|---|---|---|---|
+| hgame (Hades gameplay) | 23.5 | **35.0** | +49% | 22.9 | 28.8 | 21.4% | 36.7 / 207 |
+| hui (Hades UI) | 92.3 | **113.1** | +23% | 83.9 | 105.2 | 3.8% | 95 / 507 |
+| clip | 80.7 | **99.0** | +23% | 75.6 | 107.2 | 5.1% | 89 / 490 |
+| pan | 95.5 | **122.0** | +28% | 90.5 | 137.6 | 9.0% | 154 / 858 |
+| scroll | 72.9 | **92.3** | +27% | 66.6 | 98.2 | 5.8% | 83 / 466 |
+
+- v0.5 beats x264-medium on both Hades clips. On clip/pan/scroll it is 6–11% behind x264-medium.
+- Caveat: the sources are H.264 4:2:0 decodes, so the chroma is smoothed and the cc gain is inflated. True RGB/4:4:4 capture needs re-testing.
+- New bottleneck: the **W (width) stream is 40.1% of bytes** on hgame (payload 58.2%, headers 1.1%). The next target is k prediction: per group, from the neighbouring group and the same group in the G channel, then code k−pred.
+
+## 20. v0.6 — width-side modelling (k prediction + persistence + trellis)
+
+**Offline diagnosis (hgame, bits per payload tile).**
+- Old W stream: 264 bits. That is k 101 + exception flags 42 + exception patches 120 (count 16, hw 16, indices 48, high parts 40). Payload: 365 bits.
+- k residual against the previous group in the same channel: R/B are zero 85% of the time, G 62%.
+- Context matters: H(r | previous r = 0) = 0.71 bits, against 2.92 bits after a nonzero r.
+- Persistence: the R/B k-vector equals the previous payload tile's vector 37–41% of the time. A 32-entry most-recently-used list hits 60–63%.
+- Static prefix codes alone were worth only 5–9% (Python model).
+
+**Format (v0.6).** Each channel (coded in order G, R, B) picks one mode:
+- REPEAT: reuse the previous payload tile's vector;
+- FLAT: one k for all 16 groups;
+- TRELLIS: per-group delta symbols, with the exception flag merged into the symbol alphabet.
+
+The encoder chooses k exactly, by Viterbi search over 9 k states using real code lengths. Exceptions are coded as:
+- index sets as combinatorial ranks, ⌈log2 C(16,n)⌉ bits (the n-choose-k view);
+- hw with a 2-bit / 5-bit prefix code.
+
+The persistence state resets every frame. Pruning the trellis transitions (|Δ| ≤ 2 plus escape) is exact.
+
+| Clip | v0.5 | **v0.6** | Δ | x264 medium | enc fps (1T) |
+|---|---|---|---|---|---|
+| hgame | 35.0 | **39.4** | +12.6% | 28.8 | 31 (was 37) |
+| hui | 113.1 | **122.0** | +7.9% | 105.2 | 80 |
+| clip | 99.0 | **108.0** | +9.1% | 107.2 | 74 |
+| pan | 122.0 | **146.1** | +19.8% | 137.6 | 132 |
+| scroll | 92.3 | **101.5** | +10.0% | 98.2 | 62–74 |
+
+- **All five clips now beat lossless x264-medium.** The same caveat as §19 applies: the sources are H.264 4:2:0.
+- Byte shares: the side stream is now 37–58% of bytes. This is by design: the trellis moves bits from planes into cheaper patches. The "widths" label in lp_bench now means k plus patches.
+- **Costs:**
+  - encode is about 15% slower. Profile: write_tile's cost table plus best_shape_exact recompute the same histograms; that can be fused.
+  - **REPEAT creates a serial dependency** between payload tiles. Threading must reset pk per slice (tile row band), as is already done per frame.
+- **Next levers:**
+  - MRU list of k-vectors: top-4 covers 53–56% for R/B, against 37–41% for repeat-last;
+  - an adaptive binary coder for the trellis symbols. The context-entropy bound suggests about 25% more on the k part;
+  - fusing the histograms (speed);
+  - slice-parallel encode.
+
+## 21. Depth-decision heatmaps (v0.6), what they show
+
+Figures are in logos_pack/viz/ (built with -DLP_DUMP and the kviz.py harness in the scratchpad).
+
+1. **Stage 1 is mostly empty.**
+   - Mean chosen k is 0.3–0.8 (G) and 0.1–0.6 (R/B).
+   - P(k=0 → k=0) = 0.97.
+   - The two-stage package now behaves as a *sparse position+value code*: the combinatorial rank gives the positions, the high parts give the values. Bitplanes only carry dense/edge regions.
+2. **The source codec grid leaks in.**
+   - Column 0 of every tile is deepest; rows 0/15 are slightly deeper.
+   - Shifting the frame 8 px moves the peak to column 8.
+   - Ratio drops from 47.8 to 40.1 (−16%) on the same 120 frames.
+   - Our 16×16 grid sits on the H.264 macroblock grid, so skips and residuals align with the source's blocks.
+   - **All numbers on these clips are flattered by grid alignment** (x264 shares that benefit).
+3. **Even/odd column striping in R/B** comes from 4:2:0 chroma upsampling: the interpolated chroma columns are cheaper. It is a source artifact.
+4. **Cross-channel coding** pins R/B at k=0 almost independent of G's depth. R/B channels are REPEAT 64–89% of the time.
+5. **Transitions:**
+   - Jumps *to* 0 from any k are frequent (8–45%) but cost the 8-bit escape. A cheap "reset to 0" symbol is an easy win.
+   - Decay (k−1) is more likely than growth (k+1).
+6. **scroll: rows 8–15 are much deeper than rows 0–7.** The bottom half of each tile is mispredicted (the vertical motion fits half a tile), which points at a 16×8 motion split. Its per-frame k also alternates frame to frame (duplicated/cadenced source frames).
+7. **hgame frames ~190–240:** R depth exceeds G. In this red-dominant scene G is the wrong base; choosing the base channel adaptively (G or R) would fix it.
+8. **Mode map:** REPEAT forms spatial blobs, FLAT is isolated tiles, TRELLIS follows edges and texture.
+
+## 22. Pristine test set + cross-frame depth heat
+
+**Sources** (AOM extended-chroma-format CTC set on media.xiph.org, plus Xiph derf):
+- CSGO_SDR_1920x1080p60_gbrp: native RGB game.
+- BigBuckBunnyStudio gbrp: RGB mixed animation/screen.
+- MissionControlClip3 yuv444p: screen content.
+- STARCRAFT 1280x720 yuv444p: game. The chroma fingerprint (60% of horizontal chroma pairs equal vs 32% for luma) says it was **upsampled from 4:2:0**. Treat as semi-pristine.
+- ducks_take_off_444_720p50: camera, 4:4:4.
+
+First 120 frames of each. Native planes are interleaved without colour conversion (gbrp → R,G,B; YUV → U,Y,V with Y in the G slot).
+
+| Clip | LOGOS v0.6 | x264 ultrafast | x264 medium | FFV1 | LP enc fps |
+|---|---|---|---|---|---|
+| CS:GO (RGB) | 2.20 | 1.76 | 2.22 | **2.30** | 7.8 |
+| BBB studio (RGB) | 32.1 | 27.3 | **36.3** | 6.0 | 43 |
+| MissionControl (444) | 35.5 | 31.2 | **45.1** | 5.7 | 37 |
+| StarCraft (444*) | 4.6 | 5.0 | **6.5** | 3.7 | 20 |
+| ducks (444 camera) | 1.70 | 1.61 | 1.81 | **1.86** | 18.5 |
+
+**On pristine content LOGOS sits between x264-ultrafast and x264-medium. It does not beat medium.** The earlier "beats medium" result came from the H.264-sourced test clips (grid alignment + 4:2:0 chroma; see §21).
+- Noisy content (CS:GO, ducks): FFV1's context-adaptive residual coding wins by 4–9%. The payload is 80–89% of our bytes, so the gap is in residual *entropy coding*, not side info.
+- Screen/game content: x264-medium is 13–41% ahead. Likely causes: sub-pel and multi-ref motion, smaller partitions, CABAC.
+- Cross-channel prediction is 0% on YUV inputs, as expected. It should only run on RGB, or the encoder should learn the plane relation.
+- Encode speed collapses to 8–20 fps when nothing skips.
+
+**Cross-frame depth heat.** Conditional entropy of the chosen k (bits/group) for each context:
+
+| Clip | spatial (previous group) | temporal, same pixel | temporal, motion-compensated | spatial + MC temporal + MC tile heat |
+|---|---|---|---|---|
+| CS:GO | 1.13 | 1.66 | 1.61 | 0.99 (−13%) |
+| ducks | 0.94 | 1.13 | 1.13 | 0.77 (−18%) |
+| StarCraft | 0.55 | 1.02 | 0.99 | 0.48 (−12%) |
+| MissionControl | 0.51 | 0.82 | 0.81 | 0.45 (−11%) |
+| Hades | 0.49 | 0.71 | 0.71 | 0.47 (−4%) |
+
+- Temporal heat alone is always a *worse* predictor than spatial. k describes the residual left *after* temporal prediction, so the part of it that persists across frames has already been removed.
+- As an *extra context* on top of spatial it is worth 11–18% of the k-entropy on pristine content.
+- Motion-compensating the sample point adds very little (CS:GO 1.035 → 1.020) even though the kymographs show heat moving with content. A coarse MC tile-heat (3×3 tile mean) carries about as much information as the exact pixel sample.
+- k is ≤ 5–10% of bytes on the hard clips, so cross-frame heat as a k-context is worth ~1% overall.
+- **Its real value is elsewhere:**
+  1. as the context selector for an adaptive coder of the *residual payload*. That is the FFV1/CABAC gap, and the largest byte share;
+  2. as an encoder-effort router: skip expensive searches where the MC heat is cold.
+
+Figures: viz/*_temporal.png and viz/temporal_context_summary.png.
+
+## 23. Up-folded kernels and traces (Gemini thread, re-tested on real data)
+
+**Claims from the Gemini thread being tested:**
+- GF(4)→GF(16) up-fold followed by a GF(16)→GF(8) + 1-bit catalyst down-fold "rescues 6–40% of blocks with no GF(4) symmetry".
+- Sum-trace keys and trace caching raise library hit rates.
+
+Those numbers were measured on *raw* screenshot bit planes (G>>6, (G>>4)&3), never on what a predictive codec actually codes.
+
+**Method.**
+- The same cascade (CONST / GF4 outer-XOR / outer-MUL → GF16 outer-XOR / outer-MUL / affine → GF8 MSB- or parity-split with catalyst; Gemini's byte-cost model) was run on 8×8 blocks of two kinds of plane:
+  - (a) raw planes, Gemini's setting;
+  - (b) the real LOGOS residual tib planes (v&3 = stage-1 payload; (v>>2)&3).
+- Data: 5 clips (CS:GO, ducks, StarCraft, MissionControl, Hades), frames 1–7.
+- Exact-block LRU-256 trace cache persisting across frames, sum-trace key precision, and a complement (persistence) fold.
+- Baselines: order-0 entropy H0, and order-1 entropy with the left neighbour as context (H1).
+
+**Results, bytes per 8×8 tib block (raw = 16):**
+
+| Clip / plane | cascade | H0 | H1 | LRU hit (from earlier frame) |
+|---|---|---|---|---|
+| CS:GO raw top tib | 11.1 | 15.6 | **4.9** | 29% (12%) |
+| CS:GO residual tib0 | 15.9 | 15.4 | 15.2 | 0.7% (0%) |
+| ducks residual tib0 | 16.0 | 15.9 | 15.9 | 0% (0%) |
+| MissionControl raw top tib | 7.0 | 13.9 | **4.6** | 63% (0.3%) |
+| MissionControl residual tib0 | 10.2 | 7.0 | **6.2** | 31% (23%), mostly all-zero blocks |
+| Hades residual tib0 | 5.4 | 4.3 | **3.2** | 67% (60%), mostly all-zero blocks |
+
+1. **The up-fold claim replicates qualitatively on raw planes** (18–65% fold hits). The Gemini figures were not invented, but they answer the wrong question. On raw planes a plain order-1 context coder beats the fold cascade by 1.5–2.7×.
+2. **On codec residuals the folds find almost nothing:** 0.0–0.1% on CS:GO and ducks; 3–19% elsewhere, mostly constant blocks. In every residual case the cascade costs *more* than even the order-0 entropy. Prediction (MED/TSUB/motion) has already consumed the symmetry the up-fold would expose. Hop-up-to-fold-down works on the source, not on the residual.
+3. **Traces:**
+   - Sum-trace key precision equals the exact-hit rate within 1–3 points, so the sum trace adds no information beyond exact matching.
+   - Cross-frame trace-cache hits on residuals come almost entirely from all-zero blocks, which our k=0 / skip / REPEAT paths already code for ~free.
+   - The complement (persistence) fold adds ≤0.3%.
+   - Trace caching does not pay on residual data.
+4. **Where the gap actually is:** entropy of the residual values given a *local heat* context. Heat = log-quantized |left|+|top|+|topleft|/2, already-decoded neighbours, 16 levels, plus the base channel's same-pixel magnitude.
+
+| Clip | H0 | H given heat | H given heat + base channel | LOGOS v0.6 actual | FFV1 |
+|---|---|---|---|---|---|
+| CS:GO | 3.87 | 3.59 | **3.49** | 3.68 | 3.48 |
+| ducks | 4.40 | 4.32 | **4.29** | 4.69 | 4.30 |
+| StarCraft | 2.11 | 1.81 | 1.77 | (payload only) | |
+| MissionControl | 1.18 | 0.90 | 0.87 | | |
+| Hades | 0.82 | 0.55 | 0.51 | | |
+
+All values are bits per residual value. The LOGOS and FFV1 columns are whole-stream bits per byte, which is comparable here because CS:GO and ducks have 0% skip.
+
+The heat-context entropy lands **exactly on FFV1** for CS:GO and ducks, so it accounts for the whole FFV1 gap (5% on CS:GO, 9% on ducks). On structured residuals (screen, game) heat contexts are worth 23–38% of the payload entropy.
+
+**Decision:**
+- Fold cascades and trace caches stay as encoder-side *analysis* tools only. Not on the wire.
+- The next format step is an adaptive binary or range coder of the stage-1/stage-2 values, with context = local heat (+ base channel; + MC tile heat from §22 as a coarse prior). In GF terms, this is "heat selects the kernel" applied to the probability model instead of to an algebraic generator.
+
+## 24. Heat-context entropy coder: prototype results
+
+**Setup.**
+- Prototype: scratchpad hc.c. Input: real v0.6 residual tiles, 12 frames × 6 clips, each with v0.6's exact per-tile bit cost (payload + side).
+- Binarization: zigzag value → bucket = bitlen(v) (unary bins), then mantissa top bit (context), then remaining bits (bypass).
+- Contexts:
+  - heat = log-quantized |L|+|T|+|TL|/2 of decoded neighbours, 16 levels;
+  - base-channel same-pixel magnitude (R/B), 5 levels;
+  - optional tile prior (previous tile's mean magnitude);
+  - optional 4×4 zero-block flags with left/top/base contexts (dead-space exploit).
+
+**A. Adaptive binary range coder (LZMA-style, bit-exact decode verified), bits per value on payload tiles:**
+
+| Clip | v0.6 | order-0 adaptive | + heat | + heat + base | + tile prior | + zero-block flags |
+|---|---|---|---|---|---|---|
+| CS:GO | 3.900 | 3.633 | 3.593 | **3.523 (−9.7%)** | 3.523 | 3.523 |
+| ducks | 4.635 | 4.365 | 4.369 | **4.346 (−6.2%)** | 4.346 | 4.347 |
+| StarCraft | 2.227 | 1.882 | 1.808 | **1.777 (−20.2%)** | 1.778 | 1.778 |
+| MissionControl | 1.190 | 1.099 | 1.013 | **0.968 (−18.6%)** | 0.972 | 0.968 |
+| Hades | 0.848 | 0.868 | 0.770 | 0.749 | 0.751 | **0.746 (−12.0%)** |
+| Hades UI | 1.071 | 1.057 | 0.989 | 0.958 | 0.961 | **0.947 (−11.5%)** |
+
+- The tile prior and zero-block flags are worth ≤1%: the adaptive heat contexts already absorb the dead space. A cold context drives P(0) towards 1, so zeros cost ~0.02–0.05 bits.
+- Decode speed is 30–130 MB/s. That is too slow for 1080p60 (373 MB/s raw) on noisy content.
+
+**B. Static tables, fast path.**
+- Model: per-context 16-symbol alphabet (bucket + mantissa top bit), remaining mantissa bits raw, ideal static code length (rANS reaches it within ~0.1%).
+- Tables are **carried across frames** as a decayed running table: no table cost after the first frame.
+
+| Clip | v0.6 | Static heat tables, carried across frames | Δ |
+|---|---|---|---|
+| CS:GO | 3.900 | 3.542 | −9.2% |
+| ducks | 4.635 | 4.321 | −6.8% |
+| StarCraft | 2.227 | 1.811 | −18.7% |
+| MissionControl | 1.190 | 1.025 | −13.9% |
+| Hades | 0.848 | 0.777 | −8.3% |
+| Hades UI | 1.071 | 0.983 | −8.1% |
+
+- Using the previous frame's tables instead of the current frame's costs ≤0.6%. **The heat statistics repeat frame to frame**, so the model is effectively free to transmit and can be a persistent per-stream state.
+- Static carried tables keep 75–95% of the adaptive gain while allowing a table-driven, interleavable rANS decoder: the multi-hundred-MB/s class.
+- Projected whole-stream effect (payload tiles are 100% of CS:GO/ducks):
+  - CS:GO 2.20 → ~2.42 (FFV1 2.30, x264-medium 2.22);
+  - ducks 1.70 → ~1.82 (FFV1 1.86);
+  - StarCraft 4.6 → ~5.6 (x264-medium 6.5; the remaining gap is motion).
+
+**Decision for v0.7.** Replace the two-stage bitplane payload *and* the k/exception side stream with:
+- per value: a heat-context symbol (16-alphabet) via 4-way interleaved static rANS, plus raw mantissa bits;
+- context = heat(16) × base-channel(6) = 96 tables of 16 symbols, carried across frames;
+- tables refreshed only when drift exceeds a threshold, with a header flag.
+
+The k-depth structure survives only as an encoder-side analysis view. The skip, copy and motion layers are unchanged.
+
+## 25. Gradient-hash mask patching (texture matching), tested
+
+**Test.** Each 8×8 G/Y block of a payload tile is matched against every earlier position, using a rolling 2D polynomial hash computed at all positions. Three keys:
+- (1) exact block;
+- (2) offset-invariant: hash of the horizontal + vertical gradient field, so the patch = candidate + DC;
+- (3) coarse "gradient mask": sign of gradients with a ±4 dead zone, best of up to 16 bucket candidates after DC alignment.
+
+The candidate pool is the previous frame plus the causal part of the current frame. The patch is chosen only if its proxy cost (Σlog2(1+2|r|) + 20-bit vector, +8 bits DC) beats the codec's actual residual for that block. Hash correctness was verified: 2412/2412 identical blocks agree, 0 false collisions, and offset invariance holds.
+
+| Clip | P-frames: exact / offset / coarse wins | P-frame Δ bits | Keyframe: exact / coarse wins | Keyframe Δ bits |
+|---|---|---|---|---|
+| MissionControl (screen) | 0.1 / 0.0 / 1.0% | −1.7% | **9.1 / 2.7%** | **−20.5%** |
+| Hades | 0.4 / 0.1 / 0.3% | −0.6% | 0.3 / 0.1% | −0.1% |
+| StarCraft | 0 / 0 / 0.2% | −0.1% | 0 / 0.2% | 0 |
+| CS:GO | 0 / 0 / 0.1% | 0 | 0 / 0.1% | 0 |
+| ducks | 0 / 0 / 0 | 0 | n/a | n/a |
+
+**Conclusions.**
+- **Offset-invariant (gradient) matching finds nothing**: 0.0–0.1% everywhere. Texture recurring with a brightness shift does not occur in these sources at 8×8.
+- **The coarse gradient mask** finds 0.1–2.7% marginal wins. Not worth a mode.
+- **In P-frames** the skip/copy/motion layer has already taken every repeat.
+- **Exact-hash intra block copy on screen content keyframes is the one real win: −20.5%** (text and UI glyph repeats). This matches what HEVC-SCC hash IBC and AV1 IntraBC exploit.
+- Action: add a block-copy kind with an in-frame vector for keyframes and newly exposed regions. The encoder pays a rolling-hash parse tax (O(pixels)); decode is a memcpy. Gradient and offset hashing: dropped.
+
+## 26. Motion-vector trends across blocks, tested
+
+**Setup.**
+- Motion field: full integer search ±12 per 16×16 tile on G/Y, frames 1–3, 5 clips.
+- (A) Vector predictability: exact-hit rate and entropy of mv − pred for these predictors:
+  - none;
+  - left;
+  - median(L, T, TR);
+  - linear trend 2L − LL;
+  - causal local affine fit over L, LL, TL, T, TR.
+- (B) Residual payoff, measured as G proxy bits Σlog2(1+2|r|) relative to the integer vector:
+  - half-pel and quarter-pel refinement (bilinear);
+  - affine warp: a per-pixel vector interpolated from the 3×3 tile vector field, i.e. the trend applied inside the tile.
+
+| Clip | Raw: hit% / H (b) | Median: hit% / H (b) | Linear: hit% / H (b) | Affine: hit% / H (b) | Half-pel | Quarter-pel | Affine warp | Best of int / ¼-pel / warp |
+|---|---|---|---|---|---|---|---|---|
+| CS:GO | 9 / 7.54 | **39 / 6.34** | 28 / 7.77 | 28 / 7.38 | −3.9% | −4.6% | +3.6% | −4.8% |
+| ducks | 29 / 2.61 | **50 / 2.29** | 34 / 3.38 | 39 / 2.87 | −3.7% | −6.0% | −1.4% | −6.1% |
+| StarCraft | 25 / 5.68 | **64 / 3.14** | 51 / 4.46 | 46 / 4.58 | −7.4% | −9.3% | +5.6% | −9.6% |
+| MissionControl | 94 / 0.58 | **95 / 0.50** | 91 / 0.88 | 91 / 0.78 | −8.1% | −12.3% | +2.5% | −13.1% |
+| Hades | 99 / 0.20 | 98 / 0.22 | 97 / 0.36 | 97 / 0.44 | −2.6% | −4.8% | +43.7% | −5.4% |
+
+**Findings.**
+1. **Vectors are coherent across blocks, but piecewise-constant, not trending.** The median of neighbours is the best predictor everywhere: 39–64% exact on moving content, against 9–25% unpredicted. Linear and affine extrapolation are *worse* than median on every clip. The field is made of regions (objects, background) with sharp boundaries, not smooth zoom/rotation ramps at tile scale.
+2. Median-predicted vector coding: CS:GO 7.5 → 6.3 bits, StarCraft 5.7 → 3.1 bits per vector, against 16 bits raw today. Vectors are ≤4% of bytes, so the gain is ≤0.5% overall. Cheap to do; include it.
+3. **Smooth trend warp (affine/interpolated field) hurts.** It blurs across region boundaries. As a per-tile option it gains only 1–4%.
+4. **The real motion lever is sub-pixel accuracy: quarter-pel cuts residual bits by 4.6–12.3%.** This is the x264 advantage on StarCraft/MissionControl. Costs:
+   - encode: about 16 extra bilinear SADs per motion tile;
+   - decode: one bilinear interpolation per motion tile;
+   - signalling: 2 extra bits per vector.
+5. The full ±12 search here is not v0.6's seeded diamond. Part of the residual gap may be search misses, so v0.6's real integer vectors should be compared in a follow-up.
+
+**v0.7 scope (decided):**
+- heat-context rANS payload (§24);
+- median-predicted vector coding;
+- quarter-pel motion (bilinear);
+- exact-hash intra block copy for keyframes / screen content (§25).
+
+## 27. Differentiation (Gemini thread, re-tested on pristine clips)
+
+**What the thread proposed:**
+- 1D finite differences D1–D3 with running-integrator decode.
+- The **binomial noise law**: D_k multiplies white-noise variance by C(2k,k) = 2, 6, 20, so the difference order must be chosen adaptively.
+- The 2D **mixed partial ∂²f/∂x∂y mod 256 (L+T−TL)**. Its inverse is a separable 2D prefix sum, which is SIMD-friendly (thread claims: 4.4× faster scalar decode than MED, 5.47 GB/s AVX2, only 1.2–2.8 pts below MED).
+- Laplacian, CDF 5/3 and 2nd-order Taylor variants (all weaker on texture).
+- ZigZag beats sign-magnitude and Gray for signed residuals. LOGOS already uses zigzag.
+
+**Test.** All three channels, frames 2–5, per-16×16-tile proxy bits Σlog2(1+2|r|). Operators: MED, ∂x∂y, LEFT, temporal D1 (TSUB) and temporal D2 (2·p1 − p2), alone and as additions to the per-tile selection {MED, LEFT, D1t}.
+
+| Clip | ∂x∂y alone vs MED | D2t / D1t cost ratio | + ∂x∂y in selection (tiles won) | + D2t in selection |
+|---|---|---|---|---|
+| CS:GO | +8.2% | 1.15 | −0.10% (3.4%) | −0.01% |
+| ducks | +9.6% | 1.15 | 0.00% | 0.00% |
+| StarCraft | +16.8% | 1.30 | 0.00% | 0.00% |
+| MissionControl | +16.7% | 1.46 | −0.29% (0.3%) | −0.62% |
+| BBB studio | −0.5% | 1.50 | **−8.74% (3.0%)** | −0.02% |
+| Hades | +11.3% | 1.49 | −1.47% (0.5%) | −0.24% |
+
+1. **The binomial noise law holds on real video.** Temporal D2 costs 15–50% more than D1 on every clip and wins ≤0.6% of tiles. Drop it. The same law explains §26: linear-trend MV prediction is a second difference of the MV field and loses to the median.
+2. **∂x∂y as a MED replacement costs 8–17% on pristine content.** The thread's 1–3 pt gap does not hold here. So the "fast prefix-sum decode" profile is a real ratio tax, not free.
+3. **∂x∂y as an extra per-tile operator** wins big on synthetic smooth gradients (BBB −8.7%, Hades −1.5%) and is free elsewhere. TXOR is chosen for only 0–3% of CODED tiles. **v0.7: replace the TXOR op slot with PLANAR (∂x∂y)**, then confirm in the real codec.
+4. **Decode speed without the ratio tax:** keep MED, but SIMD across independent tiles (lanes = tiles) or wavefronts, instead of switching predictor.
+
+## 28. Lightweight encoder checks (gates and bounds), measured
+
+Encoder-only checks; the bitstream is unchanged and every run is bit-exact. Measured on 120 frames, 1 thread.
+
+| Check | Ratio change | Encode speed |
+|---|---|---|
+| cc gate (`fast=1`): skip the cross-channel variant that <10% / >90% of last frame's payload tiles used; full search every 8th frame | 0 to −0.6% | noise (±8%) |
+| + MV gate (`fast=2`): explicit MV search only if bestcost > 768 or a neighbour / previous-frame tile used an MV | up to −11% (mc3 35.5→31.4, bbb 32.1→29.4, scroll 101.5→97.7) | 0 to +4% |
+| exact branch-and-bound over shapes (`eval_bounded`) | identical | unchanged (prunes ~5%) |
+
+- **Lock-in.** The offline simulation predicted at most −1.4% for the MV gate. In the real encoder the gate conditions on decisions that are themselves gated: once MV use disappears locally, it never gets re-tested, and the loss compounds across frames. Any future gate needs a randomized or periodic per-tile refresh, not just a frame-level one.
+- **Profile.** The real cost is per-payload-tile fixed work, not candidate search: write_tile (cost table and trellis) 28%, best_shape_exact / group_cost ~21%, shape_costs 8%. SAD plus global motion is about 7%. Gating candidates therefore cannot buy more than ~10–20%.
+- **Next speed lever.** Compute the group bit-length histograms once per chosen residual and share them between shape selection and write_tile. Alternatively, let write_tile's trellis cost pick the shape directly. The v0.7 rANS path replaces both anyway, so the search metric should be rebuilt on the v0.7 coder's cost (Σ log2(1+2|r|) proxy) rather than optimized here.
+- **Decision.** Keep `fast=1` as an option (harmless) and keep `fast=2` only for experiments. Do no further gate work until v0.7's cost model exists.
+
+## 29. MSB/LSB deinterleave for less side data (notes §6 + tib-lane PEXT), measured
+
+**Side data share of v0.6 output.** The W stream holds the k values plus the exception high parts.
+
+| Content | W stream share of bytes |
+|---|---|
+| Screen / game: sc, mc3, hgame | 55–64% |
+| csgo | 19% |
+
+On screen and game content, side data is the biggest cost.
+
+**Fixed MSB/LSB split rules vs v0.6.** Tested on residual dumps, best of the row / col / 4×4 group shapes per tile. A positive number means more bits than v0.6.
+
+| Scheme | csgo | ducks | sc | mc3 | hgame | hui |
+|---|---|---|---|---|---|---|
+| A: k = MSB position, 4 b per group, no exceptions | +8.1 | +6.0 | +15.3 | +34.3 | +36.0 | +35.1 |
+| B: A with a repeat flag | +6.5 | +4.4 | +11.5 | +26.4 | +22.7 | +23.6 |
+| C: tile max K + unary drop per group | +5.5 | +3.4 | +10.4 | +25.8 | +21.1 | +22.5 |
+| D: 2-bit tib lanes, top 00 lanes elided (6+2 rule) | +18.2 | +15.2 | +20.1 | +38.6 | +37.7 | +33.8 |
+| E: MSB plane with an outlier bitmap per group | +2.9 | +3.0 | +5.6 | +16.9 | +18.3 | +15.1 |
+
+- **Why they all lose.** v0.6's k plus exceptions already *is* an adaptive MSB/LSB split. Tib-lane elision quantises k to even widths and loses most. Bitmaps of the MSB plane lose to the combinatorial rank.
+- **Where the gain is.** Stop sending the MSB information as a separate side stream:
+  - entropy-code each value's MSB position (bit length) in the heat context;
+  - send the LSBs below it raw.
+- **Measured (heat coder, contexts heat + base channel).** This removes the W stream entirely, and the decoder is still unoptimised adaptive binary.
+
+| Clip | Change vs v0.6 | Encode / decode |
+|---|---|---|
+| csgo | −9.7% | 38 / 29 MB/s |
+| mc3 | −18.6% | 87 / 89 MB/s |
+| hgame | −11.7% | 79 / 75 MB/s |
+
+- **v0.7 payload layout (decided).** Two deinterleaved streams per tile:
+  - **MSB stream:** per value, the bit-length symbol (alphabet 9), plus 1 modelled mantissa bit. Coded with 4-way interleaved static rANS over heat × base-channel contexts, tables carried across frames.
+  - **LSB stream:** the remaining mantissa bits, raw. They are packed with the existing bitplane / PEXT-PDEP primitives (SWAR fallback), so the raw half stays at SIMD speed.
+  - There is no k and no exception list.
+  - The notes' 6+2 tail elision survives only as what the context model learns: the top lanes are free when their probability is ≈1.
+
+## 30. v0.7 built: MSB/LSB payload with heat-context rANS (measured)
+
+This section is the implementation of §29.
+
+**Bitstream.** Full grammar in logos_pack.h and src/logos_pack.c.
+- **Removed:** the v0.6 bitplane payload, the W stream (k values, exceptions) and the group-shape bits. The header arg's low 2 bits are reserved and must be 0.
+- **M stream:** per 4×4 block and channel, a zero flag. Per value of a non-zero block, a 16-ary symbol (bit length + the bit below the top bit). Coded with 8-state interleaved rANS, 12-bit probabilities, 108 contexts:
+  - values: heat(left, top, top-left) × G base;
+  - flags: left/top flag × G flag.
+- **L stream:** the remaining low bits, raw, decoded as a separate pass.
+- **Tables:** backward-adaptive, nothing transmitted. Prior on keyframes, counts halved per frame, renormalised every tile row.
+- **Order:** the payload tiles of a row are coded in groups of 4, interleaved. Contexts use only the magnitudes implied by the symbols, so decode has 4–8 independent chains per group and the LSB stream never blocks the MSB stream.
+- **Encoder search:** the mode search uses the coder's own cost table, in 1/16-bit units (header 128 / 384). Shape selection is gone.
+
+**Results.** 120 frames, 1 thread, all bit-exact. Tests pass with gcc and clang, in scalar and no-SSE2 builds, and under ASan+UBSan including the fuzz test.
+
+| Clip | Ratio v0.6 → v0.7 | Encode fps | Decode fps |
+|---|---|---|---|
+| csgo | 2.2 → 2.4 (−9.8% bytes) | 7.7 → 5.9 | 34 → 15 |
+| ducks | 1.7 → 1.8 | 18.1 → 15.0 | 68 → 31 |
+| sc | 4.6 → 6.2 (+35%) | 19.5 → 18.3 | 78 → 37 |
+| mc3 | 35.5 → 43.5 (+23%) | 30.8 → 38.9 | 147 → 87 |
+| bbb | 32.1 → 37.9 (+18%) | 35.9 → 39.5 | 162 → 91 |
+| hgame | 47.8 → 56.1 (+17%) | 28.4 → 36.7 | 153 → 94 |
+| hui | 114.1 → 129.0 (+13%) | 78.4 → 75.4 | 457 → 234 |
+| scroll | 101.5 → 115.6 (+14%) | 60.6 → 69.6 | 374 → 169 |
+| pan | 146.1 → 169.2 (+16%) | 134.8 → 126.8 | 961 → 403 |
+| clip | 108.0 → 123.4 (+14%) | 67.7 → 74.1 | 383 → 201 |
+
+**Decode-speed findings**
+
+| Change | Effect |
+|---|---|
+| Groups of 4 tiles; register-resident states | No gain on their own |
+| Branch-free renormalisation and value reconstruction | +50% |
+| Row-wise vectorisable encoder loops | +60% encode |
+| Symbol-only contexts | 0 ± 0.5% size; turned the LSB read into a separate pass |
+| 4×4 zero-block flags | −0 to −2.5% size; symbols cut to 28–50% on screen/game; mc3 decode 40 → 65 fps |
+
+- Remaining cost is about 8 ns per MSB symbol in scalar rANS: a lookup chain of context → cumulative table → state update.
+
+**Next speed levers**
+- SIMD rANS: 8 lanes in AVX2, matching the 8 states.
+- Row-level threading: rows are already independent apart from the table snapshot. One option is a separate rANS stream per slice of rows with its own table reset.
+- Mantissa-free fast path for runs of symbol 0 / 1.
+
+## 31. Decode-first restructuring (user direction: take the hit on encode, not decode)
+
+**1. Tables fixed per frame.**
+- No per-row adaptation in the decoder.
+- Per context, the encoder chooses the carried table (backward counts, free) or an explicit table: 16 × 6-bit log-scale weights, 4 steps per octave, sent when it codes smaller.
+- The encoder queues (ctx, sym, state) and resolves the tables at frame end.
+- Size vs per-row adaptive: within 0.1%. Decode +5 to +23% (csgo −5%).
+
+**2. Slices.**
+- S bands of whole tile rows (auto: 1 per 8 rows, max 16), each with its own rANS states and L stream.
+- MED intra prediction treats pixels above the slice as unavailable.
+- The decoder runs one serial header pass (validation, motion vectors resolved), then each slice entropy-decodes and reconstructs its rows on its own thread (pthreads, `lp_config.threads`).
+- Cost: 0.1–0.9% size (flushes + slice-top intra rows).
+
+**Results.** 120 frames, all bit-exact. Tests pass under ThreadSanitizer and ASan/UBSan with forced slices + 4 decoder threads.
+
+| Clip | Ratio | Encode fps | Decode 1T | Decode 4T | v0.6 decode (1T) |
+|---|---|---|---|---|---|
+| csgo | 2.4 | 5.9 | 14.9 | 41.7 | 34 |
+| ducks | 1.8 | 14.5 | 32.4 | 84.9 | 68 |
+| sc | 6.2 | 19.8 | 43.1 | 121 | 78 |
+| mc3 | 43.5 | 42.1 | 101 | 275 | 147 |
+| bbb | 37.8 | 43.8 | 103 | 288 | 162 |
+| hgame | 56.0 | 39.9 | 98 | 257 | 153 |
+| hui | 128.0 | 88.3 | 290 | 731 | 457 |
+| scroll | 115.3 | 76.7 | 228 | 505 | 374 |
+| pan | 167.6 | 146.6 | 538 | 1012 | 961 |
+| clip | 123.0 | 83.4 | 255 | 574 | 383 |
+
+- Scaling is 2.2–2.8× on 4 cores. pan scales least (1.9×), because the serial header pass and per-frame thread creation dominate small frames.
+- v0.6 had no slice structure, so it could not use threads.
+
+**Next, decode-first**
+1. Persistent thread pool: no per-frame create/join.
+2. SIMD rANS over the 8 states.
+3. Encoder RDO with a decode-time term: a per-block raw-packed fast path when the rANS gain is small (cf. Oodle's space-speed trade).
+4. Spend encoder time on better decisions:
+   - two-pass keyframes (decide with the frame's own tables);
+   - exhaustive MV refinement;
+   - quarter-pel.
+
+## 32. Multistream / multithread (user direction: "separate out input streams")
+
+**What changed**
+
+1. **Fully independent slices.** Each slice now has its own H (header), M (rANS) and L (raw) streams.
+   - Nothing crosses a slice edge: intra prediction (MED) treats pixels above the slice as unavailable, and the top MV candidate is 0 on a slice's first row.
+   - Encoder slice jobs run in parallel: decisions, symbol queue and counts. Then one serial step chooses the tables, and rANS runs in parallel per slice.
+   - Decoder slice jobs run in parallel: parse, entropy decode and reconstruct.
+   - Layout: `u16 tl, u8 S, tables, S × (u32 H, u32 M, u32 L), then per slice H M L`.
+2. **Persistent thread pool per context** (`lp_config.threads`). The caller thread takes part, so there is no spawn per frame.
+3. **Global-motion projections cached and banded.**
+   - Lossless means ref == previous cur, so the ref projections are the previous frame's cur projections: compute once, swap.
+   - The cur projection is split into row bands on the pool, with u32 accumulators instead of i64.
+   - Global motion was 22% of encode time and fully serial; it is now about 1/4 of that cost and parallel. The bitstream is unchanged.
+4. **Thread-safe static tables** (`pthread_once`). Before this, creating contexts concurrently from several app threads raced; TSan caught it via lp_multi.
+5. **`tools/lp_multi`**: N independent streams, each on its own app thread with its own encoder and decoder context and `threads_per_stream` workers. Reports aggregate throughput.
+
+**Measured** (4-core container, 120 frames, bit-exact everywhere, TSan/ASan clean)
+
+| clip | ratio | 1T enc | 4T enc | 1T dec | 4T dec | v0.7 (§30) 1T enc / 4T dec |
+|---|---|---|---|---|---|---|
+| csgo 1080p | 2.4 | 6.5 | 19.0 | 16.2 | 48.7 | 5.9 / 41.7 |
+| sc 720p | 6.2 | 21.4 | 61.3 | 42.7 | 118 | 19.8 / 121 |
+| mc3 1080p | 41.7 (43.5) | 47.7 | 117 | 102 | 279 | 42.1 / 275 |
+| bbb 1080p | 37.5 (37.8) | 41.7 | 140 | 100 | 331 | 43.8 / 288 |
+| hui 1080p | 127.9 | 121 | 265 | 314 | 755 | 88.3 / 731 |
+| pan 720p | 167.3 | 188 | 338 | 540 | 869–1150 | 146.6 / 1012 |
+| clip 1080p | 123.0 | 118 | 186 | 256 | 529 | 83.4 / 574 |
+
+**Stream parallelism vs slice parallelism** (lp_multi, 60 frames per stream, aggregate fps)
+
+| clip | 1 stream × 4 thr: enc / dec | 2 × 2: enc / dec | 4 streams × 1 thr: enc / dec |
+|---|---|---|---|
+| csgo | 19.5 / 45.8 | 21.4 / 53.8 | 23.7 / 57.1 |
+| mc3 | 112 / 228 | 94.8 / 246 (before §32.3) | 149–164 / 300–329 |
+| pan | 283 / 565 | 256 / 887 (before §32.3) | 488–539 / 1039–1283 |
+
+- **Stream parallelism wins**: encode 1.3–1.9×, decode 1.2–2.3× over slices on the same 4 cores. Each stream has no serial step, and no rANS/table or pool synchronization per frame.
+- For multistream use `slices = 1`. This gives the best ratio (mc3 34.3 vs 32.4 here) at equal throughput.
+- Slices remain the tool for one stream that must decode faster than one core allows.
+
+**Slice cost (one stream)**
+- mc3 ratio by slice count: 43.5 (S=1), 43.2 (2), 42.8 (4), 41.7 (9, auto), 41.2 (16). bbb: 37.9 → 37.5 at 9.
+- **The cause is entirely the top MV candidate.** An encoder-only test with the candidate crossing slices gives 43.5 at S=9.
+  - About 160 tiles per frame (0.5% of tiles) on slice first rows lose a cheap COPY(cand=top) and become CODED (~40 B each).
+  - Using the previous frame's vector of the tile above instead: zero gain (only 4.7% of boundary vectors are non-zero, and 13% of them match). Reverted.
+- **The slices are needed for load balance.** mc3 4T decode: 183 fps at S=4 vs 280 at S=9, because activity is unevenly spread. The auto default (1 slice per 8 tile rows) stays.
+
+**Gaps / next**
+- (a) Recover the 4% at slice edges without losing parallelism:
+  - the decoder pre-parses all H streams serially (tiny: 1 B per tile) so it can resolve cross-slice top candidates, then decodes payload and reconstructs in parallel;
+  - the encoder fixes up boundary rows in a second pass (re-decide first-row tiles once the slice above is final; accept only if the neighbours that depend on it don't change).
+  - Worth it only for single-stream, many-thread use.
+- (b) Per-frame serial part left in a single stream: load_padded, table choice, and the skip-map and count merges. This is the scaling limit on easy clips (pan 4T enc 1.8×).
+- (c) Frame-level pipelining inside one stream: encode frame n+1's decisions while frame n is rANS-coding. This needs a double-buffered ref.
+- (d) A container or mux for N streams: per-stream ids, interleaved frame packets. This is the natural next step for "separate input streams" as a transport feature, beyond a benchmark.
+
+## 33. Frame-parallel streams: separate in time, not space (v0.8)
+
+**The reasoning challenged.** "Separate streams" was read as spatial: slices, or N independent inputs. A lossless codec has a better axis.
+- The encoder's reference is the previous input frame, which is known before anything is encoded (x264 frame threads must wait for the reconstructed reference; we don't).
+- Every other link from frame n to n+1 in the encoder is either encoder-chosen or only a heuristic:
+  - G1 is transmitted;
+  - the cost table is only an estimate;
+  - pkind and cc_prev_pct are fast-mode heuristics.
+- So a single stream can be cut into frames that run concurrently, without keyframes.
+
+**Tested before building** (bit-exact simulations, 120 frames):
+
+| Test | Result |
+|---|---|
+| Encoder decides with a model k = 2..8 frames stale | ≤ 0.1% (mc3 ±1% noise). No format change |
+| Carried counts join the model D frames late (D = 1, 2, 4, 8) | 0 / 0 / ≤ 0.3% / ≤ 0.5%. Chosen: **LP_DELAY = 4** (format v8), so 5 frames entropy-code at once |
+| Decode work split (1T): entropy vs recon + copy | entropy 63–90% (csgo/sc 90%, hui/clip 63–65%) |
+| S = 1 instead of auto slices | +0.5–4% ratio (mc3 43.5 vs 41.7) |
+
+**Built (v0.8)**
+1. **Format:** `model_frame_end` with a pend ring of LP_DELAY frames. A key frame clears it. Serial calls use it too.
+2. **API:** `lp_encode_frames` / `lp_decode_frames`. Batches mix freely with serial calls: a batch leaves the context exactly as serial coding would (counts, pend, reference, G1, fast-mode state).
+3. **Slots:** threads + 2 slot contexts. The model chain is the only ordered step: start(i) = halve(end(i-1)), and end(i-1) needs the counts of frame i-1-D.
+4. **Encoder:** frame jobs on the pool.
+   - Each slot loads cur and ref from the inputs and recomputes the G projections.
+   - It decides with its own last model, which lags threads + 2 frames.
+   - At its chain step it gets the exact model, then chooses tables, runs rANS and publishes its counts.
+   - Batch output differs from lp_encode by the stale decisions only (sizes within ~1%).
+5. **Decoder: dataflow scheduler.**
+   - Tasks are E(i) (headers + entropy, then counts published at once) and R(i, rows a..b) (recon + output copy, chunks of 4 tile rows).
+   - An idle worker takes the oldest R chunk whose reference rows are done (`rneed` per row, from the parsed vectors), otherwise the next E whose slot is free and whose chain is ready.
+   - No task blocks inside. Output is identical to lp_decode.
+6. **Robustness:**
+   - a corrupt frame in a batch returns the count of good leading frames and never hangs: the failure path still advances the chain, publishes counts and finishes its rows;
+   - unit tests cover a mixed serial/batch stream, a key frame mid-sequence and corruption;
+   - TSan, ASan, the scalar build, clang and a no-threads build are all clean.
+
+**Bugs found on the way** (kept as lessons)
+- **Slot reuse:** "at most F jobs in flight" does **not** imply "frame i−F finished". A fast thread can claim frame i while a slow one still runs frame i−F. Found with an atomic in-use check; fixed with explicit done[] waits.
+- **Batch decision costs:** the slots started from `parent->cost`, which batches never fill (zeros), so frame 0 and the start of every batch came out +30–300%. Now seeded with the start-of-frame model that serial coding would use.
+- **Thread-per-frame wavefront** (an intermediate design): a thread sleeping on the previous frame's rows was idle 1/3 of the time. With per-row lock + broadcast it was worse. Replaced by the dataflow scheduler: hui 243 → 485 fps.
+- **Benchmark artifact:** decoding into a fresh 746 MB buffer page-faulted on every frame (−20% on easy clips). The bench now pre-faults it.
+
+**Measured** (4 cores, 120 frames, fps; frames mode = S = 1, one batch of 120; all bit-exact)
+
+| clip | ratio slices → frames | enc slices / frames | dec slices / frames |
+|---|---|---|---|
+| csgo 1080p | 2.4 → 2.4 | 17.3 / **21.6** | 46.2 / **58.6** |
+| ducks 720p | 1.8 → 1.8 | 41.8 / **53.8** | 86.2 / **115.0** |
+| sc 720p | 6.2 → 6.2 | 59.1 / **71.2** | 124.5 / **155.9** |
+| mc3 1080p | 41.7 → **44.2** | 115.8 / **132.1** | 266.6 / **315.4** |
+| bbb 1080p | 37.5 → 37.9 | **106.6** / 89.5 | **263.5** / 194.8 |
+| hgame 1080p | 55.9 → 55.9 | 102.5 / **121.9** | 266.5 / **323.3** |
+| hui 1080p | 127.4 → 128.5 | 226.4 / **250.3** | **715.9** / 492.3 |
+| scroll 1080p | 115.2 → 115.6 | 200.8 / **223.6** | **613.2** / 547.6 |
+| pan 720p | 167.1 → 168.7 | 259.5 / **339.3** | 1057 / **1305** |
+| clip 1080p | 122.9 → 123.5 | 173.8 / **206.1** | **654.7** / 535.3 |
+
+- Frame mode: better or equal ratio everywhere; encode faster on 9/10; decode faster on 6/10 (+18–33%).
+- It loses decode on recon-heavy clips (hui, clip, bbb, scroll: recon + copy is 26–37% of decode). There, one frame's reconstruction is a sequential row chain per thread.
+- Batches of 16 drain the pipeline at every call: 10–20% lower than one long batch.
+- Memory: +~210 MiB at 1080p for 12 slots (6 encoder + 6 decoder).
+
+**Gaps / next (gap-to-completion)**
+- (a) **Streaming API** (submit / receive) with a persistent pipeline. This removes the per-batch drain, and it is the natural transport shape (frames arrive continuously).
+- (b) **Hybrid frames × slices** for recon-heavy content: chunks of different slices of one frame are independent (MED and candidates don't cross slices), so the scheduler can run them concurrently. Frame progress would be the min over the slices covering the needed rows. This targets hui/clip/bbb. Trade-off: the slice ratio cost (§32), so the default slice count should be small (2) in frame mode.
+- (c) **Lighter decoder slots:** they allocate the encoder buffers (sym, mbuf, lbuf, es, hist) they never use.
+- (d) Output copy (11–15% of decode): write directly into the caller's buffer when w and h are multiples of 16, or offer a padded-output option.
+- (e) The encoder could use the same dataflow idea (decisions → chain → rANS as separate tasks), but encode already scales near-linearly in frame mode.
+
+### 33.1 Exploiting run-ahead (is the overhead worth it?) — measured
+
+Observation (from the slot-reuse bug): with F threads, a fast thread claims frame i while a slow one still runs frame i−F. The question: give fast threads room to run ahead (more slot contexts), or is the memory and staleness not worth it?
+
+**Slot sweep** (threads + x slots, 4T, b120; decode fps; ratio change ±1% = noise)
+
+| clip | +0 | +2 | +4 | +8 |
+|---|---|---|---|---|
+| csgo | 45 | 61 | **63** | 61 |
+| mc3 | 187 | 309 | **325** | 290 |
+| hui | 454 | 552 | 576 | **593** |
+| pan | 1001 | 1241 | **1499** | 1235 |
+
+- **Decoder:** worth it up to +4. Idle time drops by up to 20× (csgo 2.9 s → 0.14 s); +8 loses to memory and cache pressure. Cost: ~18 MiB per slot at 1080p. Default is now threads + 4.
+- **Encoder:** slot waits were already ≤ 0.05 s, so slots are not its limit. Its real wait was the model chain (0.2–0.6 s, 5–15% of thread time). This was an **artificial dependency**:
+  - frame i's model step waited for frame i−1's model step, which comes after i−1's decisions, so one slow frame stalled everything behind it;
+  - mathematically, start(i) needs only the counts of frame i−1−LP_DELAY.
+- **Fix: eager chain.** Whichever thread needs start(i) advances the chain itself (one advancer at a time) and stores per-frame snapshots (7 KB per frame). The decoder's E task is ready as soon as the counts prefix covers i−1−D. A slow frame now delays only frames ≥ its index + D + 1.
+
+**Result** (frames mode, 4T, b120 vs §33 table; fps)
+
+| clip | enc before → after | dec before → after | vs slices 4T dec |
+|---|---|---|---|
+| csgo | 21.6 → 24.0 | 58.6 → 59.0 | 46.2 |
+| ducks | 53.8 → 56.8 | 115 → 132 | 86.2 |
+| sc | 71.2 → 76.9 | 156 → 165 | 125 |
+| mc3 | 132 → **159** | 315 → **348** | 267 |
+| bbb | 89.5 → **155** | 195 → **277** | 264 |
+| hgame | 122 → **147** | 323 → 337 | 267 |
+| hui | 250 → **300** | 492 → 572 | **716** |
+| scroll | 224 → **315** | 548 → **669** | 613 |
+| pan | 339 → **602** | 1305 → 1240 (noise ±10%) | 1057 |
+| clip | 206 → **297** | 535 → **701** | 655 |
+
+- Frame mode now beats slice mode on encode for every clip (up to 2.3×, pan), and on decode for 9 of 10.
+- The only decode loss left is hui (572 vs 716), the most recon-heavy clip. Next step there is gap (b) of §33: concurrent slices within a frame.
+- Lesson: in a dataflow design, check every wait against the true dependency. The chain looked inherent but was an artifact of where the step was placed.
+
+## 34. Pushing back on standard operating procedure: bottleneck sweep (v0.8)
+
+Method: name the convention, measure what it costs us, and build only what the measurement supports.
+
+| # | Convention (SOP) | Measured | Verdict |
+|---|---|---|---|
+| 1 | Every value goes through the entropy coder; noisy content wants a RAW tile mode | Per-tile cost histogram (csgo, ducks, sc, bbb): ≤ 0.2% of payload tiles ≥ 6 bits/value; none ≥ 7. Average ~3 bits/value even on csgo | **Rejected**: RAW mode would never be chosen |
+| 2 | Reconstruct every frame in full (video codecs) vs damage tracking (RDP/VNC) | Skip tiles 80–94% on static clips; 84–95% of their copies avoidable with a 2-buffer ring, 63–90% with 8 slots | **Built** (no format change). Each buffer records the frame it holds; each tile records its last change (from the skip maps). A skipped tile is copied only if it changed since. Serial 1T decode +5–8% (smaller than the share suggested: skip copies are cheap rows) |
+| 3 | The decoder rewrites the whole output frame | Fully static 1080p: decode floor 1.1 ms/frame, mostly the output copy | **Built**: `lp_decode_damage` (caller's buffer holds the previous output; only non-skipped tiles written; a failure or a plain decode in between forces a full write). Static: 883 → 2257 fps (1T); clip +22%, hui +11%. Unit-tested incl. failure and scribble |
+| 4 | Full-resolution global-motion projections | Half sampling with full shift precision: identical vectors, **no speedup** (memory-bound: every cache line still touched) | **Rejected**. Lesson: count passes over memory, not operations |
+| 5 | Each batch slot loads and projects its own reference | Ref = previous frame's padded input, which the previous slot already holds with its projections | **Built**: share them (wait on loaded[i-1]; slot reuse also waits for frame i-F+1). Same bytes; batch encode clip +24%, scroll +23%, pan +20% |
+
+**Where decode time actually goes now:** per-value entropy decode. It is ~4–9 ns per coded value: context from 3 neighbours, rANS, LSB extraction. This holds even on 94%-skip content (hui: ~2 ms per frame for its 6% coded tiles). This is the remaining big lever. The SOP to push back on is "one context-modelled symbol per value, always".
+- Known trade from our own history: v0.6's simpler coding decoded 1.5–2.3× faster (csgo 34 vs 15 fps, pan 961 vs 538) at 10–20% lower ratio.
+- **Next: decode-cost RDO.** Per tile or per frame, the encoder (which we agreed takes the hit) chooses between the rANS heat-context coder and a fast block-width packer, minimising bits + λ·decode_ns. λ is a user knob (archive: λ = 0; live transport: high).
+- **Test first:** measure a per-tile decode-ns model for both coders, then the ratio/speed Pareto curve on all clips before committing to a format change.
+
+**Other open items:**
+- Batch output damage: needs the caller's output ring identity, i.e. an API where output buffers are tagged with the frame they hold.
+- Fuse the encoder's padded load and the projection into one pass.
+- Lighter decoder slots.
+
+## 35. Data retrieval across frames: upstream references and waveform baselines (evaluation)
+
+Constraint: lossless is strict. Every idea here is a *predictor or reference*; the residual is still coded exactly.
+
+**Method.**
+1. A proxy pass (co-located 16×16 tiles, cost ≈ bit length of the zigzag residual), which over-states gains because it ignores our motion and intra modes.
+2. In-codec instrumentation: for the tiles the real encoder still pays for (CODED/MCRES), how many exist *exactly* in history, and how many real bits they cost.
+
+Exact equality is verified byte-wise in any build, so a hash collision can never break losslessness.
+
+**Waveform baselines** (proxy, vs temporal delta; 8 clips)
+
+| predictor | result |
+|---|---|
+| linear 2f₁−f₂ | **worse everywhere** (+1 … +16%): extrapolation doubles the noise, as predicted |
+| median(f₁, f₂, 2f₁−f₂) | identical to f₁ (degenerate) |
+| mean of 2 / 4 past frames (noise averaging) | −0.5 … +17%: content is rarely static long enough |
+| best per tile of {delta, lin, mean2, mean4} | −0.3 … −3.6% (proxy only). Most of it is already covered by our MED/LEFT/TSUB/TXOR/MC choice |
+
+→ **Waveform baselines: not worth a format change.** Geometric (affine/zoom) baselines are untested. The pan clip's gains are pure translation revisits, not warps. Test before building: fit affine per frame on tiles where translational MC fails.
+
+**Upstream retrieval** (in-codec, 120 frames; share of *total* bits held by payload tiles that exist exactly in history, grid-aligned)
+
+| history depth K | mc3 | pan | clip | scroll | bbb / hui / hgame / sc / csgo |
+|---|---|---|---|---|---|
+| 2 | 6.0% | 0.0 | 3.4 | 3.4 | ≤ 0.3% |
+| 4 | 9.8 | 0.0 | 7.0 | 6.4 | |
+| 8 | 11.0 | 5.1 | 7.0 | 6.5 | |
+| 16 | 12.2 | 5.2 | 7.1 | 6.5 | |
+| 64 | 15.8 | 9.2 | 7.1 | 8.0 | |
+
+- **Value is front-loaded and thins out upstream:** dense near the current frame, sparse far back.
+  - clip and scroll: alternating or animated states, all within t−4;
+  - mc3: logarithmic in K;
+  - pan: periodic revisits at ~8 and ~32–64 frames.
+- **Camera content gets nothing.**
+- **User idea, refined: tiered history.** Keep the near tier as full frames (t−1…t−4). Keep the far tier as a content-addressed store holding only tiles that changed (memory ∝ new content, not frames). A hit refreshes the tile.
+
+| store (+ 4 frames) | mc3 | pan | clip | scroll |
+|---|---|---|---|---|
+| 8k tiles (6 MiB) | 10.1% | 0.0 | 7.0 | 6.5 |
+| 32k tiles (24 MiB) | 12.0 | 5.1 | 7.1 | 6.5 |
+| 128k tiles (96 MiB) | **15.9** | **9.2** | 7.1 | **8.0** |
+| (64 full frames, ~400 MiB at 1080p) | 15.8 | 9.2 | 7.1 | 8.0 |
+
+The tiered design gives the same hits as 64 frames at about a quarter of the memory.
+
+**Net after signalling** (≈ 3 bytes per hit: kind nibble + tier/index), from the 128k-store column:
+
+| clip | est. ratio gain |
+|---|---|
+| mc3 | ~15% |
+| clip | ~5.5% |
+| pan | ~5.5% |
+| scroll | ~5% |
+
+**Both objectives:**
+- Hit tiles skip entropy decode entirely (one memcpy): decode gets faster on exactly these clips.
+- The encoder can test the hash before its mode search: encode gets faster too.
+
+**Design sketch (v0.9 candidate).**
+- **New tile kind HIST**, two tiers.
+  - *Near:* frame offset k ∈ {2,3,4} + the tile index in that frame (decoder keeps 4 recon frames; batch slots already hold them).
+  - *Far:* store slot index (17 bits).
+- **The far-tier store is deterministic on both sides:**
+  - non-skipped tiles are appended in raster order at frame end;
+  - a hit re-appends the tile (refresh);
+  - it is a fixed-capacity ring, so the decoder never hashes;
+  - the encoder keeps hash → slot and verifies bytes.
+- **For frame parallelism, the far tier lags like the model chain:** frame i sees store content inserted by frames ≤ i−1−LP_DELAY. The far tier only matters ≥ 8 frames back, so the lag costs ~nothing. The near tier is served by slots (batch) or a 4-frame ring (serial).
+- **Decoder scheduler:** an R chunk containing near-tier hits also depends on rows of frame i−k.
+
+**Test plan before committing the format:**
+- (1) A serial prototype with real signalling: measure the ratio and decode/encode fps on all 10 clips.
+- (2) Shifted (non-grid) hits through a rolling hash on G rows. Scroll content moves by arbitrary pixels; MC covers t−1, but nothing covers t−k shifted.
+- (3) Near matches (MCRES from t−k) in-codec. The proxy suggested csgo −6% and bbb −10% vs a plain delta, but our MC already captures part of that.
+- (4) Pick the store capacity per resolution: about 32k tiles is the knee for 1080p, 128k for long revisits.
+
+## 36. Rotation and Kronecker operations (notes p.1–3 + Gemini thread), verified and measured
+
+**What the notes say, checked by script:**
+
+| Note | Reading | Status |
+|---|---|---|
+| p.1 `MRot[M2]` → rows `2 3 1 2` | 90° clockwise rotation of a kernel | **[verified]** |
+| p.2 `Rot(M)[01]`: `[0 0 1;1 2 0;0 1 1]` → `[1 1 0;0 3 1;1 0 0]` | element-wise XOR with the tib `01` (a value translation, not a spatial turn) | **[verified]** |
+| p.2 `Build(n)[bit]`, `linear(n)[bits]`, "for [bits] in M(n,k) — Kronecker adjacent" | Kronecker product M ⊗ P: each entry is expanded by a bit pattern. `0 ⊗ anything = 0`, hence "0 will always persist". | **[verified]** |
+| p.2 "quaternion depth rotation via GF(4) operations" | The tib XOR table is the product table of quaternions {1,i,j,k} with the sign dropped (Q8/±1 = Klein V4 = the three 180° rotations about the x/y/z axes). Tib XOR composes half-turns. | **[verified]** |
+| p.3 "invert both = 180°" | True for any square tile. On a 2ᵐ×2ᵐ tile, 180° = XOR the Morton address with all-ones, which is the raster read in reverse. | **[verified]** |
+| p.3 "invert either = 90°" | True only for the XOR table, because it is symmetric. In general one inversion is a mirror; 90° = transpose + one inversion. | **[corrected]** |
+| (derived) | All 8 rotations/flips (D4) of a 2ᵐ×2ᵐ tile are GF(2)-affine maps of the Morton address (swap odd/even bits, XOR a mask). They are free to apply in a SWAR / `pshufb` decoder. | **[verified]** |
+
+**Measured in-codec** (v0.8 encoder; tiles/blocks the codec still pays for; 10 clips):
+
+1. **Rotated, flipped and value-translated tile matches.** History t−1…t−32 plus causal intra, 16×16 grid, exact.
+
+   | Match class | Share of total bits, any clip |
+   |---|---|
+   | rotation / flip (D4) only | ≤ 0.04% |
+   | XOR-constant per channel (p.2 `Rot`) | ≤ 0.06% |
+   | add-constant per channel | ≤ 0.10% |
+   | plain exact, for comparison | up to 16% (mc3) |
+
+   **Dead.** Content does not recur rotated or shifted in value. This matches §25 (offset-invariant 0.0–0.1%).
+
+2. **Kronecker structure of the coded residual.** A nonzero 4×4 residual block counts as a hit if it is exactly A(2×2) ⊗ B(2×2) under XOR or ADD.
+   - The XOR and ADD forms find the same blocks, and the factor order does not matter.
+   - Kronecker products beat outer products on the same blocks (KRON 15–18% vs OUTER_XOR 4–9% of residual bits).
+
+   | Clip group | Kronecker hits |
+   |---|---|
+   | pan, clip, scroll, hgame | 15–18% of nonzero blocks, 18–21% of residual bits |
+   | hui | 13% of blocks, 15% of bits |
+   | csgo, ducks, sc, bbb, mc3 | ≤ 0.12% |
+
+   - **Breakdown:**
+     - 90–96% of hits are A ⊗ J₂: residual constant over 2×2 cells;
+     - 4–9% are flat (DC-only) blocks;
+     - period-2 tilings (B-only) are 0.1–0.3%.
+   - **Cause: 4:2:0 chroma.** On those clips 91–99% of 2×2 cells have constant chroma, against 11% on csgo. Every clip with hits is an H.264 4:2:0 recording converted to RGB by ffmpeg (nearest-neighbour chroma). A residual where luma is unchanged but chroma changed is constant over the chroma cell. Pristine sources (mc3 4:4:4, bbb/csgo RGB) show ≤ 0.12%.
+   - **Conclusion:** the Kronecker "win" is a 4:2:0-origin detector, not a property of screen or game content.
+   - **Action:** if real inputs are natively 4:2:0 (NV12 from hardware capture, decoded video), add an NV12/YUV420 input path coded natively (1.5 B/px raw). Do not add an RGB Kronecker mode.
+   - **Test-set flag:** ratios on clip/scroll/pan/hui/hgame carry this 4:2:0 structure. We need pristine RGB screen/game captures for decisions.
+
+3. **Where rotation and Kronecker are established tools (not adopted; recorded for later):**
+   - Walsh–Hadamard = H₁^{⊗n} and the GF(2) Reed–Muller transform [[1,0],[1,1]]^{⊗n} (an XOR-only involution) are Kronecker transforms.
+   - Integer rotation by 3 lifting shears is exactly reversible **[verified, all 256² inputs]**. It is the basis of JPEG 2000 5/3 lossless, IntMDCT and reversible colour transforms.
+   - For lossless coding, prediction + context modelling (JPEG-LS/CALIC, JPEG XL's predictor tree) generally beats reversible transforms. §23 already showed prediction consumes the algebraic structure.
+   - Use: the image/visual track (progressive or scalable decode), not the transport codec's ratio.
+
+## 37. Target = streaming with a user-side decoder (YouTube / Netflix / OBS): gap analysis
+
+**Bitrate reality check.** Same clips, normalised to 60 fps:
+- LOGOS v0.8 lossless, compared with x264 veryfast CRF 23 4:2:0 (typical streaming quality).
+- For scale: YouTube 1080p60 uploads run ~8–12 Mbps, Twitch ingest ~6–8, Netflix 1080p ~5, Netflix 4K ~15.
+
+| Clip | LOGOS lossless | x264 CRF 23 | Gap |
+|---|---|---|---|
+| csgo 1080p | 1244 Mbps | 19.0 | 65× |
+| ducks 720p | 737 | 8.1 | 91× |
+| sc 720p | 214 | 1.15 | 186× |
+| mc3 1080p | 67 | 3.6 | 19× |
+| bbb 1080p | 78 | 1.8 | 43× |
+| hgame 1080p | 53 | 1.2 | 44× |
+| hui / scroll / clip 1080p | 23–26 | 0.4–0.75 | 31–61× |
+| pan 720p | 7.9 | 0.40 | 19× |
+
+**Pushback: strict lossless cannot serve consumer distribution of camera or game video.**
+- The gap is 19–186×. That is the information-theoretic price of keeping sensor noise, not an engineering shortfall.
+- Lossless *does* fit three slots:
+  1. **Screen-content streams** (desktop, coding, UI, slides): 8–26 Mbps at 1080p60 is deliverable on ordinary broadband. 4K Netflix is 15 Mbps.
+  2. **Contribution / ingest**: OBS → server or LAN, in the NDI class (100–250 Mbps), feeding a cloud transcoder.
+  3. **Recording / archive / editing.**
+
+**Architecture options for a user-side decoder:**
+
+| Option | What | Borrow from | Verdict |
+|---|---|---|---|
+| A. Lossless only | Product = screen-content streaming + contribution | RDP/RemoteFX, Parsec, NDI, HEVC-SCC | viable now |
+| B. Two layers | Hardware lossy base (AV1/HEVC, decoded on the user's GPU at ~zero CPU) + LOGOS enhancement layer: exact text/UI regions, or a full residual up to lossless. Users take layers by bandwidth → adaptive bitrate. | MPEG-5 LCEVC (deployed, software-decoded enhancement), SHVC, JPEG XT | research track. The residual over a lossy base is noise-like, so the full lossless layer ≈ lossless cost; the region layer (text/UI) is where it pays. |
+| C. Near-lossless (±δ, JPEG-LS NEAR) | Quantised residual in our predictive loop | JPEG-LS | small change; buys ~2–4×, not 50× |
+
+**Streaming requirements vs v0.8 (the gaps):**
+
+| Requirement | v0.8 state | Needed |
+|---|---|---|
+| Native 4:2:0 input | RGB24 only | NV12/I420 path (OBS's default encoder input; 1.5 B/px), plus I444/RGB as a profile. Lossless relative to the encoder's input format. Also removes the §36 test-set artefact. |
+| Random access / segments (DASH, HLS, CMAF, 2–6 s) | carried model + history chain without end | Segment-start reset of model + history; measure ratio cost at GOP 120/240/360 |
+| Adaptive bitrate ladder | one rate (content-determined) | Option B layers, or lossy rungs from another codec |
+| Client decode | x86 AVX2/SSSE3, pthreads | ARM NEON + WASM-SIMD128 builds. Browser threads need SharedArrayBuffer (COOP/COEP headers). WebCodecs cannot host a custom codec → WASM decode + WebGL/WebGPU present. |
+| Decoder memory on TVs/phones | far tier sized freely (96 MiB) | Levels: store size signalled in the header (e.g. 8k/32k/128k tiles); the decoder declares its level |
+| Live loss resilience (SRT/WebRTC) | any lost frame breaks the chain until the next key frame | periodic refresh / key on loss; references only to acknowledged frames |
+| Live latency | batch mode buffers threads+4 frames (~133 ms at 60 fps) | slices mode for low latency, batch mode for VOD |
+| Container | raw frames | fMP4/CMAF sample entry; OBS output plugin |
+
+**Revised priority:**
+1. NV12/I420 native path + re-baseline every clip in its source format.
+2. Segment resets: measure the ratio cost.
+3. v0.9 tiered history with level-capped store, reset at segment boundaries. pan's 32–64-frame revisits still fit inside a 2 s segment.
+4. NEON + WASM decoder; measure decode fps on phone/TV-class hardware.
+5. Research: an LCEVC-style enhancement layer for screen regions over an AV1 base.
+
+## 38. Scope decision: lossless archive (decoder side); near-lossless VOD only if competitive — measured
+
+**Near-lossless (L∞ ≤ δ) prototype** (scratchpad nl/nl.c):
+- closed-loop, LOGOS predictors (MED intra, temporal with global + local MV, temporal + MED of the difference, R/B from G residual);
+- adaptive heat-context entropy, 30 frames;
+- calibration at δ = 0: 6–11% *below* the real v0.8 ratio, so it is conservative.
+
+**Gain over lossless:**
+
+| δ | PSNR | Ratio vs lossless |
+|---|---|---|
+| 1 | ~50 dB | ×1.2–1.6 |
+| 2 | ~45 dB | ×1.5–2.0 |
+| 4 | ~40 dB | ×2.1–2.8 |
+
+**Against x264rgb / x265 (4:4:4 RGB, preset medium), interpolated to the same RGB PSNR:**
+
+| Clip | δ=1 (~50 dB) ours / best | δ=2 (~45 dB) | δ=4 (~40 dB) |
+|---|---|---|---|
+| csgo | ≥ 1.0 (x264 crf 2: 3.12 at 49.8 dB vs ours 3.31 at 49.9) | 0.85 | 0.56 |
+| ducks | 0.99 | 0.86 | 0.52 |
+| mc3 | 0.39 | 0.32 | 0.35 |
+| bbb | 0.40 | 0.28 | — |
+| hgame | 0.55 | 0.35 | — |
+| clip | 0.39 | 0.23 | — |
+
+- The transform codecs never bound the error: max |error| is 8–200 even at crf 2, against our hard ±δ.
+- **Verdict: near-lossless does not compete for VOD.**
+  - At VOD quality (≤ 45 dB) it is 1.2–4.3× larger.
+  - It ties or wins only around 50 dB on noisy content.
+  - Its real category is guaranteed-error mastering, medical or scientific archive.
+- Kept as a cheap optional mode for later: decoder change = one multiply in the dequantiser. Not a focus.
+- Per the user's rule ("otherwise focus on compression"): **focus = lossless ratio**, archive use, decoder on the user side.
+
+**Lossless standing, refreshed** (120 frames, pristine clips, 1 thread):
+
+| Clip | LOGOS v0.8 | x264 veryslow qp0 RGB | x265 slow lossless | FFV1 L3 | Decode fps, LOGOS vs x264 |
+|---|---|---|---|---|---|
+| csgo | **2.40** | 2.30 | 2.20 | 2.32 | **14.4** vs 4.3 (FFV1 7.2) |
+| ducks | 1.80 | **1.82** | 1.81 | 1.72 | |
+| sc | 6.2 | **6.72** | 6.69 | 2.62 | **30.4** vs 23.7 |
+| bbb | 38.1 | **38.6** | 31.6 | 6.3 | |
+| mc3 | 41.7–44.3 | **56.0** | 49.0 | 4.4 | **89** vs 68 |
+
+- **We lead** on noisy content (csgo), in ratio and with 2–3× faster decode.
+- **We tie** on ducks and bbb (within 1%).
+- **Gaps:** mc3 (screen) −21…−26%, sc (game) −8%.
+
+**What x264 veryslow has that we lack:**
+- 16 reference frames;
+- sub-pel motion;
+- 4×4–16×16 partitions with their own vectors;
+- adaptive CABAC.
+
+**Compression roadmap (archive: heavy encoder OK, decoder must stay fast):**
+1. **v0.9 tiered history** (§35). Measured +15% on mc3 → closes most of the mc3 gap. Archive allows a large store with no segment resets.
+2. **Partition split:** 8×8 sub-tiles with their own mode/MV. First measure the potential in-codec on mc3/sc.
+3. **Sub-pel motion** (deterministic integer filter, exact) for sc-type scrolling games.
+4. **Encoder-heavy search:** exhaustive mode/MV, two-pass per-clip model priors.
+5. **Native 4:2:0 / I444 input** for archiving 4:2:0 sources as-is.
+
+## 39. v0.9 built: tile history (kind 7 HIST) — measured
+
+**Format** (logos_pack.h):
+- **Frame header byte 3** = `key | hist << 1 | noinsert << 6`. The store holds 2^hist tiles (17 = 96 MiB). Its size changes only on keyframes.
+- **Kind 7 HIST:** a 3-byte entry with a 20-bit slot index. Decode = memcpy of the stored tile.
+- **Store update, after each frame, both sides:**
+  - every non-skipped tile is inserted in raster order;
+  - content already stored moves to the head and its old slot is freed;
+  - new content takes the head slot, evicting its occupant;
+  - keyframes empty the store.
+- **Hashing:** a fixed 64-bit hash decides dedupe only. The encoder verifies every match byte for byte, so a collision cannot break losslessness.
+- **Encoder:** a HIST hit seeds the mode search at 384/16 bits; any cheaper mode still wins.
+- **Batch calls:** code frame by frame when history is on (the store is serial).
+- **Insert switch (bit 6):** the encoder skips the store update when under 1% of recently inserted tiles came back as hits (decayed over ~32 frames), except every 16th frame.
+- **Update speed:**
+  - two-pass update: hash all changed tiles, then table work with prefetch 8 tiles ahead;
+  - streaming stores for the tile copy;
+  - ≈ 350 ns per inserted tile: 80 hash, 80–110 copy (bandwidth-bound), rest table misses.
+
+**Results** (120 frames, 1 thread, best of 2, all bit-exact; tests pass under ASan+UBSan, TSan, scalar and clang):
+
+| Clip | Ratio off → on | Bytes | Decode Δ | HIST tiles | Frames without store update |
+|---|---|---|---|---|---|
+| mc3 | 41.7 → **49.6** | **−16.0%** | +8% | 4.5% | 0/120 |
+| scroll | 115.2 → 122.3 | −5.8% | −3% | 2.9% | 0 |
+| pan | 167.4 → 176.8 | −5.3% | −21% | 5.4% | 0 |
+| clip | 123.0 → 129.2 | −4.8% | −9% | 3.0% | 0 |
+| hui | 127.4 → 132.3 | −3.8% | −6% | 0.4% | 22 |
+| bbb | 37.5 → 37.6 | −0.3% | −10% | 0.4% | 0 |
+| hgame | 55.9 → 55.9 | −0.1% | −5% | 0.1% | 74 |
+| csgo / ducks / sc | unchanged | 0 | −9 / +1 / +8% (noise) | 0 | 82–83 |
+
+- mc3 now trails x264 veryslow lossless (56.0) by 11%, down from 26%.
+- **Decode cost** is the insert work (≈ 0.35 µs per changed tile). It is visible where decode is already very cheap: pan's tiles are mostly global-motion copies, giving 562 → 442 fps, still 7× real time.
+- **Open tuning:**
+  - SIMD/CRC32 hash (~3× faster);
+  - refresh HIST-hit tiles without re-hashing (the decoder knows their slot);
+  - a yield threshold measured in saved bits rather than hits (bbb pays 10% decode for 0.3%).
+
+### 39.1 Extensions tested (instrumented v0.9 encoder, real cost function, 120 frames)
+
+On top of v0.9 with a 96 MiB store, for every tile still coded with a residual:
+- **shifted exact:** exact match at *any* pixel position in t−1…t−8 (rolling 2D hash over all windows; self-check 0/2000 errors; matches byte-verified), priced at 5 bytes;
+- **near, older frames:** MC residual from t−2…t−4 at {0, the 4 motion candidates}, 2-byte header;
+- **near, store:** residual against a store tile found by a coarse key (v>>2 or v>>4), 3-byte header.
+
+Saving = the codec's own cost minus the alternative's, as % of total bits.
+
+| Clip | shifted exact | (of which: t−1 with \|v\| 9–64 / > 64; t−2..4) | near, older frames | near, store | **combined** |
+|---|---|---|---|---|---|
+| mc3 | **9.65%** | 5.26 / 4.20; 0.13 | 1.38 | 0.53 | **11.2%** |
+| scroll | 1.87 | 0.07 / 1.71; 0.08 | 1.11 | 0.06 | **3.0** |
+| pan | 2.53 | 0.01 / 0.02; **2.49** | 0.00 | 0.07 | **2.6** |
+| sc | 0.00 | | **1.77** | 0.01 | **1.8** |
+| clip | 0.01 | | 1.14 | 0.05 | **1.2** |
+| hui | 0.02 | | 0.08 | 0.42 | 0.5 |
+| bbb / hgame | ≤ 0.05 | | ≤ 0.23 | ≤ 0.07 | 0.3 |
+| csgo / ducks | 0 | | ≤ 0.11 | 0 | ≤ 0.1 |
+
+**Readings:**
+1. **mc3's biggest remaining loss is a motion-search gap, not history.**
+   - 9.5% of bits are tiles that exist exactly in t−1 at vectors the diamond search (±8 around candidates, global ±64) never reaches: window drags and jumps.
+   - Fix: an **encoder-side hash motion search**. A rolling hash of all windows of the reference gives exact matches at any vector. The decoder only needs a long vector (int16): a plain copy.
+2. **pan's shifted revisits sit in t−2…t−4** (not grid-aligned, so the HIST store misses them). This needs the **near tier as full frames** (3 extra frames, 19 MB at 1080p) plus a vector.
+3. **Near-matches from older frames:** 1.1–1.8% on sc, mc3, scroll and clip. Same near-tier frames, MC residual.
+4. **Near-matches through coarse store keys:** ≤ 0.5%. Not worth a mode.
+5. **Camera content:** nothing, as before.
+
+**Proposed v0.10 (one new tile kind):**
+- Kind 5 is unused in the H stream (skips live in the skip map). It becomes **REF**:
+  - arg = age (t−1…t−4) | residual flag;
+  - +int16 dx, int16 dy (5 bytes);
+  - cc bit = cross-channel for the residual form.
+- Encoder:
+  - rolling-hash exact search over t−1…t−4 (one table per frame, built once per frame);
+  - MC-residual candidates in t−2…t−4.
+- Decoder: keeps 4 reference frames; REF = copy or MC residual from frame t−age.
+- Expected: mc3 +11% (→ ~55, level with x264 veryslow 56.0), scroll +3%, pan +2.6%, sc +1.8%, clip +1.2%. Decode stays a copy or the existing MC-residual path.
+
+## 40. "Phase sum / phasor translation" (NotebookLM domains), checked for codec use
+
+**What is defined:** the notes' terms are SPCW (prime-gap wave) positions folded mod 10 ("Matroska manifold"). The equations (ℙₙ = ∏Gₙ(W_𝔻), φZₙ = CφP_Z + k − 1, ωφ) have no numeric definitions for G, W, C or P, so they cannot be tested as written.
+
+**The one operational counterpart in video:** the Fourier shift theorem. A translation is a linear phase ramp, and **phase correlation** (normalised cross-power spectrum → inverse FFT → peaks) recovers the translations present between two frames in O(N log N), independent of search range.
+
+**Test 1: do the long-vector exact hits of §39.1 sit on phase-correlation peaks?**
+- Hits are the exact matches the codec's search missed; peaks come from G channel, full resolution.
+- The vector is −peak, exactly as the shift theorem predicts.
+
+| Clip | top-1 peak | top-4 | top-8 |
+|---|---|---|---|
+| mc3 (t−1 window drags) | **80%** of saved bits | 81% | 81% |
+| scroll (t−1 jumps) | 0% (top peak is not the jump) | 77% | **100%** |
+| pan (t−2…t−4 revisits) | **99%** | 99% | 99% |
+
+**Test 2: real bytes, encoder-only.**
+- The top non-zero peak is fed as the frame's second global vector G1. It is already in the header and already a 1-byte candidate, so there is no format change and the decoder is unchanged.
+
+| Clip | v0.9 | + phase-correlation G1 |
+|---|---|---|
+| mc3 | 49.6 | **55.2 (−10.1% bytes)**, bit-exact. Level with x264 veryslow lossless (56.0). |
+| scroll | 122.4 | 122.4. Needs 4–8 peaks, and the header carries 2 global vectors. |
+
+**Other items on the slide, mapped:**
+- **Transport scheduling / idle gating:** already built (slices, frame-parallel batches, skip tiles, damage-tracked decode).
+- **Heat code verification:** heat-context model (§24/§30).
+- **Unitary phase rotation, reversible computation:** reversible integer transforms via lifting (§36). Exact, but no ratio gain over prediction for lossless.
+- **Concentric log mapping:** log-polar resampling, i.e. Fourier–Mellin = phase correlation on a log-polar spectrum. It recovers rotation and zoom. Rotation matches measured dead (§36); zoom is untested, low priority.
+- **φZₙ = CφP_Z + k − 1:** an affine recurrence. Taken mod 2ⁿ it is an LCG-style permutation. Golden-ratio multiplicative hashing (0x9E3779B97F4A7C15 = 2⁶⁴/φ) already addresses the v0.9 store.
+- **Prime-gap products ∏Gₙ:** no coding use found. The product grows super-exponentially and carries no statistics of the pixel data.
+
+**Roadmap change (v0.10):**
+1. Encoder: phase-correlation candidate generator, on a 4× decimated frame with an exact refinement search at full resolution.
+2. Format: up to 4 global vectors per frame (candidate list), for scroll-type multi-motion.
+3. Then the REF kind (t−2…t−4 with long vectors) for pan-type revisits and older-frame residuals.
+
+## 41. Deterministic-structure triage of the notebook screenshots (verified)
+
+**Kept (deterministic, verified or built):**
+- **Cayley–Dickson ordered pair → tower field.** GF(16) = pairs (a,b) of GF(4) tibs with β² = β + λ, λ ∈ {2,3} (λ=1 is not a field). Checked exhaustively: tibs `00ab` are exactly the GF(4) subfield (settles the §9 correction); conjugate = Frobenius x⁴; norm x·x̄ is a tib; x⁻¹ = x̄ / N(x). Use: polyform/kernel library arithmetic (nibble = pair of tibs, inverse via one tib inverse plus 2 GF(4) muls). No codec-ratio effect.
+- "Memory Grab & Pass" = v0.9 HIST store / reference addressing (§39). Built.
+- "Streaming heat-diff (Output2 = 1 + heat_diff2)" = skip map + heat contexts. Built.
+- Phase translation = phase correlation (§40), measured −10.1% bytes on mc3. v0.10 candidate.
+- GF4 invariant kernel library (65,536 4×4 kernels): tested §23, no gain on residuals.
+
+**Dropped (no deterministic codec use):**
+- Prime-gap indexing ℙn = ∏Gn(W𝔻): gaps after G1 are all even, irregular, with no O(1) random access (needs a prime table or sieve); ∏ of the first 30 gaps ≈ 2^55 (super-exponential, useless as an address); only 14 distinct values in the first 300 gaps. "Wave domain" has no defined operator.
+- Hopf fibration, Lie log/exp (only for rotation/zoom motion; rotation measured dead in §36), trilinear Hilbert, spectral Laplacian, Recurrence Pattern Correlation (≈ heat contexts plus HIST).
+
+**Prime-related structures that ARE deterministic and usable:** affine permutations x → (a·x+b) mod p (scan orders, hash mixing), CRT/residue number systems (parallel modular arithmetic), golden-ratio multiplicative hashing (already in tile_hash).
+
+## 42. Prime sieves, polar spokes, and the "primes as nodes, complex integers as attachments" scaffold (verified, scratchpad/scaf/scaf.py)
+
+- **Polar spokes are a plotting effect.** Plotting the point (p, p) (radius p, angle p radians) shows spokes because 2π ≈ 44/7 (error 2.5e-3) and ≈ 710/113 (error 5e-7). The spokes are residue classes mod 44 and mod 710. All φ(44) = 20 and φ(710) = 280 coprime classes are filled. Mod 3, 7, 9 and 11 classes are equal within 1.7% (Dirichlet), so a sieve only tells you which classes are empty. It carries no further exploitable structure. Mod 9 adds nothing structural beyond mod 3.
+- **The deterministic form of the scaffold idea is Eisenstein/Gaussian integers as edge vectors.**
+  - An icosahedral geodesic sphere / Goldberg polyhedron of class (m,n) is the Eisenstein integer α = m + nω, with T = N(α) = m² + mn + n².
+  - Counts: F = 20T, V = 10T + 2, 12 pentagons and 10(T−1) hexagons in the dual.
+  - Composition multiplies: GC(α) applied after GC(β) = GC(αβ) (Deza–Dutour 2004). Checked: (2,1)·(1,1) = (1,4), T 21 = 7·3.
+  - The Eisenstein primes are therefore the irreducible subdivision steps: (1,1) T=3 (√3 step); (2,0) T=4 (2 is inert); (2,1) T=7; (3,1) T=13; (3,2) T=19; (5,0) T=25 (5 is inert).
+  - Which rational primes give a step is decided by p mod 3: 3 ramifies, p ≡ 1 splits (chiral pair), p ≡ 2 is inert (step p², achiral). This is where the mod-3 sieve actually matters.
+  - The same T gives distinct spheres when the factorizations differ: (5,3) = (2,1)², while (7,0) = 7 = (2,1)·conj(2,1). Both have T = 49.
+  - Octahedral/cube analogue: Gaussian integers, T = m² + n², with p mod 4 deciding.
+- **Exact icosahedral symmetry:** the 120 unit icosians (quaternions over Z[φ]) are closed under multiplication; verified with exact Q(√5) arithmetic. This is the binary icosahedral group and the vertex set of the 600-cell. It gives rotations with no floating-point drift.
+- **Network-theory match:** the LPS Ramanujan graphs use primes plus integer-quaternion generators to build optimal expander scaffolds.
+- **Compression consequence:** a geodesic sphere with 10T+2 vertices = base solid id + α (2 small integers). The prime factor chain of α gives an exact progressive refinement (LOD) sequence.
+
+## 43. Pre-sanitation masks before coding (measured, 30 frames, v0.10-dev, hist 17)
+
+| Clip | Original | Fixed XOR mask, low 2 bits (dither) | Gray code x^(x>>1) | Histogram compaction |
+|---|---|---|---|---|
+| mc3 | 40.5 | 15.2 | 30.8 | 40.5 |
+| bbb | 53.2 | 28.2 | 32.1 | 53.2 |
+| sc | 5.1 | 3.3 | 3.5 | 5.1 |
+| ducks | 1.9 | 1.8 | 1.6 | 1.9 |
+| csgo | 78.48 MiB | worse | worse | 72.66 MiB (−7.4%) |
+
+- **Dither / position-locked masks** halve the ratio. A known mask adds no information but breaks everything the coder exploits: flat areas, MED smoothness, skip/COPY/HIST equality, and shifted matches, because the mask does not move with the content. H(X⊕M|M) = H(X) is the best case, and the coder cannot reach it.
+- **Gray code** costs 20–45%: predictors and residuals rely on arithmetic closeness, which Gray coding scrambles.
+- **Only a content-locked value map helps:** histogram compaction (per channel, the used values → dense ranks). It is monotone and injective, so hashes, equality and matches survive. It wins where the RGB histogram has interior gaps: csgo uses 220 of 256 values across 0..255, the limited→full range expansion signature of YUV-sourced RGB (OBS/H.264 captures). Cost: a 3×256-bit map per keyframe. No gain where histograms are dense or contiguous.
+
+## 44. GF4→GF3 "crash" operator: merge two tib states, rebuild with a transient tib (measured, scratchpad/mask/crash.py)
+
+Setup: MED residuals as zigzag bytes, 4 frames 1080p. Each tib position is coded given (the higher tibs of the same value, and the same tib of the left and top residuals). For each tib position, the merged pair is the one that shrinks the reduced stream most.
+
+| | mc3, bits/value | csgo, bits/value |
+|---|---|---|
+| byte given heat (codec-like) | 1.359 | 4.907 |
+| tibs, direct | 1.436 | 4.985 |
+| tibs, crash (reduced + rebuild tib) | 1.436 (identical) | 4.985 (identical) |
+| contexts where the merged pair never mixes (rebuild free) | 0% | 0% |
+| rebuild tib guessed by the majority in its context | 92–99% | 57–98% |
+
+- The reduced stream does shrink (mc3 tib0 0.145 → 0.069), but the rebuild tib carries exactly the difference. This is the chain rule, H(X) = H(f(X)) + H(X | f(X)), and it holds in every context. The operator is a binarization (a relabelling of how the symbol is coded), not a source of gain.
+- The rebuild tib could only be dropped in contexts where the two merged states never both occur. On real residuals that is 0%. A majority guess is often right, but the misses must still be sent, and their cost is the rebuild entropy.
+- GF(3) is not a subfield or quotient of GF(4) (characteristic 3 vs 2), so the crash is a set map with no algebraic structure.
+- The case where merging is genuinely free is states that never occur at all. That is per-channel value compaction (§43): csgo −7.4%.
+- Tib-wise coding with tib contexts is slightly worse than the codec's byte-heat contexts (+5.6% mc3, +1.6% csgo).
+
+## 45. Section absent-state collapse, exact in-codec accounting (all 10 clips, 120 frames, v0.10-dev, hist 17)
+
+Instrumented encoder (scratchpad sect/sx.c): every queued rANS symbol is costed with the frame's real table, log2(4096/freq). Per section and symbol group (16-ary value symbols, binary zero flags), the absent set A is chosen. The symbols of the section are then re-costed with their context's table renormalised over the present symbols, log2((4096 − ΣA freq)/freq). Side info is coded adaptively across the clip: cap = the max symbol (17-ary); single = one absent symbol (17-ary); mask = the full absent bitmask (binary, conditioned on bit position and previous bit). Ideal arithmetic: no re-quantisation loss and no decoder table-switch cost, so this is an upper bound. Net = saving − side, as % of the whole file:
+
+| Clip | mask 16×16 | mask 32×32 | mask 64×64 | cap 32×32 | single 32×32 |
+|---|---|---|---|---|---|
+| bbb | +0.63 | +0.42 | +0.24 | +0.36 | +0.20 |
+| clip | +0.30 | +0.19 | +0.12 | +0.17 | +0.07 |
+| csgo | +0.26 | +0.18 | +0.09 | +0.17 | +0.08 |
+| ducks | +0.02 | +0.03 | +0.03 | +0.03 | +0.01 |
+| hgame | **+0.98** | +0.40 | +0.17 | +0.22 | +0.15 |
+| hui | +0.22 | +0.22 | +0.15 | +0.21 | +0.07 |
+| mc3 | +0.40 | +0.33 | +0.23 | +0.30 | +0.09 |
+| pan | +0.30 | +0.29 | +0.24 | +0.24 | +0.10 |
+| sc | +0.36 | +0.35 | +0.22 | +0.35 | +0.10 |
+| scroll | +0.40 | +0.27 | +0.18 | +0.19 | +0.10 |
+
+- **Real number: +0.02 … +0.98%, typically 0.3–0.4% at 16×16 and 0.2–0.4% at 32×32.** That is a third to a quarter of the standalone tib-model estimate (+1.27% at 32×32 on mc3), because the codec's heat contexts and per-4×4 zero flags already capture most low-magnitude structure.
+- Smaller sections always win once the side info is coded adaptively. The single-state collapse (the literal 11→10 idea) is the weakest variant. Per-frame sections give ~0, because the per-frame tables already adapt.
+- The decoder would need per-section renormalised tables (a division or table rebuild in the inner loop) for ≤ 1%. **Not adopted.** Revisit only together with a context-model rework (e.g. adaptive per-section model mixing), where it could come almost for free.
+
+## 46. Adversarial review of v0.10-dev, and fixes (measured; scratchpad review/, review2/)
+
+A review agent tried to break the codec (correctness, robustness, compression cliffs, speed cliffs). Everything below was reproduced. The fixed source is the benchmarked v0.10-dev; the pre-fix source is kept as `tests/bench/versions/logos_pack_v10hc.c`.
+
+**Correctness: no losslessness bug found.**
+- Bit-exact under ASan + UBSan and in optimised builds through `lp_decode`, `lp_decode_damage` and `lp_decode_frames`.
+- Sizes 1×1 … 65535×1, 3840×2160 (the decimation-8 path), odd tiles.
+- Out-of-range configs (negative ranges, slices 99, threads −2).
+- `lp_reset` mid-stream with the decoder not told, and batch calls mixed with serial calls.
+- The existing suite also passes under TSan, in the scalar build and with clang.
+
+**Fixed:**
+
+| # | Finding | Fix | Result |
+|---|---|---|---|
+| C1 | Phase-correlation refinement random-walks on flat SAD (grain, noise, text): the hill climb accepts any lower SAD. Noise pan ±(64..79, 0..7): 80/128 vectors missed; decimation 8: 111/128; text scroll: 68/256. A miss costs the whole frame (P ratio 1.0, 6.2 MB instead of ~60 KB). | Score every offset within ±d of each peak on 96 sampled tiles, stop once all sampled tiles match exactly, then a 1-px climb on the full sample. | 0/128, 0/128, 0/256 missed. Real clips: −0.04% (csgo) … +0.09% (mc3) bytes, i.e. neutral; encode cost about the same. |
+| R1 | `lp_decode_frames` accepted a frame that left trailing bytes in the threaded path (serial path required all bytes): 17 trailing bytes → returns 3 with 1 thread, 10 with 4 threads. | The batch path requires consumed == len, like `lp_decode`. | Both return 3. |
+
+**Open (measured, not fixed):**
+- **A1 integrity (archive scope).**
+  - No checksum anywhere: a flipped payload byte decodes as wrong pixels with no error for the rest of the GOP. Flipping byte 20 of frame 4 gave silently wrong frames 4–8, then frame 9 failed; the keyframe recovered.
+  - Truncation is detected: frames 4–9 fail, and the next keyframe decodes exactly.
+  - FFV1 has per-slice CRCs. Proposal: a per-frame CRC-32C, 4 B/frame (+0.3% even at the static-desktop floor).
+  - **Fixed (bitstream 10):** header bytes 16..19 hold the CRC-32C of the whole frame without those 4 bytes (SSE4.2
+    instruction, 8-way table fallback, both give E3069283 for "123456789"). lp_decode, lp_decode_damage and the batch
+    header scan reject a mismatch before any state changes, so the same decoder takes the next intact frame. Unit test:
+    64 single-bit flips per frame on 10 streams are all rejected, resync is exact, batch decode stops at the bad frame;
+    with the check disabled the test catches 42 to 92 accepted corrupt frames per stream.
+- **R2 recovery:** after a failed frame the model and reference have advanced past it; retry or skip is unsupported. Documented in the header: resume at the next keyframe.
+- **C2 fast layers at the frame edge:** layers at +150 / −170 px/frame in the top bands reach only ratio 4.5–6.6 (G vectors wrong on 4 of 5 P frames); the same layers in the centre reach 13.3. Suspected cause: the Hann window down-weights edges, and only 2 global vectors exist while per-tile vectors stop at ±127.
+- **C3 no sub-pel, zoom, rotation or weighted prediction** (640×368 P frames):
+
+  | Motion | P ratio | P encode |
+  |---|---|---|
+  | Integer pan | 157 | 10 ms |
+  | 0.5-px pan | 3.4 | 91 ms |
+  | Zoom 1% | 4.05 | 107 ms |
+  | Rotation 0.5° | 3.86 | 97 ms |
+  | Fade 3% | 4.36 | — |
+
+  Intra alone gives about 2.3. These clips are also the encode-time worst case, about 1 fps at 1080p.
+- **C4 per-frame byte floor:**
+  - A static 1080p frame costs 1449 B: a 1020 B raw skip map plus 44 B per slice (12 B of lengths and 32 B of rANS state, written even with no symbols). That caps the ratio at about 4300.
+  - Fix candidates: a run-length or rANS-coded skip map, and omitting empty slices' state.
+- **C5 limited palette:** 4 random levels cost 4.8 bits/value against an entropy of 2. There is no palette or value-map mode (a value map gave −7.4% on csgo, §43).
+- **C6 worst-case expansion:**
+  - Noise expands +0.29% at 640×368, up to +14–22% at 16×16.
+  - `lp_max_frame_bytes` (3.13× raw) is about 3× any measured frame, which over-allocates batch buffers.
+- **S1 phase correlation runs at ≥ 8 changed tiles:** 1080p frames with 7 vs 8 changed tiles encode in 5.1 vs 17.6 ms, with equal bytes. Gate it on the changed fraction.
+- **S2 fixed per-frame encoder cost of about 130 µs:**
+  - 16×16 encodes at 5.5 MB/s against 133 MB/s at 1080p.
+  - About 48% of that is clearing and scanning the 256×256 dominant-vector histogram; about 25% is model table rebuilds.
+- **S3 worst-content speed:**
+  - Noise P frames encode at about 1.4 fps at 1080p (the per-tile mode search, not the MV search) and decode at about 6.5 fps.
+- **Suspected:**
+  - A stream header with hist = 20 makes the decoder allocate about 830 MB, and `hist_alloc` frees the old store before range-checking.
+  - threads > 16 creates threads + 4 slot contexts while the pool caps at 16.
+  - `pc_ok` was not cleared after `lp_encode_frames`, so the next serial frame correlated against a stale spectrum (encoder-only). **Fixed.**
+  - The hist = 20 allocation is within the normative range (8–20, a 768 MiB store), so it is by design. A decoder-side memory cap is a future option.
+
+The stress suite (§47, `tests/bench/scripts/gen_stress.py`) turns C1–C5 and the competitors' known weak spots into 24 clips, run against every codec.
+
+## 48. v0.10 final round (measured; tests/bench/RESULTS.md "v0.10 against the field")
+
+**Built (bitstream 10, unreleased, so the version number is unchanged):**
+- Phase-correlation gate: 6 quiet frames (3 lost 2.75% on mc3, where PC use comes in bursts).
+- Decoder: direct slot→symbol table per context (442 KB) and 16-bit rANS renormalisation (state in [2^16, 2^32), one
+  conditional 2-byte read per symbol). Decode 1.15–1.51× faster, size unchanged (−0.001…−0.008%).
+- Value map: a new value that still fits extends the channel's map in an ordinary frame (mask byte | extended << 3, then
+  the new bitmaps); only an overflow drops it. A one-pixel overlay cost +4.29% before, +0.05% now.
+- Quarter-pel motion on explicit-vector tiles: fraction in the 4 spare header bits; header kind 5 (never a stream entry,
+  skips are in the skip map) selects a bicubic filter (Keys a = −0.5, taps /64) instead of bilinear. Both filters are
+  searched and costed per tile. bbb −6.8%, csgo −4.5%, sc −3.2%, mc3 −1.9%, ducks −1.4%. The §26 estimate (−4.6…−12.3%)
+  was a G-only proxy; the real gain is smaller where intra wins anyway.
+
+**Measured and rejected:** frame/tile entropy contexts (< 1%, would cost decode speed), 8×8 motion partitions (0.2–2% at honest
+header cost, +20–40% encode), fast2 (+5–9%), history off (+4–10%).
+
+**Result:** 8 wins of 10 against the best of 16 codecs (losses: sc −5.3% to x264-veryslow, ducks −1.5% to VP9), encoding 3.3–31×
+and decoding 1.5–6.6× faster than the rival where it was timed. Encode on motion content dropped to 0.59–0.84× of v0.10-dev
+(sub-pel search); a fast preset needs a single-filter search.
+
+**Open:** the value map never shrinks (12 transient values: +2.6%); composite streams (webcam inset) need a tile-scoped map;
+remaining sc gap is texture prediction (6-tap, multi-reference).
+
+## 49. Multi-reference panel (v10mr … v10mr5; bitstream 10, still unreleased)
+
+**What it is.** Explicit-vector tiles may predict from any of frames t‑2 … t‑(P+1) since the last keyframe, not only t‑1.
+The encoder declares P per keyframe (`lp_config.panel`: 0 = default 16, −1 = off, max 32; the encoder caps P so the panel
+stays under 512 MiB). The decoder keeps that many extra frames and follows the stream.
+
+**Signalling** (row-sticky reference, in the tile-header stream): `0x50` back to t‑1; `0xE0|v` frame t‑(v+2) (v < 16);
+`0xD0 d` frame t‑d for d ≥ 18. The reference stays set for the rest of the row until changed.
+
+**Search (encoder).** Per tile: quick integer score at 4 positions per panel frame (current vector, distance-scaled
+vector, zero, scaled global G0); phase 2 only for frames whose integer SAD beats t‑1's × MREF_BAR/16; the best
+MREF_TOP frames ± MREF_NBW neighbours get integer refinement, the best MREF_EVAL get quarter-pel and exact costing.
+
+**Coupled-cost gate (v10mr4).** A live panel slows the decoder: tiles predicted from cold frames miss cache, and skip
+tiles need extra copies because `cur` rotates through t‑(P+1). The encoder keeps decayed sums (MREF_DECAY 0.875,
+~8 frames): decode base cost mr_b and extra cost mr_e every frame, bytes saved mr_s and total mr_c on measured frames,
+and keeps the panel live while mr_s·mr_b ≥ MREF_LAMBDA·mr_c·mr_e. The decode cost model (ns per byte / tile / copy,
+MREF_NS_XCOPY 65 per extra skip copy, MREF_NS_COLD 15 per tile into a cold buffer) was refit with a callgrind cache
+simulation (est. cycles = Ir + 10·D1 misses + 100·LL misses). The panel starts asleep; a sleeping panel is still
+searched every 8th frame (dry run) and wakes when it would save ≥ 1/MREF_WAKE.
+
+**Depth fix (v10mr5).** A live panel fills one slot per frame, but the gate judged it after MREF_RAMP (4) frames, so a
+dry-run win at t‑20 woke the panel, it slept before t‑20 existed, and the loop repeated. The dry run now records the
+deepest winning distance and the live panel is judged only once it holds that many frames. Found by `test_far_ref`
+(content repeating every 20 frames). scroll −1.12%, mc3 −0.38%; decode cost flat (0.998× / 1.005× by cache-sim).
+
+**Result (120 frames, h17, 1 slice, size vs v0.10):** sc −3.10%, pan −1.80%, clip −1.21%, csgo −0.83%, mc3 −0.11%
+(−0.49% after the depth fix), scroll −0.10% (−1.22%). All decode exactly. Encode on sc ~1.9× slower (search); decode
+throughput within machine noise.
+
+## 50. Code accounting audit (v10mr5)
+
+gcov over test_pack, the 10 clips under every mode (fast, fast2, slices × threads, batch with panel on/off, damage,
+vmap, no_pcorr, lp_multi) and all 24 stress clips: 99.32% of lines run. Every never-run path was archived
+(`tests/bench/versions/logos_pack_v10mr4_preaudit.c`) or given a test:
+- removed, never ran / superseded: LP_R16=0, LP_SYMLUT=0, PC_EXH=0 paths, LP_CURPF, LP_PPROBE, LP_MRPROBE (265 lines);
+- removed, ran without a reason: panel prefetch (decode A/B: off ≥ on on every clip);
+- kept, reachable only with panel −1: the frame-parallel batch path (now tested by test_integrity and test_batch with
+  panel −1; with the default panel test_batch had been testing serial coding only).
+
+Source 3362 → 2989 lines (−11%), bytes identical on every clip. Analysis switches kept: LP_PTPROBE, LP_DUMP,
+LP_HDUMP, MREF_FORCE.
+
+## 51. sc gap decomposition (v10mr4 vs x264 veryslow qp0)
+
+ours 50.54 MB vs x264 49.38 MB (+2.36%). We win the intra frame; the whole gap is in P frames. x264 factorial: inter
+8×8 partitions each with its own reference are worth 2.4% (single-reference 8×8: 0.85%); intra 4×4/8×8 0.13%. Our
+partition probe (LP_PTPROBE, per-quarter panel reference): 0.88% at 2 B per extra vector, 1.21% at 1 B. Plan to close:
+tile-header entropy coding (~0.5–0.7%, also makes 1 B vectors reachable) + 8×8 partitions with per-quarter panel
+reference (~0.9–1.2%) + entropy contexts (~0.8%, decode cost). `tests/bench/results/sc_gap.txt`.
+
+## 52. Skip-map coding (v10sk)
+
+The skip map (1 bit per tile per frame) was raw. Study on dumps (LP_HDUMP): context left | above | previous-frame bit,
+with a static probability per context per frame, matches adaptive coding (pan 11.0% of raw vs 10.5%).
+
+**Format.** Mode byte: 0 raw; 1 coded, contexts L/U/prev; 2 coded, prev taken as 0 (frames coded in a batch); 3 nothing
+skipped. Coded = 8 × 6-bit addresses into a fixed 64-entry log-odds table of 12-bit probabilities (6 bytes) + u32
+length + binary rANS (L = 2^23, byte renormalisation). Off-frame neighbours count as skipped. The encoder picks raw
+when smaller. Batch decode decodes all maps in order before the workers start.
+
+This is the first use of "an address expands to a table": the stream sends 6 bits per context, the table is fixed.
+
+**Result (120 frames, vs v10mr5):** pan −2.55%, hui −1.92%, clip −1.83%, scroll −1.71%, mc3 −0.79%, bbb −0.64%,
+hgame −0.51%, sc −0.10%, csgo −0.05%, ducks −0.03%. Stress: text_scroll −15.6%, desktop_idle −15.6%, static −2.0%,
+none larger. Decode +0.6% by cache-sim, −0.9% by wall clock (noise).
+
+## 53. Tile-header entropy coding study (designed, not built)
+
+Header bytes are 1.5% of sc and up to ~3% on small-stream clips. Tested on header dumps:
+- per-frame tables: −26…−65% of header bytes; "carry the last table or resend" (the residual coder's rule) does as well;
+- presets by frame-complexity class (trained on the other 9 clips): erratic (csgo +23% without vector prediction) —
+  complexity class does not predict the symbol mix;
+- per-panel window tables (16 frames): best on small clips but need encoder lookahead;
+- **address tables** (generator families: two-sided geometric + zero mass for vectors, top-k + rank decay + floor for
+  kinds; ~9–40 bits per table) chosen per frame among carry / exact / address: within 0–4 points of lookahead.
+- lookahead sweep W = 1, 2, 4, 8, 16: total −50% / −51% / −51% / −51% / −51%; flattens at 4, peaks at 8; 16 is worse
+  on sc.
+
+Decision: build no-lookahead carry | exact | address with vector prediction. Expected ~0.4–1.5% of file on small-header
+clips, ~0.7% on sc. `tests/bench/results/header_entropy.txt`.
+
+## 54. Decisions recorded (Dec 2026)
+
+- **Decoder memory cap is inferred per system, decoder side.** The decoder will read the machine's available memory
+  and derive the largest safe panel and tile store from it, refusing streams that need more, rather than a fixed cap.
+  (Today: no decoder cap; the encoder caps the panel at 512 MiB; a hostile stream may ask for a 32-frame panel and a
+  768 MiB store. `hist_alloc` frees the old store before checking the new size — fix with the cap.)
+- **4K is a v2 shipping requirement**, tabled for now.
+- Tuning is checked on held-out data: `tests/bench/scripts/tune_matrix.py` (§55).
+
+## 55. Tuning matrix (benchmark panel)
+
+`tune_matrix.py` runs every encoder tuning variant (`tune_variants.txt`: each knob one step down and up, panel size,
+gate, search, phase correlation, quarter-pel filter) against the shipped settings on any clip directories, verifies
+every round trip, and splits results into "tuned" (the 10 clips every constant was chosen on) and "held-out" (any new
+clip, and the synthetic stress set). A variant that wins on tuned clips but loses on held-out ones is flagged OVERFIT.
+New clips need only a `manifest.csv` (name,W,H,frames) or a name like `name_1920x1080.rgb`.
+
+## 56. Call-overhead check and memcheck clean-up (v10sk2)
+
+No recursion in the codec, and call overhead is < 0.3% (every frequently called function does 176–5500 instructions per
+call), so tail-call work has nothing to gain. The profile found decoder-side zeroing instead: the 16 panel frames were
+calloc'd (8% of instructions when a process re-creates decoders). Panel slots are now malloc'd with only the 32-byte
+read-past tail zeroed (a slot is read only after a full frame is written into it). The value-map remap now converts
+only buffers that can still be read (ref once a frame exists, panel slots below pan_n): test_pack under memcheck went
+from 1.3M errors to 0. Bytes identical. `tests/bench/results/call_profile.txt`.
+
+**First run (Dec 2026, 912 cells, all lossless):** no OVERFIT flags; the shipped settings hold. The held-out set exposed
+one large gap: the panel gate. With the panel forced live, subpel_pan is 73% smaller, shake 21%, fence_pan 7% (30–60
+frame clips): the panel starts asleep and probes every 8th frame, so on short motion clips it wakes late. Next
+compression item ahead of header coding. Results in RESULTS.md "Tuning matrix, first run".

@@ -1,0 +1,12 @@
+# motion-partition probe (LP_PPROBE, debug only): every non-skip/copy/hist P tile also tries 4 x 8x8 sub-tiles, each with
+# its own quarter-pel vector (seeded from tile vector, candidates, 0; diamond + qpel). Gain = encoder cost model
+# (1/16 bit) of the composite residual vs the tile's chosen mode, minus header. 30 frames, 1T S1 h17, quarter-pel build.
+# clip total_bytes | full entry (+12 B/tile): wins gain | compact (quadrants within +-2 px of base, +6 B): wins gain
+mc3   4509572  | 6068  74528  (1.65%) | 8780  91063 (2.02%)
+sc   15529597  | 6805  65262  (0.42%) | 12257 71172 (0.46%)
+ducks 44198235 | 14330 86503  (0.20%) | 24531 166536 (0.38%)
+csgo 72320763  | 42272 428264 (0.59%) | 65822 639285 (0.88%)
+bbb   3468088  | 1343  23686  (0.68%) | 1856  27880 (0.80%)
+hgame 4668299  | 1964  27231  (0.58%) | 1113  9354  (0.20%)
+# first pass with optimistic header (3 extra vectors at 16 / 8 bits): mc3 2.7/3.5%, sc 0.8/1.3%, ducks 0.5/0.8%, csgo 1.0/1.4%, bbb 1.0/1.2%, hgame 0.9/1.1%
+# probe encode time +20..40% (4 quadrant searches per tile)

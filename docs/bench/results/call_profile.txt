@@ -1,0 +1,14 @@
+# call-overhead / tail-call check (v10sk -> v10sk2). callgrind, -O3 -march=x86-64-v3, hui 12f and sc 8f, h17 S1
+## recursion: none in the codec (lp_destroy frees its slot contexts only). GCC already emits sibling calls as jumps at -O2+.
+## call overhead: every function called more than ~1000 times does 176-5500 Ir per call (sad_at 176, chan_cost 3400-5500,
+##   fetch_sub 4300); a call+ret is ~5-10 Ir -> < 0.3% of encode or decode. Nothing to gain from call/tail-call changes.
+## found instead: decoder-side calloc memset = 8.2% of a lp_mx child's Ir (90 calls, 3.8M Ir each): the 16 panel frames
+##   (6 MB each at 1080p) were calloc'd; glibc must zero them whenever it reuses heap (lp_mx re-creates decoders; also any
+##   app that reopens streams). Not in the timed region of lp_mx.
+## change 1: panel slots malloc'd, only the 32-byte read-past tail zeroed. Safe: a slot is read only after a whole frame was
+##   written into it (decoder rejects references beyond pan_n). Reopen test (create, decode 2 frames 1080p, destroy; 11x):
+##   best 46.5-46.9 ms -> 45.4-45.8 ms (~1-1.5 ms per open). Bytes identical (hui, sc, pan).
+## change 2 (memcheck, found by change 1): vmap_remap converted ref before any frame existed and every panel slot including
+##   unwritten ones (pre-existing: 1,310,720 memcheck errors from 3 contexts in test_pack). Now: ref only if have_ref, panel
+##   slots below pan_n (each side remaps what it can read). Harmless before (byte LUT, in bounds) but it hid real errors.
+##   test_pack under memcheck: 0 errors. Bytes identical with vmap on/off: csgo_cm mc3_cm sc_cm ducks_cm hui (30f).
