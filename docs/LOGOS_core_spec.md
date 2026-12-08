@@ -1657,3 +1657,38 @@ coder. Whole-tile IBC = the copy-only case. Free header values: 0x9_, 0xB_, 0xF_
 In-frame vectors need ±8191 px (4K/v2): 28 bits. Build order: whole-tile IBC (text/desktop gains, decode = memcpy),
 then the split (UI quarters + sc/mc3 motion partitions, spec §51). Positioning (archive and datasets first, real-time
 capture second; target content = pristine synthetic RGB) makes both worth more than on camera footage, where they are 0.
+
+## 59. Intra block copy, built (v10ibc)
+
+Whole-tile IBC from §58, built. Header value 0xB_ (COPYMV with the cross-channel bit, never used by COPYMV): 4 bytes, the
+low nibble + 3 bytes = dx (signed 14 bit) << 14 | dy (signed 14 bit), ±8191 px (4K-ready). The decoder copies the 16×16
+block at (x+dx, y+dy) of the frame being reconstructed; valid sources lie fully above the tile row (any slice) or fully
+left of the tile. Allowed on keyframes; no payload; a reference prefix before it is invalid. Header-stream REPEAT works
+on it (entries are compared over their full length), so a run of tiles with one vector costs ~1/16 B each.
+
+**Slices.** Restricting sources to the tile's slice lost a third of the gain at the default slicing (text_scroll
+−10.8% vs −14.3%, mc3 −1.4% vs −2.8%). Sources may lie in any slice above: the threaded slice decoder keeps per-row done
+flags (mutex + condvar) and a row with such a copy waits for its source rows. Slices are taken in index order, so every
+slice waited on is running or done: no deadlock; a failing slice marks all its rows done. The batch (frame-parallel)
+decoder reconstructs a frame's rows in order and needs nothing.
+
+**Encoder.** Per frame, a 32-bit 2D rolling polynomial hash of every 16×16 position (row hash along x, column roll along
+y; the column pass vectorises), bucket heads sized for ~16 positions per bucket (cache-resident), chains inserted in
+reverse raster order so a lookup walks sources top-down and stops at the first one below the tile. Candidates are
+verified by memcmp. The slice's previous IBC vector is tried first. An exact copy (cost 3 B over a coded tile's header)
+ends the tile's motion search; coded operators still run and win when cheaper.
+
+**Gate.** The table costs ~28M instructions per 1080p frame. Copies per coded tile separate content: games ~1/1000,
+real scrolling ~1/300, screen text 1/300…1/25, keyframes 9–77%. Built on keyframes; on P frames while the previous
+frame had ≥ 2 copies and ≥ 1/512 of its coded tiles (fast preset 1/64), with 2 frames of tail; otherwise a probe every
+8th frame. Encoder cost vs off (16 frames incl. keyframe): hgame +2.9%, clip +4.5%, scroll +12.8% (stays on, −0.3%
+bytes), park_joy +0.5%.
+
+**Measured** (`tests/bench/results/ibc_build.txt`, `ibc_cells.csv`, auto slices, 52 clips, all exact): geomean −0.63%,
+held-out −0.79%, tuned −0.21%. text_scroll −13.95%, checker_dither −7.71%, desktop_idle −6.51%, mc3 −1.22%, scroll /
+hui / two_fast_layers −0.17…−0.18%, portrait_ui −0.12%; camera clips, csgo, sc 0; worst parallax3 +0.077%, clip +0.008%.
+Decode gets cheaper: instructions text_scroll −42%, mc3 −7.3% (a copy is a memcpy instead of entropy decoding and
+prediction). The probe's upper bound (§58: text_scroll 32%) assumed one slice and charged no side effects; one slice
+gives −15.6%.
+
+Next (§58 decision): the 8×8 split (quarters with their own source, IBC included, and one 16×16 residual).

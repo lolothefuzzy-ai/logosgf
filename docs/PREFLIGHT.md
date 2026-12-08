@@ -45,7 +45,8 @@ Scope: everything measured from v0.6 through v10sk (spec §1–48 in `LOGOS_core
 |---|---|---|
 | panel gate wakes too late on short motion clips | forced live: subpel_pan −73%, shake −21%, fence_pan −7% (tuning matrix) | found Dec 2026, not fixed |
 | header entropy coding (no lookahead: carry / exact / address, vector prediction) | headers −34…−65%: ~0.4–1.5% of file on small-header clips, ~0.7% sc | designed, not built |
-| 8×8 partitions, own panel frame per quarter | sc 0.9–1.2%, mc3 ~3%, bbb ~1.4%, csgo ~0.9% | rejected in §48 at single reference; re-opened by the panel |
+| intra block copy (whole tile) | text −14%, desktop −6.5%, mc3 −1.2%, 52-clip geomean −0.63% | built Dec 2026 (v10ibc, spec §59) |
+| 8×8 split: quarters with their own source (t-1, panel frame or IBC), one residual | sc 0.9–1.2%, mc3 ~3%, bbb ~1.4%, csgo ~0.9%; UI quarters 1.4–2.4% (§58) | next; rejected in §48 at single reference, re-opened by the panel and IBC |
 | 6-tap sub-pel filter (x264's) | — | open since §48, never probed |
 | entropy contexts (prev-frame tile heat, adaptive top LSB) | 0.3–0.8% | rejected for decode cost; ducks may need it |
 | empty-slice state (44 B/slice/frame) | static-frame floor | open (§46 C4, skip-map half done) |

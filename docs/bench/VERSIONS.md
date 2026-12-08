@@ -14,14 +14,15 @@ Bitstream 10 is unreleased, so versions after v0.10 changed the format without a
 
 | tag | status | what |
 |---|---|---|
-| `src/logos_pack.c` | **IN USE** | = v10sk3 (+ analysis-only `LP_IBCPROBE`, off by default) |
-| v10sk3 | **IN USE** (last snapshot) | panel gate starts live after a keyframe, no probe backoff for that start, probes every 4th frame. Spec §57 |
+| `src/logos_pack.c` | **IN USE** | = v10ibc |
+| v10ibc | **IN USE** (last snapshot) | intra block copy (header 0xB_), sources in any slice above, gated table build. Spec §59 |
 
 ## Main line (newest first)
 
 | tag | bitstream | status | what it added | spec |
 |---|---|---|---|---|
-| v10sk3 | 10 | IN USE | see above | §57 |
+| v10ibc | 10 | IN USE | see above | §59 |
+| v10sk3 | 10 | LINEAGE | panel gate starts live after a keyframe, no probe backoff for that start, probes every 4th frame | §57 |
 | v10sk2 | 10 | LINEAGE | panel slots not zeroed at allocation, value-map remap only of readable buffers (memcheck clean) | §56 |
 | v10sk | 10 | LINEAGE | skip map coded: L/U/previous-frame contexts, 6-bit probability address per context, binary rANS | §52 |
 | v10mref5 | 10 | LINEAGE | gate depth fix + code audit (−373 lines; all removed code is in v10mr4_preaudit) | §49–50 |
@@ -55,7 +56,7 @@ Bitstream 10 is unreleased, so versions after v0.10 changed the format without a
 | v10hc | v0.10-dev with the hill-climb refinement of phase-correlation peaks | replaced by the exhaustive window (v10dev) | `README.md`, sweeps |
 | gate-start variants (not saved; the code is in v10sk3 behind MREF_START / MREF_NOINITFAIL / MREF_PROBE, except dense early probing) | dense probing after a keyframe (MREF_START 1, MREF_EARLY 8/16), start live without the backoff fix | start live + no backoff + probe 3 shipped; dense probing rejected | `results/gate_start*.{txt,csv}` |
 
-Analysis switches still in the live source (off by default, produce no bitstream change): `LP_PTPROBE` (8×8 partition
+Analysis switches still in the live source (off by default, produce no bitstream change): `LP_IBCPROBE` (IBC / 8×8 quarter probe, §58), `LP_IBCLOG` (IBC hits per frame), `LP_IBC` / `IBC_XSLICE` / `IBC_NOSEARCH` (encoder ablations), `LP_PTPROBE` (8×8 partition
 probe), `LP_DUMP` (entropy-context dumps), `LP_HDUMP` (header and skip-map dumps), `MREF_FORCE` (panel always live,
 gate calibration), `LP_SUBPEL` / `LP_QFILT` / `LP_MREF` (encoder ablations).
 

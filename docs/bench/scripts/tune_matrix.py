@@ -4,7 +4,7 @@ cell is a verified round trip (lp_mx compares each decoded frame). Throughput is
 time a chosen variant with run_timing.sh.
 
 usage: python3 tune_matrix.py [--src FILE] [--variants FILE] [--bin DIR] [--out DIR] [--lanes N] [--frames N]
-                              [--only a,b] CLIPDIR [CLIPDIR...]
+                              [--only a,b] [--slices N] CLIPDIR [CLIPDIR...]
   CLIPDIR   raw rgb24 clips (*.rgb). Sizes from CLIPDIR/manifest.csv (name,W,H,frames[,...]) if present, else
             from the file name (name_1920x1080.rgb or name_1920x1080_60.rgb), else the built-in table of the 10 tuning
             clips. Frames: the whole file (or the manifest), capped by --frames (default 120; 0 = no cap).
@@ -30,6 +30,7 @@ ap.add_argument("--out", default=os.path.join(HERE, "..", "results"))
 ap.add_argument("--lanes", type=int, default=os.cpu_count() or 1)
 ap.add_argument("--frames", type=int, default=120, help="cap per clip (0 = whole file)")
 ap.add_argument("--only", default="", help="comma-separated clip names")
+ap.add_argument("--slices", default="1", help="slices per frame passed to lp_mx (1 = default; 0 = the codec's automatic count)")
 ap.add_argument("--cflags", default="-O3 -DNDEBUG -std=c11 -march=native -D_GNU_SOURCE -DLP_THREADS=1")
 a = ap.parse_args()
 
@@ -103,7 +104,7 @@ jobs.sort(key=lambda j: -j[1][2] * j[1][3] * j[1][4])
 def run(j):
     (vn, defs, env), (cn, path, W, H, N, grp) = j
     e = dict(os.environ, **env)
-    r = subprocess.run([built[" ".join(sorted(defs))], path, str(W), str(H), str(N), "17", "1", "1", "0"],
+    r = subprocess.run([built[" ".join(sorted(defs))], path, str(W), str(H), str(N), "17", a.slices, "1", "0"],
                        stdin=subprocess.DEVNULL, capture_output=True, text=True, env=e)
     f = r.stdout.split()
     row = dict(variant=vn, clip=cn, group=grp, W=W, H=H, frames=N, bytes=f[0] if f else "", raw=f[1] if f else "",

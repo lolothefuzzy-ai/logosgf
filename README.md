@@ -2,7 +2,7 @@
 
 **Status:** research codec. This repository holds the documentation only for now; the source (C, CMake) follows
 once testing is complete. Paths such as `src/`, `include/`, `tests/` and `build/` refer to the source tree. The format is not frozen: bitstream 10 still changes without a version bump until release. Current
-source = v10sk3 ([version history](docs/bench/VERSIONS.md): what is in use, what is a benchmark anchor, what is archived
+source = v10ibc ([version history](docs/bench/VERSIONS.md): what is in use, what is a benchmark anchor, what is archived
 research). Open items before release: [PREFLIGHT.md](docs/PREFLIGHT.md).
 
 Header-shaped tile packages for lossless video. The tile header byte chooses the residual operator
@@ -37,16 +37,19 @@ window, FFT up to 512x512, each peak refined at full resolution by an exhaustive
 It finds fast motion far outside the explicit search (e.g. +-150 px layers, (-130,+5) grainy pans) at about 10 ms per
 1080p frame; `lp_config.no_pcorr = 1` restores the v0.9 choice. Spec §46.
 
-Since v0.10 (bitstream 10, spec §48–57):
+Since v0.10 (bitstream 10, spec §48–59):
 - **Per-frame CRC-32C**, value map (channels with ≤ 232 values coded as ranks), quarter-pel motion with a bilinear or
   bicubic filter chosen per tile, decoder symbol LUT with 16-bit rANS refill (v0.10 release candidate).
 - **Multi-reference panel** (`lp_config.panel`, default 16 frames): explicit-vector tiles may predict from t-2 ..
   t-(P+1). An encoder gate keeps the panel live only while the bytes it saves outweigh the decode time it adds.
 - **Coded skip map**: 3 contexts (left, above, previous frame), a 6-bit probability address per context, binary rANS.
+- **Intra block copy** (header 0xB_, 4 B): a tile copied exactly from the already decoded part of the same frame, from
+  any slice above (repeated text, UI, tiled patterns). Screen text −14%, desktop −6.5%, camera footage unchanged;
+  decoding gets cheaper where it is used. The encoder builds its block index only while copies pay (spec §59).
 - Results since v0.10 and the tuning matrix (tuned vs held-out clips): [RESULTS.md](docs/bench/RESULTS.md).
 
 Benchmarks, stress suite and charts: [docs/bench](docs/bench/README.md), findings in
-[tests/bench/RESULTS.md](docs/bench/RESULTS.md).
+[docs/bench/RESULTS.md](docs/bench/RESULTS.md).
 
 Build (Linux/macOS):
 
