@@ -1692,3 +1692,39 @@ prediction). The probe's upper bound (§58: text_scroll 32%) assumed one slice a
 gives −15.6%.
 
 Next (§58 decision): the 8×8 split (quarters with their own source, IBC included, and one 16×16 residual).
+
+## 60. Split tile, built (v10split)
+
+The §58 decision, built. Header value 0x9_ (kind 1 with the cross-channel bit, never used by COPY), 2–18 bytes:
+e0 = 0x90 | res (a 16×16 payload follows, coded like kind 4) | cc << 1; e1 = a 2-bit type per 8×8 quarter (raster
+order), then per quarter: MV 3 B (fraction | ref << 4, int8 dx, dy; ref 0 = t-1, r = panel slot r-1; bilinear only),
+IBC 4 B (as the 0xB_ entry, 8×8 source in the frame being decoded, same causal rule), SAME 0 B (the previous quarter's
+source), COLOC 0 B (co-located t-1; zero prediction on keyframes). Keyframes allow IBC / SAME / COLOC. A split tile's
+MV candidate for its neighbours is its first t-1 MV quarter (0 if none), the same on both sides; ignoring this (0
+always) cost csgo +2.4%. The threaded decoder waits for IBC quarter source rows as for whole-tile IBC.
+
+**Encoder.** Tried on tiles whose best coding costs > 12 B (P frames; keyframes only while the IBC table is built).
+Per quarter: an exact 8×8 IBC match (second hash table, 8×8), a t-1 search (seeds: zero, the tile vector, the four
+candidates, the previous quarter; integer diamond from step 4, then half- and quarter-pel rings) and, when the panel
+is live, the tile's two best panel frames by integer SAD if they beat t-1's tile SAD. Choice per quarter by SAD +
+24 per side byte; consecutive equal sources become SAME; one source for all four is left to the tile modes. Two
+composites are costed exactly (t-1 only, and panel allowed when a panel quarter was chosen) and the cheaper is kept:
+choosing by SAD alone let a panel quarter displace the t-1 source and lost on two_fast_layers (+0.42%). Keyframe
+splits need four exact quarters (a zero-predicted quarter costs more than its estimate: hui +0.3% otherwise). A tile
+whose header entry would repeat the previous one is charged only the repeat (~0 B), so a split must beat that.
+
+**Speed.** Quarter SAD in SSE2 with early exit (bytes identical): encoder instructions vs no split ducks +18.4%,
+csgo +14.1%, mc3 +14.0%, with panel quarters mc3 +17.6% (shake +8.4% for −3.6%). Rejected: a SAD pre-gate before
+residual costing (no saving: the composite always beats the tile vector on SAD) and a win-rate gate (win rates do
+not separate content: ducks wins 15% of tries by tiny margins). Fast preset: split only on full-search frames and
+where the previous frame's tile or the left / upper tile was split: +1…+5% encode, about half the gain (mc3 −1.4%
+of −2.7%). Decoder: instructions text_scroll −32%, mc3 −2%, shake −1.6%; a quarter is a copy or one bilinear fetch.
+
+**Measured** (`tests/bench/results/split_build.txt`, `split_cells.csv`, `split_pan_cells.csv`; auto slices, 52 clips,
+all exact). t-1 quarters: geomean −1.96% (held-out −2.30%, tuned −1.01%): text_scroll −26.1%, fence_pan −9.5%,
+desktop_idle −8.8%, shake −8.8%, parallax3 −7.6%, sprites −6.6%, two_fast_layers −4.0%, checker_dither −3.5%, scroll
+−3.1%, mc3 −2.3%, hgame −2.0%, csgo −0.9%, bbb −0.8%, UI form factors −0.5%, sc −0.26%, camera −0.15…−0.25%; worst
++0.004%. Panel quarters on top: −0.29% (held-out −0.36%): shake −4.4%, fence_pan −2.4%, parallax3 −1.9%, rotate
+−1.4%, checker_dither −1.1%, zoom −1.0%, sprites −0.9%, csgo −0.2%, sc −0.07%; worst noise +0.001%. In total about
+−2.2%. sc gains 0.33% where §51's probe put 0.9–1.2%: the probe assumed 1–2 B per extra vector; ours are 3 B
+uncoded, so header entropy coding (task 11, vector prediction) is the next lever for sc.

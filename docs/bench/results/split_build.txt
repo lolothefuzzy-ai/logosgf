@@ -1,0 +1,62 @@
+8x8 split tile (header 0x9_), built Dec 2026 -- measurements (spec section 60)
+================================================================================
+Build: gcc -O3 -march=x86-64-v3 -DLP_THREADS=1. Bytes from lp_mx (hist 17, 1 thread). Instruction counts: callgrind,
+encoder = inclusive lp_encode (--toggle-collect), decoder = the forked decode child. Wall clock on this VM is noise.
+
+1. Full matrix, split with t-1 quarters only (SPLIT_PAN=0) vs LP_SPLIT=0
+   tune_matrix.py --slices 0, 120 frames cap, 52 clips, all 104 round trips PASS
+   files: split_cells.csv / split_summary.csv
+     geomean   tuned -1.013%   held-out -2.302%   all -1.956%
+     text_scroll -26.09  fence_pan -9.45  desktop_idle -8.81  shake -8.80  parallax3 -7.60  sprites -6.58
+     two_fast_layers -3.97  checker_dither -3.51  scroll -3.11  mc3 -2.30  hgame -2.02  rotate -1.09
+     csgo -0.93  hgame_late -0.88  bbb -0.83  subpel_pan -0.61  hui -0.56  portrait_ui -0.56  ultrawide_game -0.51
+     sc -0.26  ducks -0.25  camera held-out -0.15..-0.21
+     worst: sparse_hist +0.004, hue_shift +0.001, gray_grain +0.001; noise / static / fade 0
+
+2. Panel quarters (per-quarter reference into t-2..t-17), on top of 1; 30 frames, auto slices
+   clip              SPLIT_PAN=0    shipped (bar 16)   no bar      bar 24
+   shake              2050921        1978058 -3.55%   -4.42%      -4.09%
+   parallax3          4352679        4271465 -1.87%   -2.21%      -2.09%
+   sprites            1657668        1652591 -0.31%   -0.54%      -0.45%
+   two_fast_layers    2528928        2523524 -0.21%   -0.25%      -0.24%
+   sc                42820209       42792917 -0.06%   -0.09%      -0.09%
+   mc3                4186642        4185017 -0.04%   -0.09%      -0.08%
+   hgame              4618750           =             -0.004%
+   Encoder instructions vs SPLIT_PAN=0 (8 frames): mc3 +3.0% (no bar +8.8%, bar 24 +6.5%),
+   shake +8.4% (no bar +12.8%, bar 24 +10.6%). Decoder: shake -1.6%.
+   Bar: a panel frame is searched per quarter only if its whole-tile integer SAD is below t-1's.
+   First version chose each quarter's source by SAD alone and lost on two_fast_layers (+0.42%): a panel quarter
+   that wins on SAD can lose once the residual is coded, and it displaced the t-1 composite. Now both composites
+   (t-1 only, panel allowed) are costed exactly and the cheaper is kept.
+   Full matrix of this step (SPLIT_PAN=0 -> shipped, --slices 0, 52 clips, all PASS): split_pan_cells.csv / _summary.csv
+     geomean   tuned -0.086%   held-out -0.360%   all -0.287%
+     shake -4.42  fence_pan -2.36  parallax3 -1.86  rotate -1.42  checker_dither -1.05  zoom -1.00  sprites -0.91
+     csgo -0.20  clip -0.16  scroll -0.15  pan -0.14  mc3 -0.08  sc -0.07; worst noise +0.001
+   Split in total (both matrices): about -2.24% geomean over 52 clips.
+
+3. Encoder cost of the split, default preset (8 frames, vs LP_SPLIT=0)
+   first build (scalar quarter SAD):      ducks +23%  csgo +19%  mc3 +19%
+   SSE2 quarter SAD + early exit (bytes identical): ducks +18.4%  csgo +14.1%  mc3 +14.0%
+   + panel quarters (bar 16):              mc3 +17.6% in total
+   Where it goes (ducks): quarter SAD 1.4G of +2.9G, residual costing of tried splits +0.86G.
+   Rejected: SAD pre-gate before residual costing (composite SAD vs tile-vector SAD): 14/16 saved 0.2%
+   of encoder instructions, 12/16 2.9% but lost bytes; the composite always beats the tile vector on SAD.
+   Win rates (P frames, wins per try): text 0.49, mc3 0.23, csgo 0.17, ducks 0.15, bbb 0.09, sc 0.07,
+   park_joy 0.06, hgame 0.05 -- do not separate content (ducks wins often but by little), so no rate gate.
+
+4. Fast preset (LP_MX_FAST=1, 16 frames): split tried on full-search frames (every 8th, keyframes) and on
+   fast frames only where the previous frame's tile, the left tile or the tile above (same slice) was split
+   clip              split off    persistence gate      ungated
+   mc3                2529441     2493150 -1.43%        2460184 -2.74%
+   parallax3          3041426     3025753 -0.52%        2863783 -5.84%
+   text_scroll          45999       41993 -8.71%          40719 -11.48%
+   csgo              39012342    38951998 -0.15%       38673005 -0.87%
+   desktop_idle        123284      111276 -9.74%         111276 -9.74%
+   encoder instructions vs split off (8 frames): ducks +1.2% / +20.9%, mc3 +5.5% / +14.5%, hgame +9.5% / +16.4%
+   (hgame's cost is the keyframe: split with IBC quarters runs on keyframes in every preset)
+
+5. Decoder (earlier, t-1 split): instructions text_scroll -32%, mc3 -2%, others flat.
+
+6. Verification: test_pack (split, split with panel quarters, IBC; slices 1/3/auto; threads 1/4) under
+   ASan+UBSan and TSan (0 warnings); -Wall -Wextra -Werror; CRC-valid decoder fuzz 2000 x 2 on text_scroll, sc,
+   parallax3, sprites (256x144 crops; panel 16 and off); every matrix round trip exact.

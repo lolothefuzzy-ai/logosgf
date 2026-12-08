@@ -2,7 +2,7 @@
 
 **Status:** research codec. This repository holds the documentation only for now; the source (C, CMake) follows
 once testing is complete. Paths such as `src/`, `include/`, `tests/` and `build/` refer to the source tree. The format is not frozen: bitstream 10 still changes without a version bump until release. Current
-source = v10ibc ([version history](docs/bench/VERSIONS.md): what is in use, what is a benchmark anchor, what is archived
+source = v10split ([version history](docs/bench/VERSIONS.md): what is in use, what is a benchmark anchor, what is archived
 research). Open items before release: [PREFLIGHT.md](docs/PREFLIGHT.md).
 
 Header-shaped tile packages for lossless video. The tile header byte chooses the residual operator
@@ -46,6 +46,9 @@ Since v0.10 (bitstream 10, spec §48–59):
 - **Intra block copy** (header 0xB_, 4 B): a tile copied exactly from the already decoded part of the same frame, from
   any slice above (repeated text, UI, tiled patterns). Screen text −14%, desktop −6.5%, camera footage unchanged;
   decoding gets cheaper where it is used. The encoder builds its block index only while copies pay (spec §59).
+- **Split tile** (header 0x9_, 2–18 B): four 8×8 quarters, each predicted from t-1, a panel frame or the current frame
+  (an intra copy), then one 16×16 residual. Layer edges, sprites, scrolling panes and text: text_scroll −26%, shake −13%,
+  parallax3 −9.3%, mc3 −2.4%, hgame −2.0%; 52-clip geomean −2.2%. Encoder +14…+18%, decoder flat or cheaper (spec §60).
 - Results since v0.10 and the tuning matrix (tuned vs held-out clips): [RESULTS.md](docs/bench/RESULTS.md).
 
 Benchmarks, stress suite and charts: [docs/bench](docs/bench/README.md), findings in
