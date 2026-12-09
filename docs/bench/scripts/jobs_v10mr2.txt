@@ -1,0 +1,5 @@
+# v0.10 + multi-reference panel with the bytes-saved encoder gate and decoder prefetch (v10mr2), the same without
+# prefetch (v10mr2np), against v0.10 (quarter-pel release candidate); same session, interleaved
+L v0.10+h17+S1          v10q     17 1 0 1
+L v0.10+mref+h17+S1     v10mr2   17 1 0 1
+L v0.10+mref-pf+h17+S1  v10mr2np 17 1 0 1

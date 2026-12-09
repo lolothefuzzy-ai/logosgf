@@ -1,0 +1,3222 @@
+/* logos_pack.c — reference implementation v0.10-dev (bitstream version 10), see include/logos_pack.h */
+#include "logos_pack.h"
+
+#include <limits.h>
+#include <math.h>
+#ifdef LP_THREADS
+#include <pthread.h>
+#endif
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+#if defined(__SSE4_2__)
+#include <nmmintrin.h>
+#endif
+#if defined(__SSSE3__)
+#include <tmmintrin.h>
+#define LP_HAVE_SSSE3 1
+#endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define LP_HAVE_AVX2 1
+#endif
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+#define T 16
+#define TP (T * T)
+#define TROW (T * 3)          /* bytes per tile row */
+#define HDR_BYTES 20 /* 16 + CRC-32C (bytes 16..19) of the whole frame with those 4 bytes left out */
+#define MAGIC0 'L'
+#define MAGIC1 'P'
+#define VERSION 10
+#ifndef LP_SYMLUT
+#define LP_SYMLUT 1 /* decoder: direct slot -> symbol table (0 = SIMD compare + popcount) */
+#endif
+#ifndef LP_R16
+#define LP_R16 1    /* rANS renormalisation in 16-bit words: one conditional read per symbol (0 = up to two bytes) */
+#endif
+#define MAXS 16              /* max slices per frame */
+#define MAXT 16              /* max decoder threads */
+#define PAN_MAX 32           /* multi-reference panel: max extra reference frames (t-2 .. t-33) */
+#define LP_DELAY 4           /* a frame's symbol counts join the carried model LP_DELAY frames later */
+static inline int slice_row(int ty, int s, int S) { return (int)((int64_t)ty * s / S); } /* first tile row of slice s */
+static inline int slice_of(int ty, int row, int S) { int s = 0; while (s + 1 < S && slice_row(ty, s + 1, S) <= row) s++; return s; }
+#define LP_K_MCRESMV2 5         /* header stream only: LP_K_MCRESMV, bicubic quarter-pel filter */
+#define LP_K_REPEAT 6         /* header stream only: repeat previous entry */
+static void init_tabs(void);
+
+struct lp_ctx;
+static void pc_free(struct lp_ctx *c);
+struct lp_ctx {
+    int w, h, pw, ph, tx, ty;
+    size_t stride;
+    uint8_t *cur, *ref;       /* padded RGB24 */
+    int16_t *mvx, *mvy;       /* per-tile vector of the frame being coded */
+    uint8_t *mfr;             /* per-tile quarter-pel fraction fx | fy << 2 (explicit-vector MC residual tiles only) */
+    uint8_t *mref;            /* per-tile reference of explicit-vector tiles: 0 = t-1, d >= 2 = frame t-d (panel slot d-2) */
+    uint8_t *pan[PAN_MAX];    /* multi-reference panel: pan[k] = frame t-(k+2) (rotated at frame end, no copies) */
+    int64_t pan_holds[PAN_MAX]; /* decoder damage: frame index each panel buffer holds */
+    int pan_P, pan_n, enc_P, mref_quiet; /* mref_quiet: frames since the panel last paid (encoder gate) */  /* panel size declared by the current keyframe, usable slots now, encoder setting */
+    uint8_t *hbuf, *mbuf, *lbuf; /* encoder stream scratch: headers, MSB (rANS), LSB (raw) */
+    uint32_t *sym; size_t msz; /* encoder: queued MSB symbols (ctx | sym << 8 | state << 12) */
+    uint8_t (*fres)[3][TP];   /* decoder: residuals of all payload tiles of the frame */
+    int *rowpay;              /* decoder: index of the first payload tile of each tile row (ty + 1) */
+    int *rneed;               /* batch decoder: reference rows each tile row needs (count) */
+    /* decoder damage tracking: a skipped tile is copied from ref only if it changed after the frame the
+       destination buffer already holds (static content: most skip copies vanish) */
+    int64_t *lastchg;         /* per tile: last frame index whose tile was not skipped */
+    int64_t cur_holds, ref_holds; /* frame index held by cur / ref (-1: unknown) */
+    uint8_t *cpy;             /* per tile bit: this frame's skipped tile must be copied */
+    const uint8_t *cpyp;      /* the bitmap recon uses (own cpy, or the batch's row for this frame) */
+    int dmg_ok;               /* the last call was a successful lp_decode_damage */
+    int dmg_out;              /* lp_decode_damage: the output buffer holds the previous output, write changed tiles */
+    uint32_t (*wcnt)[108][16]; /* decoder: per-slice symbol counts */
+    struct enc_slice_s *es;   /* encoder: per-slice state */
+    struct enc_job_s *ejobs;  /* encoder: slice jobs */
+    struct slice_job_s *djobs; /* decoder: slice jobs */
+    uint8_t *skipb;           /* encoder: per-tile skip flag */
+    struct lp_pool *pool;     /* worker threads (NULL = single-threaded) */
+    uint32_t *gpc, *gpr;      /* encoder: G row|column projections of cur / ref (lossless: ref's = previous cur's) */
+    uint32_t *gpart;          /* encoder: per-band partial column sums */
+    int have_ref;
+    int dom_x, dom_y;         /* dominant vector of previous frame (encoder) */
+    uint32_t cnt[108][16];     /* v0.7 model: symbol counts per context */
+    uint16_t freq[108][16], cum[108][17], cost[108][16];
+#if LP_SYMLUT
+    uint8_t slut[108][4096];   /* decoder: symbol of every slot (PTOT), rebuilt with the context's table */
+#endif
+    uint8_t slot0[108][64];    /* decoder: first symbol whose range reaches slot block (slot >> 6) */
+    uint32_t fc[108][16];     /* symbol counts of the current frame */
+    uint32_t pend[LP_DELAY][108][16]; /* counts of the last LP_DELAY frames, not yet in cnt */
+    uint64_t fpos;            /* frames coded since create (index into pend) */
+    int gpr_ok;               /* encoder: gpr holds the projections of ref */
+    struct lp_ctx **slot; int nslot; /* frame-parallel batch: one context per frame in flight */
+    uint8_t *pkind, *ckind;   /* encoder: per-tile base kind of the previous / current frame (fast mode) */
+    /* v0.9 tile history: content-addressed store of the tiles of past frames (both sides, identical) */
+    int hlog; uint32_t hcap, hpos, hframe; double hy_hit, hy_ins; /* encoder: decayed HIST hits / inserted tiles (insert policy) */
+    uint8_t *hpix;            /* hcap tiles x 768 bytes (16 rows x 48) */
+    uint64_t *hkeys;          /* per slot: content hash (0 = empty) */
+    uint32_t *hnext, *hhead, *hfr; /* bucket chains (hcap buckets), per-slot frame stamp */
+    uint32_t *hidx;           /* decoder: per tile, store slot of a HIST tile */
+    uint64_t *hkey_t; int *htile; /* store update scratch: hashes / indices of the frame's changed tiles */
+    int frame_no, cc_prev_pct; /* encoder: frames coded since key; % of payload tiles cross-channel last frame */
+    /* v0.10 encoder: phase-correlation global vector candidates (G channel decimated by pcd, FFT pcn x pcm) */
+    int pc_quiet, npcv, pcvx[2], pcvy[2]; /* gate: frames in a row PC's own vectors went unused; this frame's PC-only vectors */
+    int pcd, pcn, pcm, pc_ok, pc_fresh; /* pc_ok: pcrre/pcrim hold the spectrum of ref; pc_fresh: pccre/pccim hold cur's */
+    float *pcre, *pcim;        /* work (pcn x pcm, split complex) */
+    float *pcrre, *pcrim, *pccre, *pccim; /* spectra of ref / cur */
+    float *pctwr, *pctwi;      /* twiddles for max(pcn, pcm) */
+    int32_t *pcl;              /* sampled changed tiles (x0, y0) */
+    float *pcwx, *pcwy; int pcdw, pcdh, pcx0, pcy0; /* Hann window; decimated region size and origin (pixels) */
+    /* v0.10 value map (keyframes, bit 7 of byte 3): mapped channels are coded as ranks 0..k-1 of the values the
+       keyframe's bitmap lists. A value outside the map drops that channel's map (never mapped again in this stream)
+       in an ordinary frame: bit 7 + the new mask; both sides convert ref and the tile store back to values */
+    int vtrial;                /* encoder: this context is a keyframe trial (no nested trial) */
+    uint8_t vmask, vdead, vdrop, vext; /* channels mapped now / encoder: disabled for the rest of the stream / dropped now */
+    uint8_t vfwd[3][256], vinv[3][256], vbits[3][32];
+    lp_config cfg;
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+static inline int bitlen8(unsigned v) { return v ? 32 - __builtin_clz(v) : 0; }
+#else
+static inline int bitlen8(unsigned v) { int n = 0; while (v) { n++; v >>= 1; } return n; }
+#endif
+static inline uint8_t unzz(uint8_t z) { return (uint8_t)((z >> 1) ^ (uint8_t)(-(int)(z & 1))); }
+static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+/* ---------------- 16-value bitplane pack ---------------- */
+void lp_pack16_scalar(const uint8_t v[16], int w, uint8_t *out) {
+    for (int b = 0; b < w; b++) {
+        unsigned m = 0;
+        for (int i = 0; i < 16; i++) m |= (unsigned)((v[i] >> b) & 1u) << i;
+        out[2 * b] = (uint8_t)m;
+        out[2 * b + 1] = (uint8_t)(m >> 8);
+    }
+}
+void lp_unpack16_scalar(const uint8_t *in, int w, uint8_t v[16]) {
+    memset(v, 0, 16);
+    for (int b = 0; b < w; b++) {
+        unsigned m = in[2 * b] | (unsigned)in[2 * b + 1] << 8;
+        for (int i = 0; i < 16; i++) v[i] |= (uint8_t)(((m >> i) & 1u) << b);
+    }
+}
+#ifdef LP_HAVE_SSSE3
+void lp_pack16(const uint8_t v[16], int w, uint8_t *out) {
+    __m128i x = _mm_loadu_si128((const __m128i *)v);
+    for (int b = 0; b < w; b++) {
+        int m = _mm_movemask_epi8(_mm_slli_epi64(x, 7 - b)); /* bit b of each byte -> MSB */
+        out[2 * b] = (uint8_t)m;
+        out[2 * b + 1] = (uint8_t)(m >> 8);
+    }
+}
+void lp_unpack16(const uint8_t *in, int w, uint8_t v[16]) {
+    const __m128i spread = _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    const __m128i sel = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, (char)128, 1, 2, 4, 8, 16, 32, 64, (char)128);
+    __m128i acc = _mm_setzero_si128();
+    for (int b = 0; b < w; b++) {
+        int m = in[2 * b] | in[2 * b + 1] << 8;
+        __m128i y = _mm_shuffle_epi8(_mm_set1_epi16((short)m), spread);
+        y = _mm_cmpeq_epi8(_mm_and_si128(y, sel), sel);
+        acc = _mm_or_si128(acc, _mm_and_si128(y, _mm_set1_epi8((char)(1 << b))));
+    }
+    _mm_storeu_si128((__m128i *)v, acc);
+}
+#else
+void lp_pack16(const uint8_t v[16], int w, uint8_t *out) { lp_pack16_scalar(v, w, out); }
+void lp_unpack16(const uint8_t *in, int w, uint8_t v[16]) { lp_unpack16_scalar(in, w, v); }
+#endif
+
+/* ---------------- SAD of a 16x16 RGB tile (48 bytes x 16 rows) ---------------- */
+unsigned lp_sad_tile_scalar(const uint8_t *a, const uint8_t *b, size_t stride) {
+    unsigned s = 0;
+    for (int y = 0; y < T; y++, a += stride, b += stride)
+        for (int i = 0; i < TROW; i++) s += (unsigned)abs(a[i] - b[i]);
+    return s;
+}
+#ifdef LP_HAVE_AVX2
+unsigned lp_sad_tile(const uint8_t *a, const uint8_t *b, size_t stride) {
+    __m256i acc = _mm256_setzero_si256();
+    __m128i acc2 = _mm_setzero_si128();
+    for (int y = 0; y < T; y++, a += stride, b += stride) {
+        acc = _mm256_add_epi64(acc, _mm256_sad_epu8(_mm256_loadu_si256((const __m256i *)a),
+                                                    _mm256_loadu_si256((const __m256i *)b)));
+        acc2 = _mm_add_epi64(acc2, _mm_sad_epu8(_mm_loadu_si128((const __m128i *)(a + 32)),
+                                                _mm_loadu_si128((const __m128i *)(b + 32))));
+    }
+    __m128i s = _mm_add_epi64(_mm_add_epi64(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1)), acc2);
+    return (unsigned)(_mm_cvtsi128_si64(s) + _mm_extract_epi64(s, 1));
+}
+#else
+unsigned lp_sad_tile(const uint8_t *a, const uint8_t *b, size_t stride) { return lp_sad_tile_scalar(a, b, stride); }
+#endif
+
+/* ---------------- context ---------------- */
+typedef struct lp_pool lp_pool;
+static int slices_alloc(lp_ctx *c);
+static void slices_free(lp_ctx *c);
+/* ---------------- thread pool (persistent; the calling thread works too) ---------------- */
+struct lp_pool {
+#ifdef LP_THREADS
+    pthread_t th[MAXT];
+    int n;                       /* worker threads (besides the caller) */
+    pthread_mutex_t mu;
+    pthread_cond_t go, done;
+    void (*fn)(void *, int);
+    void *arg;
+    int njobs, next, active, gen, quit;
+#else
+    int unused;
+#endif
+};
+#ifdef LP_THREADS
+static void *pool_main(void *a) {
+    lp_pool *p = (lp_pool *)a;
+    int seen = 0;
+    pthread_mutex_lock(&p->mu);
+    for (;;) {
+        while (p->gen == seen && !p->quit) pthread_cond_wait(&p->go, &p->mu);
+        if (p->quit) break;
+        seen = p->gen;
+        while (p->next < p->njobs) {
+            const int j = p->next++;
+            pthread_mutex_unlock(&p->mu);
+            p->fn(p->arg, j);
+            pthread_mutex_lock(&p->mu);
+        }
+        if (--p->active == 0) pthread_cond_signal(&p->done);
+    }
+    pthread_mutex_unlock(&p->mu);
+    return NULL;
+}
+#endif
+static lp_pool *pool_create(int threads) {
+#ifdef LP_THREADS
+    if (threads < 2) return NULL;
+    if (threads > MAXT) threads = MAXT;
+    lp_pool *p = (lp_pool *)calloc(1, sizeof *p);
+    if (!p) return NULL;
+    pthread_mutex_init(&p->mu, NULL); pthread_cond_init(&p->go, NULL); pthread_cond_init(&p->done, NULL);
+    for (int i = 0; i < threads - 1; i++) {
+        if (pthread_create(&p->th[i], NULL, pool_main, p)) break;
+        p->n++;
+    }
+    return p;
+#else
+    (void)threads;
+    return NULL;
+#endif
+}
+static void pool_destroy(lp_pool *p) {
+#ifdef LP_THREADS
+    if (!p) return;
+    pthread_mutex_lock(&p->mu); p->quit = 1; pthread_cond_broadcast(&p->go); pthread_mutex_unlock(&p->mu);
+    for (int i = 0; i < p->n; i++) pthread_join(p->th[i], NULL);
+    pthread_mutex_destroy(&p->mu); pthread_cond_destroy(&p->go); pthread_cond_destroy(&p->done);
+    free(p);
+#else
+    (void)p;
+#endif
+}
+/* run fn(arg, 0..njobs-1) on the pool and the calling thread; returns when all jobs are done */
+static void pool_run(lp_pool *p, void (*fn)(void *, int), void *arg, int njobs) {
+#ifdef LP_THREADS
+    if (p && p->n && njobs > 1) {
+        pthread_mutex_lock(&p->mu);
+        p->fn = fn; p->arg = arg; p->njobs = njobs; p->next = 0; p->active = p->n; p->gen++;
+        pthread_cond_broadcast(&p->go);
+        while (p->next < p->njobs) {
+            const int j = p->next++;
+            pthread_mutex_unlock(&p->mu);
+            fn(arg, j);
+            pthread_mutex_lock(&p->mu);
+        }
+        while (p->active) pthread_cond_wait(&p->done, &p->mu);
+        pthread_mutex_unlock(&p->mu);
+        return;
+    }
+#else
+    (void)p;
+#endif
+    for (int j = 0; j < njobs; j++) fn(arg, j);
+}
+
+/* ---------------- v0.9 tile history (kind 7 HIST) ----------------
+   Store of hcap = 2^hlog tiles. After every frame, both sides insert each non-skipped tile of the
+   reconstructed frame in raster order: a tile whose content is already stored is moved to the head (its old
+   slot is freed), others take the head slot, evicting its occupant. Keyframes empty the store. A HIST tile
+   copies store slot idx (as the store stood after the previous frame). The hash only decides dedupe (same on
+   both sides); the encoder verifies every match byte for byte, so a collision can never break losslessness. */
+#define HNONE 0xFFFFFFFFu
+#define HIST_COST 384 /* 3-byte entry, in 1/16 bit */
+static uint64_t tile_hash(const uint8_t *p, size_t stride) {
+    uint64_t a = 0x243F6A8885A308D3ull, b = 0x13198A2E03707344ull;
+    for (int y = 0; y < T; y++, p += stride)
+        for (int k = 0; k < TROW; k += 16) {
+            uint64_t u, v; memcpy(&u, p + k, 8); memcpy(&v, p + k + 8, 8);
+            a = (a ^ u) * 0x9E3779B97F4A7C15ull; a ^= a >> 29;
+            b = (b ^ v) * 0xC2B2AE3D27D4EB4Full; b ^= b >> 31;
+        }
+    uint64_t h = a ^ (b * 0x165667B19E3779F9ull);
+    return (h ^ (h >> 32)) | 1;
+}
+static inline uint32_t hbucket(const lp_ctx *c, uint64_t k) { return (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> (64 - c->hlog)); }
+static void hist_free(lp_ctx *c) { free(c->hpix); free(c->hkeys); free(c->hnext); free(c->hhead); free(c->hfr); c->hpix = NULL; c->hkeys = NULL; c->hnext = c->hhead = c->hfr = NULL; c->hlog = 0; c->hcap = 0; }
+static void hist_reset(lp_ctx *c) {
+    if (!c->hlog) return;
+    memset(c->hkeys, 0, (size_t)c->hcap * sizeof *c->hkeys);
+    memset(c->hhead, 0xFF, (size_t)c->hcap * sizeof *c->hhead);
+    c->hpos = 0; c->hframe = 0;
+}
+static int hist_alloc(lp_ctx *c, int lg) {
+    if (lg == c->hlog) return 1;
+    hist_free(c);
+    if (!lg) return 1;
+    if (lg < 8 || lg > 20) return 0;
+    c->hlog = lg; c->hcap = 1u << lg;
+    c->hpix = (uint8_t *)malloc((size_t)c->hcap * T * TROW);
+    c->hkeys = (uint64_t *)malloc((size_t)c->hcap * sizeof *c->hkeys);
+    c->hnext = (uint32_t *)malloc((size_t)c->hcap * 4); c->hhead = (uint32_t *)malloc((size_t)c->hcap * 4);
+    c->hfr = (uint32_t *)malloc((size_t)c->hcap * 4);
+    if (!c->hidx) c->hidx = (uint32_t *)malloc((size_t)c->tx * c->ty * 4);
+    if (!c->hkey_t) c->hkey_t = (uint64_t *)malloc((size_t)c->tx * c->ty * 8);
+    if (!c->htile) c->htile = (int *)malloc((size_t)c->tx * c->ty * sizeof(int));
+    if (!c->hpix || !c->hkeys || !c->hnext || !c->hhead || !c->hfr || !c->hidx || !c->hkey_t || !c->htile) { hist_free(c); return 0; }
+    hist_reset(c);
+    return 1;
+}
+static int64_t hist_find(const lp_ctx *c, uint64_t k) {
+    for (uint32_t s = c->hhead[hbucket(c, k)]; s != HNONE; s = c->hnext[s]) if (c->hkeys[s] == k) return s;
+    return -1;
+}
+static void hist_unlink(lp_ctx *c, uint32_t s) {
+    uint32_t *pp = &c->hhead[hbucket(c, c->hkeys[s])];
+    while (*pp != s) pp = &c->hnext[*pp];
+    *pp = c->hnext[s]; c->hkeys[s] = 0;
+}
+/* insert the non-skipped tiles of frame buf: skip = per-tile bytes (encoder) or bits (decoder). Two passes:
+   hash every changed tile, then do the table work with the bucket heads and evicted slots prefetched a few
+   tiles ahead (the table is DRAM-sized: misses dominate otherwise) */
+#define HPF 8
+static void hist_update(lp_ctx *c, const uint8_t *buf, const uint8_t *skipbytes, const uint8_t *skipbits) {
+    if (!c->hlog) return;
+    c->hframe++;
+    const int nt = c->tx * c->ty;
+    int n = 0;
+    for (int t = 0; t < nt; t++) {
+        if (skipbytes ? skipbytes[t] : (skipbits[t >> 3] >> (t & 7) & 1)) continue;
+        c->htile[n] = t;
+        c->hkey_t[n++] = tile_hash(buf + (size_t)(t / c->tx) * T * c->stride + (size_t)(t % c->tx) * TROW, c->stride);
+    }
+    for (int i = 0; i < n; i++) {
+        if (i + HPF < n) {
+            __builtin_prefetch(&c->hhead[hbucket(c, c->hkey_t[i + HPF])]);
+            const uint32_t es = (c->hpos + HPF) & (c->hcap - 1);
+            __builtin_prefetch(&c->hkeys[es + HPF < c->hcap ? es + HPF : es]);
+            if (c->hkeys[es]) __builtin_prefetch(&c->hhead[hbucket(c, c->hkeys[es])]);
+        }
+        const int t = c->htile[i];
+        const uint8_t *src = buf + (size_t)(t / c->tx) * T * c->stride + (size_t)(t % c->tx) * TROW;
+        const uint64_t k = c->hkey_t[i];
+        const int64_t f = hist_find(c, k);
+        if (f >= 0) { if (c->hfr[f] == c->hframe) continue; hist_unlink(c, (uint32_t)f); }
+        const uint32_t s = c->hpos;
+        if (c->hkeys[s]) hist_unlink(c, s);
+        uint8_t *d = c->hpix + (size_t)s * T * TROW;
+#if defined(__SSE2__)
+        for (int y = 0; y < T; y++) /* streaming stores: the store is cold, skip the read-for-ownership */
+            for (int k2 = 0; k2 < TROW; k2 += 16)
+                _mm_stream_si128((__m128i *)(d + y * TROW + k2), _mm_loadu_si128((const __m128i *)(src + (size_t)y * c->stride + k2)));
+#else
+        for (int y = 0; y < T; y++) memcpy(d + y * TROW, src + (size_t)y * c->stride, TROW);
+#endif
+        c->hkeys[s] = k; c->hfr[s] = c->hframe;
+        const uint32_t b = hbucket(c, k);
+        c->hnext[s] = c->hhead[b]; c->hhead[b] = s;
+        c->hpos = (s + 1) & (c->hcap - 1);
+    }
+#if defined(__SSE2__)
+    _mm_sfence();
+#endif
+}
+/* encoder: store slot holding exactly the tile at (x0, y0) of cur, or -1 */
+static int64_t hist_match(const lp_ctx *c, int x0, int y0) {
+    const uint8_t *src = c->cur + (size_t)y0 * c->stride + (size_t)x0 * 3;
+    const uint64_t k = tile_hash(src, c->stride);
+    for (uint32_t s = c->hhead[hbucket(c, k)]; s != HNONE; s = c->hnext[s]) {
+        if (c->hkeys[s] != k) continue;
+        const uint8_t *d = c->hpix + (size_t)s * T * TROW;
+        int eq = 1;
+        for (int y = 0; y < T && eq; y++) eq = !memcmp(d + y * TROW, src + (size_t)y * c->stride, TROW);
+        if (eq) return s;
+    }
+    return -1;
+}
+
+lp_ctx *lp_create_cfg(int width, int height, const lp_config *cfg) {
+    if (width <= 0 || height <= 0 || width > 65535 || height > 65535) return NULL;
+    init_tabs();
+    lp_ctx *c = (lp_ctx *)calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->w = width; c->h = height;
+    c->pw = (width + T - 1) / T * T; c->ph = (height + T - 1) / T * T;
+    c->tx = c->pw / T; c->ty = c->ph / T;
+    c->stride = (size_t)c->pw * 3;
+    size_t n = c->stride * c->ph, nt = (size_t)c->tx * c->ty;
+    c->cur = (uint8_t *)malloc(n + 32); /* +32: SIMD loads may read past last row end */
+    c->ref = (uint8_t *)malloc(n + 32);
+    c->mvx = (int16_t *)calloc(nt, sizeof *c->mvx);
+    c->mvy = (int16_t *)calloc(nt, sizeof *c->mvy);
+    c->mfr = (uint8_t *)calloc(nt, 1);
+    c->mref = (uint8_t *)calloc(nt, 1);
+    c->pkind = (uint8_t *)malloc(nt); c->ckind = (uint8_t *)malloc(nt);
+    if (c->pkind) memset(c->pkind, 0xFF, nt);
+    c->cc_prev_pct = 50;
+    c->hbuf = (uint8_t *)malloc(nt * 5 + 16); /* entries (3 B) + reference prefixes (<= 2 B) */
+    c->msz = nt * (3 * TP + 48) * 2 + 64 * MAXS;
+    c->mbuf = (uint8_t *)malloc(c->msz);
+    c->lbuf = (uint8_t *)malloc(nt * 3 * TP + 16);
+    c->sym = (uint32_t *)malloc(nt * (3 * TP + 48) * sizeof *c->sym);
+    c->fres = malloc(nt * sizeof *c->fres);
+    c->rowpay = (int *)malloc(((size_t)c->ty + 1) * sizeof *c->rowpay);
+    c->rneed = (int *)malloc(((size_t)c->ty + 1) * sizeof *c->rneed);
+    c->wcnt = malloc(MAXS * sizeof *c->wcnt);
+    c->skipb = (uint8_t *)malloc(nt);
+    c->lastchg = (int64_t *)malloc(nt * sizeof *c->lastchg);
+    c->cpy = (uint8_t *)malloc(nt / 8 + 1);
+    c->cur_holds = c->ref_holds = -1;
+    if (c->lastchg) for (size_t t = 0; t < nt; t++) c->lastchg[t] = INT64_MAX; /* unknown: always copy */
+    int es_ok = slices_alloc(c);
+    if (!c->cur || !c->ref || !c->mvx || !c->mvy || !c->mfr || !c->mref || !c->pkind || !c->ckind || !c->hbuf || !c->mbuf || !c->lbuf || !c->sym || !es_ok || !c->skipb || !c->fres || !c->rowpay || !c->rneed || !c->lastchg || !c->cpy || !c->wcnt) { lp_destroy(c); return NULL; }
+    memset(c->cur + n, 0, 32); memset(c->ref + n, 0, 32);
+    c->cfg.search_range = 8; c->cfg.global_range = 64;
+    if (cfg) c->cfg = *cfg;
+    if (c->cfg.search_range > 32) c->cfg.search_range = 32;
+    if (c->cfg.global_range > 512) c->cfg.global_range = 512;
+    { int P = c->cfg.panel == 0 ? 16 : c->cfg.panel < 0 ? 0 : c->cfg.panel;
+      if (P > PAN_MAX) P = PAN_MAX;
+      while (P > 0 && (double)P * (double)(n + 32) > 512.0 * 1048576) P--;
+      c->enc_P = P; }
+    c->pool = pool_create(c->cfg.threads);
+    if (c->cfg.hist && !hist_alloc(c, c->cfg.hist)) { lp_destroy(c); return NULL; }
+    return c;
+}
+lp_ctx *lp_create(int width, int height) { return lp_create_cfg(width, height, NULL); }
+void lp_destroy(lp_ctx *c) {
+#ifdef LP_MRPROBE
+    { void mr_report(const lp_ctx *); mr_report(c); }
+#endif
+#ifdef LP_PPROBE
+    { void pp_report(const lp_ctx *); pp_report(c); }
+#endif
+    if (!c) return;
+    free(c->cur); free(c->ref); free(c->mvx); free(c->mvy); free(c->mfr); free(c->mref); for (int k = 0; k < PAN_MAX; k++) free(c->pan[k]); free(c->pkind); free(c->ckind);
+    free(c->hbuf); free(c->mbuf); free(c->lbuf); free(c->sym); free(c->fres); free(c->rowpay); free(c->rneed); free(c->lastchg); free(c->cpy); free(c->wcnt);
+    slices_free(c);
+    free(c->skipb); free(c->gpc); free(c->gpr); free(c->gpart);
+    pc_free(c); hist_free(c); free(c->hidx); free(c->hkey_t); free(c->htile);
+    for (int i = 0; i < c->nslot; i++) lp_destroy(c->slot[i]);
+    free(c->slot);
+    pool_destroy(c->pool);
+    free(c);
+}
+void lp_reset(lp_ctx *c) { c->have_ref = 0; c->pan_n = 0; c->pc_quiet = 0; c->vmask = c->vdead = 0; c->pc_ok = 0; c->dom_x = c->dom_y = 0; hist_reset(c); }
+
+/* multi-reference panel: buffers for P slots (kept when P shrinks), none usable until frames arrive */
+static int pan_alloc(lp_ctx *c, int P) {
+    for (int k = 0; k < P; k++)
+        if (!c->pan[k]) { if (!(c->pan[k] = (uint8_t *)calloc(c->stride * (size_t)c->ph + 32, 1))) return 0; c->pan_holds[k] = -1; }
+    return 1;
+}
+/* frame end: ref (t-1) becomes panel slot 0 (t-2), cur becomes ref, and the buffer leaving the panel (or the old
+   ref without one) is the next cur. idx = index of the frame just coded; cur_holds / ref_holds follow the buffers */
+static void pan_swap(lp_ctx *c, int key, int64_t idx) {
+    uint8_t *spare = c->ref; int64_t sh = c->ref_holds;
+    const int P = c->pan_P;
+    if (P > 0) {
+        spare = c->pan[P - 1]; sh = c->pan_holds[P - 1];
+        memmove(&c->pan[1], &c->pan[0], (size_t)(P - 1) * sizeof *c->pan);
+        memmove(&c->pan_holds[1], &c->pan_holds[0], (size_t)(P - 1) * sizeof *c->pan_holds);
+        c->pan[0] = c->ref; c->pan_holds[0] = c->ref_holds;
+        c->pan_n = key ? 0 : c->pan_n < P ? c->pan_n + 1 : P; /* slot 0 holds the pre-key frame after a keyframe */
+    }
+    c->ref = c->cur; c->cur = spare; c->ref_holds = idx; c->cur_holds = sh; c->have_ref = 1;
+}
+
+size_t lp_max_frame_bytes(int width, int height) {
+    size_t tiles = (size_t)((width + T - 1) / T) * ((height + T - 1) / T);
+    return HDR_BYTES + 97 + (tiles + 7) / 8 + 7 + 108 * 97 / 8 + 16 + MAXS * (8 + 4 * 8 + 1) + tiles * (5 + (3 * TP + 48) * 2 + 3 * TP) + 64;
+}
+
+static void load_padded_to(const lp_ctx *c, uint8_t *dst, const uint8_t *rgb) {
+    for (int y = 0; y < c->ph; y++) {
+        int sy = y < c->h ? y : c->h - 1;
+        uint8_t *d = dst + (size_t)y * c->stride;
+        memcpy(d, rgb + (size_t)sy * c->w * 3, (size_t)c->w * 3);
+        for (int x = c->w; x < c->pw; x++) memcpy(d + x * 3, d + (c->w - 1) * 3, 3);
+    }
+}
+static void load_padded(lp_ctx *c, const uint8_t *rgb) { load_padded_to(c, c->cur, rgb); }
+
+/* value map: channels using at most VMAP_MAX values on a keyframe are coded as ranks (prediction and residuals
+   see a compact alphabet; measured csgo 2.43 -> 2.62) */
+#ifndef VMAP_MAX
+#define VMAP_MAX 232
+#endif
+static void vmap_build(lp_ctx *c, int ch) { /* vbits[ch] -> vfwd / vinv */
+    int k = 0;
+    for (int v = 0; v < 256; v++) {
+        c->vinv[ch][v] = 0;
+        if (c->vbits[ch][v >> 3] >> (v & 7) & 1) { c->vfwd[ch][v] = (uint8_t)k; c->vinv[ch][k++] = (uint8_t)v; }
+        else c->vfwd[ch][v] = 0;
+    }
+}
+static void vmap_apply(const uint8_t lut[3][256], int mask, uint8_t *d, size_t npix) {
+    for (size_t i = 0; i < npix; i++, d += 3) {
+        if (mask & 1) d[0] = lut[0][d[0]];
+        if (mask & 2) d[1] = lut[1][d[1]];
+        if (mask & 4) d[2] = lut[2][d[2]];
+    }
+}
+/* change the maps of channels `chg` mid-stream: ref and the tile store are converted through lut (extend: old rank ->
+   new rank; drop: rank -> value) and the store is rehashed in slot order, identically on both sides (each lut is
+   injective, so stored tiles stay distinct) */
+static void vmap_remap(lp_ctx *c, const uint8_t lut[3][256], int chg) {
+    vmap_apply(lut, chg, c->ref, c->stride / 3 * (size_t)c->ph);
+    for (int k = 0; k < c->pan_P; k++) if (c->pan[k]) vmap_apply(lut, chg, c->pan[k], c->stride / 3 * (size_t)c->ph);
+    if (c->hlog) {
+        memset(c->hhead, 0xFF, (size_t)c->hcap * sizeof *c->hhead);
+        for (uint32_t s = 0; s < c->hcap; s++) {
+            if (!c->hkeys[s]) continue;
+            uint8_t *d = c->hpix + (size_t)s * T * TROW;
+            vmap_apply(lut, chg, d, (size_t)T * T);
+            const uint64_t k = tile_hash(d, TROW);
+            const uint32_t b = hbucket(c, k);
+            c->hkeys[s] = k; c->hnext[s] = c->hhead[b]; c->hhead[b] = s;
+        }
+    }
+    if (chg & 2) c->gpr_ok = c->pc_ok = 0; /* G projections / spectrum of ref changed */
+    c->cur_holds = -1;                     /* decoder damage: cur's old content is in the old domain */
+}
+/* mid-stream map change: channels `drop` go back to values, channels `ext` take the superset bitmaps nb[ch]
+   (values that appeared since the keyframe; ranks stay in value order) */
+static void vmap_change(lp_ctx *c, int drop, int ext, const uint8_t nb[3][32]) {
+    uint8_t lut[3][256];
+    memcpy(lut, c->vinv, sizeof lut);
+    for (int ch = 0; ch < 3; ch++) if (ext >> ch & 1) {
+        const uint8_t *inv = c->vinv[ch];
+        uint8_t oinv[256]; memcpy(oinv, inv, 256);
+        memcpy(c->vbits[ch], nb[ch], 32); vmap_build(c, ch);
+        for (int r = 0; r < 256; r++) lut[ch][r] = c->vfwd[ch][oinv[r]];
+    }
+    vmap_remap(c, (const uint8_t (*)[256])lut, drop | ext);
+    c->vmask &= (uint8_t)~drop;
+}
+/* encoder, before a frame: keep, rebuild (keyframe) or drop maps (vdrop); returns 1 for a keyframe */
+static int vmap_frame(lp_ctx *c, const uint8_t *rgb, int key) {
+    if (c->cfg.vmap < 0 || (!key && !c->vmask)) return 0;
+    const int want = key ? 7 & ~c->vdead : c->vmask;
+    if (!want) { c->vmask = 0; return 0; }
+    uint8_t seen[3][32] = {{0}};
+    const size_t np = (size_t)c->w * c->h;
+    for (size_t i = 0; i < np; i++, rgb += 3)
+        for (int ch = 0; ch < 3; ch++) seen[ch][rgb[ch] >> 3] |= (uint8_t)(1u << (rgb[ch] & 7));
+    if (!key) {
+        int brk = 0;
+        for (int ch = 0; ch < 3; ch++) if (c->vmask >> ch & 1)
+            for (int b = 0; b < 32; b++) if (seen[ch][b] & ~c->vbits[ch][b]) { brk |= 1 << ch; break; }
+        if (!brk) return 0;
+        /* a channel whose new values still fit extends its map (1 + 32 B); only one that overflows drops it */
+        uint8_t nb[3][32];
+        int ext = 0, drop = 0;
+        for (int ch = 0; ch < 3; ch++) if (brk >> ch & 1) {
+            int k = 0;
+            for (int b = 0; b < 32; b++) { nb[ch][b] = c->vbits[ch][b] | seen[ch][b]; k += __builtin_popcount(nb[ch][b]); }
+            if (k <= VMAP_MAX) ext |= 1 << ch; else drop |= 1 << ch;
+        }
+        c->vdead |= (uint8_t)drop; c->vdrop = (uint8_t)drop; c->vext = (uint8_t)ext;
+        vmap_change(c, drop, ext, (const uint8_t (*)[32])nb);
+        return 0;
+    }
+    c->vmask = 0;
+    for (int ch = 0; ch < 3; ch++) {
+        if (c->vdead >> ch & 1) continue;
+        int k = 0;
+        for (int b = 0; b < 32; b++) k += __builtin_popcount(seen[ch][b]);
+        if (k > VMAP_MAX) continue;
+        memcpy(c->vbits[ch], seen[ch], 32); vmap_build(c, ch); c->vmask |= (uint8_t)(1 << ch);
+    }
+    if (c->vmask && !c->vtrial && !c->cfg.vmap) {
+        /* keep the map only if it makes the keyframe smaller: the keyframe's sign predicted the whole clip's on
+           every test clip (map hurts gray screen text, where per-channel ranks break R = G = B: text_scroll key
+           +28% / clip +20%; helps sparse texture: checker_dither -21% / -19%). Trial = 2 intra encodes */
+        lp_config tc = c->cfg; tc.threads = 1; tc.hist = 0;
+        lp_ctx *x = lp_create_cfg(c->w, c->h, &tc);
+        uint8_t *o = x ? (uint8_t *)malloc(lp_max_frame_bytes(c->w, c->h)) : NULL;
+        if (o) {
+            x->vtrial = 1; x->enc_P = 0; /* keyframe trials: no panel buffers */
+            const size_t lm = lp_encode(x, rgb - 3 * np, o, NULL);
+            lp_reset(x); x->cfg.vmap = -1;
+            const size_t ln = lp_encode(x, rgb - 3 * np, o, NULL);
+            if (lm >= ln) c->vmask = 0;
+        }
+        free(o); lp_destroy(x);
+    }
+    return key;
+}
+
+/* multi-reference: while set, this thread's fetch / fetch_sub / sad_at read that panel frame instead of ref */
+static _Thread_local const uint8_t *tl_mref;
+#define MREF(c) (tl_mref ? tl_mref : (c)->ref)
+/* motion-compensated fetch of a 16x16 tile from ref at pixel (X,Y) (may be out of frame -> clamp) */
+static void fetch(const lp_ctx *c, int X, int Y, uint8_t blk[T * TROW]) {
+    if (X >= 0 && Y >= 0 && X + T <= c->pw && Y + T <= c->ph) {
+        for (int y = 0; y < T; y++) memcpy(blk + y * TROW, MREF(c) + (size_t)(Y + y) * c->stride + (size_t)X * 3, TROW);
+        return;
+    }
+    for (int y = 0; y < T; y++) {
+        const uint8_t *row = MREF(c) + (size_t)clampi(Y + y, 0, c->ph - 1) * c->stride;
+        for (int x = 0; x < T; x++) memcpy(blk + y * TROW + x * 3, row + (size_t)clampi(X + x, 0, c->pw - 1) * 3, 3);
+    }
+}
+
+#ifndef LP_SUBPEL
+#define LP_SUBPEL 1 /* encoder: quarter-pel refinement of explicit vectors (decoder always supports it) */
+#endif
+/* quarter-pel fetch: bilinear between the 4 integer neighbours, exact integer arithmetic (same on both sides).
+   fr = fx | fy << 2, fx, fy in 0..3 quarter pixels to the right / down of (X,Y) */
+#ifndef LP_QFILT
+#define LP_QFILT 2 /* encoder quarter-pel filter policy: 0 = bilinear, 1 = bicubic, 2 = per tile, the cheaper (decoder: both) */
+#endif
+/* fr = fx | fy << 2 | filter << 4: filter 0 = bilinear (2 taps), 1 = bicubic (Keys a = -0.5, 4 taps / 64 per direction).
+   Bilinear smooths (noisy / natural content), bicubic keeps edges (sharp game / screen content) */
+static const int qf_tab[4][4] = {{0, 64, 0, 0}, {-4, 55, 15, -2}, {-4, 36, 36, -4}, {-2, 15, 55, -4}};
+#define QF_DN 2 /* reference rows a fractional vertical vector reads below the block (both filters) */
+static void fetch_sub(const lp_ctx *c, int X, int Y, int fr, uint8_t blk[T * TROW]) {
+    const int fx = fr & 3, fy = (fr >> 2) & 3;
+    if (fr & 16) {
+        /* separable: horizontal pass kept exact (x64), vertical pass, one rounding at the end (/4096), clamp */
+        uint8_t p[T + 3][(T + 3) * 3];
+        for (int y = 0; y < T + 3; y++) {
+            const uint8_t *row = MREF(c) + (size_t)clampi(Y + y - 1, 0, c->ph - 1) * c->stride;
+            if (X >= 1 && X + T + 2 <= c->pw) memcpy(p[y], row + (size_t)(X - 1) * 3, (T + 3) * 3);
+            else for (int x = 0; x < T + 3; x++) memcpy(p[y] + x * 3, row + (size_t)clampi(X + x - 1, 0, c->pw - 1) * 3, 3);
+        }
+        const int *hx = qf_tab[fx], *vy = qf_tab[fy];
+        int hrow[T + 3][TROW];
+        for (int y = 0; y < T + 3; y++)
+            for (int i = 0; i < TROW; i++)
+                hrow[y][i] = hx[0] * p[y][i] + hx[1] * p[y][i + 3] + hx[2] * p[y][i + 6] + hx[3] * p[y][i + 9];
+        for (int y = 0; y < T; y++)
+            for (int i = 0; i < TROW; i++) {
+                const int v = (vy[0] * hrow[y][i] + vy[1] * hrow[y + 1][i] + vy[2] * hrow[y + 2][i] + vy[3] * hrow[y + 3][i] + 2048) >> 12;
+                blk[y * TROW + i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        return;
+    }
+    const int w00 = (4 - fx) * (4 - fy), w01 = fx * (4 - fy), w10 = (4 - fx) * fy, w11 = fx * fy;
+    uint8_t p[T + 1][(T + 1) * 3];
+    for (int y = 0; y <= T; y++) {
+        const uint8_t *row = MREF(c) + (size_t)clampi(Y + y, 0, c->ph - 1) * c->stride;
+        if (X >= 0 && X + T + 1 <= c->pw) memcpy(p[y], row + (size_t)X * 3, (T + 1) * 3);
+        else for (int x = 0; x <= T; x++) memcpy(p[y] + x * 3, row + (size_t)clampi(X + x, 0, c->pw - 1) * 3, 3);
+    }
+    for (int y = 0; y < T; y++)
+        for (int i = 0; i < TROW; i++)
+            blk[y * TROW + i] = (uint8_t)((w00 * p[y][i] + w01 * p[y][i + 3] + w10 * p[y + 1][i] + w11 * p[y + 1][i + 3] + 8) >> 4);
+}
+static unsigned sad_blk(const lp_ctx *c, int x0, int y0, const uint8_t *blk) {
+    unsigned s = 0;
+    for (int y = 0; y < T; y++) {
+        const uint8_t *a = c->cur + (size_t)(y0 + y) * c->stride + (size_t)x0 * 3, *b = blk + y * TROW;
+        for (int i = 0; i < TROW; i++) s += (unsigned)abs(a[i] - b[i]);
+    }
+    return s;
+}
+/* quarter-pel refinement around integer vector (bx,by) whose SAD is bsad: half-pel ring, then quarter-pel ring
+   around the best half-pel point. Returns 1 and the quarter-unit position if one beats bsad */
+static int subpel_search(const lp_ctx *c, int x0, int y0, int bx, int by, unsigned bsad, int *qx, int *qy, uint8_t *blk) {
+    if (bx <= -128 || bx >= 127 || by <= -128 || by >= 127) return 0;
+    static const int dd[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}};
+    unsigned rs = bsad; int rx = 4 * bx, ry = 4 * by;
+    for (int step = 2; step >= 1; step--) {
+        const int ox = rx, oy = ry;
+        for (int k = 0; k < 8; k++) {
+            const int px = ox + dd[k][0] * step, py = oy + dd[k][1] * step;
+            for (int fl = LP_QFILT == 1; fl <= (LP_QFILT != 0); fl++) { /* policy 2: rank positions by either filter */
+                fetch_sub(c, x0 + (px >> 2), y0 + (py >> 2), (px & 3) | (py & 3) << 2 | fl << 4, blk);
+                const unsigned s1 = sad_blk(c, x0, y0, blk);
+                if (s1 < rs) { rs = s1; rx = px; ry = py; }
+            }
+        }
+    }
+    if (rx == 4 * bx && ry == 4 * by) return 0;
+    *qx = rx; *qy = ry;
+    return 1;
+}
+static int tile_eq_blk(const lp_ctx *c, int x0, int y0, const uint8_t *blk) {
+    for (int y = 0; y < T; y++)
+        if (memcmp(c->cur + (size_t)(y0 + y) * c->stride + (size_t)x0 * 3, blk + y * TROW, TROW)) return 0;
+    return 1;
+}
+
+/* deinterleave the tile (with a zero/neighbour border for MED/LEFT) and its co-located reference */
+static void tile_planes(const lp_ctx *c, int x0, int y0, int ys, uint8_t P[3][17][17], uint8_t Rf[3][TP]) {
+    for (int y = -1; y < T; y++) {
+        int Y = y0 + y;
+        for (int x = -1; x < T; x++) {
+            int X = x0 + x;
+            int in = X >= 0 && Y >= ys; /* rows above the slice are not available */
+            const uint8_t *s = in ? c->cur + (size_t)Y * c->stride + (size_t)X * 3 : NULL;
+            for (int ch = 0; ch < 3; ch++) P[ch][y + 1][x + 1] = in ? s[ch] : 0;
+            if (x >= 0 && y >= 0)
+                for (int ch = 0; ch < 3; ch++) Rf[ch][y * T + x] = c->ref[(size_t)Y * c->stride + (size_t)X * 3 + ch];
+        }
+    }
+}
+
+static void mc_residual(const lp_ctx *c, int x0, int y0, const uint8_t *blk, uint8_t r[3][TP]) {
+    for (int y = 0; y < T; y++) {
+        const uint8_t *s = c->cur + (size_t)(y0 + y) * c->stride + (size_t)x0 * 3, *b = blk + y * TROW;
+        for (int x = 0; x < T; x++)
+            for (int ch = 0; ch < 3; ch++) r[ch][y * T + x] = (uint8_t)(s[x * 3 + ch] - b[x * 3 + ch]);
+    }
+}
+
+static inline uint8_t zz8(uint8_t d) { return (uint8_t)((uint8_t)(d << 1) ^ (uint8_t)((int8_t)d >> 7)); }
+
+/* branch-free residuals over planes; MED = median(a, b, a+b-c) */
+static void residual_planes(int op, uint8_t P[3][17][17], uint8_t Rf[3][TP], uint8_t r[3][TP]) {
+    for (int ch = 0; ch < 3; ch++)
+        for (int y = 0; y < T; y++)
+            for (int x = 0; x < T; x++) {
+                int v = P[ch][y + 1][x + 1], o;
+                switch (op) {
+                case LP_OP_TSUB: o = (uint8_t)(v - Rf[ch][y * T + x]); break;
+                case LP_OP_TXOR: o = v ^ Rf[ch][y * T + x]; break;
+                case LP_OP_LEFT: o = (uint8_t)(v - P[ch][y + 1][x]); break;
+                default: {
+                    int a = P[ch][y + 1][x], b = P[ch][y][x + 1], cc = P[ch][y][x];
+                    int mn = a < b ? a : b, mx = a < b ? b : a, g = a + b - cc;
+                    int pr = g < mn ? mn : (g > mx ? mx : g);
+                    o = (uint8_t)(v - pr);
+                }
+                }
+                r[ch][y * T + x] = (uint8_t)o;
+            }
+}
+
+
+/* ---------------- bit writer / reader for the width stream (LSB first) ---------------- */
+typedef struct { uint8_t *p; uint64_t acc; int n; } bw_t;
+static inline void bw_put(bw_t *b, unsigned v, int bits) { /* bits <= 25 */
+    b->acc |= (uint64_t)v << b->n; b->n += bits;
+    if (b->n >= 32) { const uint32_t w = (uint32_t)b->acc; memcpy(b->p, &w, 4); b->p += 4; b->acc >>= 32; b->n -= 32; }
+}
+static inline void bw_flush(bw_t *b) { while (b->n > 0) { *b->p++ = (uint8_t)b->acc; b->acc >>= 8; b->n -= 8; } b->acc = 0; b->n = 0; }
+typedef struct { const uint8_t *p, *end; uint64_t acc; int n; int bad; } br_t;
+static inline void br_fill(br_t *b) { /* top up to >= 56 bits when 8 bytes are available */
+    if (b->n < 32 && b->end - b->p >= 8) {
+        uint64_t w; memcpy(&w, b->p, 8);
+        const int take = (63 - b->n) >> 3;
+        b->acc |= (w & (~0ull >> (64 - 8 * take))) << b->n;
+        b->p += take; b->n += 8 * take;
+    }
+}
+static inline unsigned br_get(br_t *b, int bits) {
+    if (b->n < bits && b->end - b->p >= 8) {
+        uint64_t w; memcpy(&w, b->p, 8);
+        const int take = (63 - b->n) >> 3;
+        b->acc |= (take == 8 ? w : (w & ((1ull << (8 * take)) - 1))) << b->n;
+        b->p += take; b->n += 8 * take;
+    }
+    while (b->n < bits) {
+        if (b->p >= b->end) { b->bad = 1; return 0; }
+        b->acc |= (uint64_t)*b->p++ << b->n; b->n += 8;
+    }
+    unsigned v = (unsigned)(b->acc & ((1u << bits) - 1));
+    b->acc >>= bits; b->n -= bits;
+    return v;
+}
+
+/* ---------------- v0.7 payload: MSB/LSB deinterleave + heat-context rANS ----------------
+   Per value v (zigzag residual byte; raw XOR byte for TXOR), b = bit length of v:
+     MSB stream : symbol s (16-ary): v=0 -> 0, v=1 -> 1, b>=2 -> 2(b-1) + bit (b-2) of v; plus one binary
+                  zero flag per 4x4 block and channel (values of zero blocks are not coded).
+                  rANS, 8 interleaved 32-bit states, 12-bit probabilities, one table per context.
+     LSB stream : the b-2 bits of v below that, raw (LSB-first bit writer), decoded as a separate pass.
+   Value context = heat q x base: q = heatq(m[left] + m[top] + m[topleft]/2) within the tile and channel,
+   base = 0 for G, 1 + min(bitlen(m_G at the same pixel), 4) for R and B, where m = magnitude implied by the
+   MSB symbol alone ((value with raw bits zero + 1) >> 1). 96 value contexts + 12 flag contexts.
+   Tables are never transmitted: symbol counts per context are reset to a fixed prior on keyframes,
+   halved at the start of every other frame, and renormalised at the end of every tile row, identically
+   in encoder and decoder. Payload tiles of a row are coded in groups of KT = 4 (see code_group), so the
+   decoder runs independent context chains per tile. */
+#define NQ 16
+#define NB 6
+#define NCTXV (NQ * NB)  /* value contexts */
+#define NCTX (NCTXV + 12) /* + zero-block flag contexts */
+#define NS 16
+#define PSCALE 12
+#define PTOT (1u << PSCALE)
+#if LP_R16
+#define RANS_L (1u << 16) /* state in [2^16, 2^32): one 16-bit word restores it (PSCALE <= 16) */
+#define RB 16
+#else
+#define RANS_L (1u << 23)
+#define RB 8
+#endif
+#define NST 8                /* interleaved rANS states */
+#define KT 4                 /* payload tiles of a tile row coded in lockstep */
+
+static uint8_t hq_tab[512], bq_tab[256], sym_tab[256], nraw_tab[256], snr_tab[NS], sbase_tab[NS], msym_tab[NS], mv_tab[256];
+static void crc32c_init(void);
+static void init_tabs_once(void) {
+    crc32c_init();
+    for (unsigned a = 0; a < 512; a++) {
+        int q = 0;
+        if (a) { int b = bitlen8(a); q = 2 * b - 1 + (b >= 2 ? (int)((a >> (b - 2)) & 1) : 0); if (q > NQ - 1) q = NQ - 1; }
+        hq_tab[a] = (uint8_t)q;
+    }
+    for (int v = 0; v < 256; v++) {
+        int b = bitlen8((unsigned)v), m = (v + 1) >> 1, bm = bitlen8((unsigned)m);
+        sym_tab[v] = (uint8_t)(b < 2 ? b : 2 * (b - 1) + ((v >> (b - 2)) & 1));
+        nraw_tab[v] = (uint8_t)(b < 2 ? 0 : b - 2);
+        bq_tab[v] = (uint8_t)(1 + (bm > 4 ? 4 : bm)); /* indexed by m (0..128) */
+    }
+    for (int s = 0; s < NS; s++) {
+        snr_tab[s] = (uint8_t)(s < 2 ? 0 : s / 2 - 1);
+        sbase_tab[s] = (uint8_t)(s < 2 ? s : (2 | (s & 1)) << (s / 2 - 1));
+        msym_tab[s] = (uint8_t)((sbase_tab[s] + 1) >> 1);
+    }
+    for (int v = 0; v < 256; v++) mv_tab[v] = msym_tab[sym_tab[v]];
+}
+#ifdef LP_THREADS
+static pthread_once_t tabs_once = PTHREAD_ONCE_INIT;
+static void init_tabs(void) { pthread_once(&tabs_once, init_tabs_once); }
+#else
+static int tabs_ready; /* without LP_THREADS, create contexts from one thread at a time */
+static void init_tabs(void) { if (!tabs_ready) { init_tabs_once(); tabs_ready = 1; } }
+#endif
+static inline int sym_bits(int s) { return s < 2 ? s : s / 2 + 1; } /* bit length of the symbol's values */
+
+static void prior_counts(uint32_t (*cnt)[NS]) {
+    for (int ctx = NCTXV; ctx < NCTX; ctx++) {
+        for (int s = 0; s < NS; s++) cnt[ctx][s] = s < 2 ? 16 : 1;
+    }
+    for (int ctx = 0; ctx < NCTXV; ctx++) {
+        int bh = (ctx % NQ + 1) / 2; /* heat q ~ 2*bitlen - 1 */
+        for (int s = 0; s < NS; s++) {
+            int d = sym_bits(s) - bh; d = d < 0 ? -d : d;
+            int w = 64 >> (2 * d > 6 ? 6 : 2 * d);
+            if (s >= 2) w >>= 1;
+            cnt[ctx][s] = (uint32_t)(w ? w : 1);
+        }
+    }
+}
+static void model_prior(lp_ctx *c) { prior_counts(c->cnt); }
+/* table of one context from weights w (any scale, w[s] = 0 allowed): freq >= 1, sum PTOT */
+static void norm_ctx(lp_ctx *c, int ctx, const uint64_t *w, int enc) {
+    uint64_t tot = 0;
+    for (int s = 0; s < NS; s++) tot += w[s];
+    if (!tot) tot = 1;
+    uint32_t f[NS], sum = 0; int mx = 0;
+    for (int s = 0; s < NS; s++) {
+        f[s] = (uint32_t)(w[s] * PTOT / tot);
+        if (!f[s]) f[s] = 1;
+        sum += f[s];
+        if (f[s] > f[mx]) mx = s;
+    }
+    f[mx] = f[mx] + PTOT - sum; /* f[mx] >= PTOT/NS > NS, stays >= 1 */
+    uint16_t *cu = c->cum[ctx];
+    cu[0] = 0;
+    for (int s = 0; s < NS; s++) { c->freq[ctx][s] = (uint16_t)f[s]; cu[s + 1] = (uint16_t)(cu[s] + f[s]); }
+    for (int b = 0, s = 0; b < 64; b++) { while (cu[s + 1] <= (unsigned)b << 6) s++; c->slot0[ctx][b] = (uint8_t)s; }
+#if LP_SYMLUT
+    if (!enc) for (int s = 0; s < NS; s++) memset(c->slut[ctx] + cu[s], s, f[s]);
+#endif
+    if (enc)
+        for (int s = 0; s < NS; s++) /* encoder cost in 1/16 bit: -log2(p) + raw bits */
+            c->cost[ctx][s] = (uint16_t)(16.0 * (PSCALE - log2((double)f[s])) + 0.5) + (uint16_t)(16 * (s < 2 ? 0 : s / 2 - 1));
+}
+/* carried tables: from the persistent counts (halved when a context's total exceeds 2^16) */
+static void renorm_counts(uint32_t (*cnt)[NS]) {
+    for (int ctx = 0; ctx < NCTX; ctx++) {
+        uint32_t *n = cnt[ctx], tot = 0;
+        for (int s = 0; s < NS; s++) tot += n[s];
+        if (tot > (1u << 16)) for (int s = 0; s < NS; s++) n[s] = (n[s] + 1) >> 1;
+    }
+}
+static void model_tables(lp_ctx *c, int enc) { /* tables from c->cnt as it is */
+    for (int ctx = 0; ctx < NCTX; ctx++) {
+        uint64_t w[NS];
+        for (int s = 0; s < NS; s++) w[s] = c->cnt[ctx][s];
+        norm_ctx(c, ctx, w, enc);
+    }
+}
+static void model_renorm(lp_ctx *c, int enc) { renorm_counts(c->cnt); model_tables(c, enc); }
+static void model_frame_start(lp_ctx *c, int key, int enc) {
+    if (key) { model_prior(c); memset(c->pend, 0, sizeof c->pend); }
+    else
+        for (int ctx = 0; ctx < NCTX; ctx++)
+            for (int s = 0; s < NS; s++) c->cnt[ctx][s] = (c->cnt[ctx][s] + 1) >> 1;
+    model_renorm(c, enc);
+}
+/* frame end: the counts of the frame LP_DELAY back join cnt, this frame's wait. The delay lets LP_DELAY + 1
+   consecutive frames be entropy-coded at the same time (lp_*_frames); measured cost <= 0.3% */
+static void model_frame_end(lp_ctx *c, const uint32_t (*fc)[NS]) {
+    uint32_t (*q)[NS] = c->pend[c->fpos % LP_DELAY];
+    for (int ctx = 0; ctx < NCTX; ctx++) for (int s = 0; s < NS; s++) { c->cnt[ctx][s] += q[ctx][s]; q[ctx][s] = fc[ctx][s]; }
+    c->fpos++;
+}
+/* Explicit tables: q in 0..63 per symbol, weight 0 (q = 0) or base[(q-1)&3] << ((q-1)>>2): 4 steps per octave */
+static inline uint64_t q_weight(unsigned q) { static const uint8_t base[4] = {16, 19, 23, 27}; return q ? (uint64_t)base[(q - 1) & 3] << ((q - 1) >> 2) : 0; }
+static void quant_ctx(const uint32_t *n, uint8_t *q) {
+    uint32_t mx = 1;
+    for (int s = 0; s < NS; s++) if (n[s] > mx) mx = n[s];
+    for (int s = 0; s < NS; s++) {
+        if (!n[s]) { q[s] = 0; continue; }
+        const double l = 1.0 + 4.0 * log2((double)n[s] * 16384.0 / mx);
+        q[s] = (uint8_t)(l < 1 ? 1 : (l > 63 ? 63 : (int)(l + 0.5)));
+    }
+}
+static double ctx_bits(const lp_ctx *c, int ctx, const uint32_t *n) {
+    double b = 0;
+    for (int s = 0; s < NS; s++) if (n[s]) b += n[s] * (PSCALE - log2((double)c->freq[ctx][s]));
+    return b;
+}
+/* encoder, frame end: per context keep the carried table or send this frame's quantised table, whichever is
+   smaller (flag bit + 16 x 6 bits). Table section: NCTX flag bits, then the q vectors of flagged contexts. */
+static void choose_tables(lp_ctx *c, bw_t *tb) {
+    for (int ctx = 0; ctx < NCTX; ctx++) {
+        const uint32_t *n = c->fc[ctx];
+        uint32_t tot = 0;
+        for (int s = 0; s < NS; s++) tot += n[s];
+        int use = 0;
+        uint8_t q[NS];
+        if (tot) {
+            const double carried = ctx_bits(c, ctx, n);
+            uint16_t keepf[NS], keepc[NS + 1]; uint8_t keeps[64]; uint16_t keepk[NS];
+            memcpy(keepf, c->freq[ctx], sizeof keepf); memcpy(keepc, c->cum[ctx], sizeof keepc);
+            memcpy(keeps, c->slot0[ctx], sizeof keeps); memcpy(keepk, c->cost[ctx], sizeof keepk);
+            quant_ctx(n, q);
+            uint64_t w[NS];
+            for (int s = 0; s < NS; s++) w[s] = q_weight(q[s]);
+            norm_ctx(c, ctx, w, 0);
+            use = ctx_bits(c, ctx, n) + 6 * NS < carried;
+            if (!use) {
+                memcpy(c->freq[ctx], keepf, sizeof keepf); memcpy(c->cum[ctx], keepc, sizeof keepc);
+                memcpy(c->slot0[ctx], keeps, sizeof keeps); memcpy(c->cost[ctx], keepk, sizeof keepk);
+            }
+        }
+        bw_put(tb, (unsigned)use, 1);
+        if (use) for (int s = 0; s < NS; s++) bw_put(tb, q[s], 6);
+    }
+    bw_flush(tb);
+}
+static int read_tables(lp_ctx *c, br_t *tb) {
+    for (int ctx = 0; ctx < NCTX; ctx++) {
+        if (!br_get(tb, 1)) continue;
+        uint64_t w[NS];
+        for (int s = 0; s < NS; s++) w[s] = q_weight(br_get(tb, 6));
+        norm_ctx(c, ctx, w, 0);
+    }
+    return !tb->bad;
+}
+
+/* Magnitudes m = msym(s) live in a 17x17 array with a zero top row / left column (index MP(i)), so the
+   heat neighbourhood is branch-free. */
+#define MS 17
+#define MP(i) (((i) >> 4) * MS + ((i) & 15) + MS + 1)
+#define BI(b, j) (((((b) >> 2) * 4 + ((j) >> 2)) << 4) + ((b) & 3) * 4 + ((j) & 3)) /* block b, pixel j -> raster */
+typedef uint8_t mag_t[MS * MS];
+static inline int ctx_p(const uint8_t *m, int base, int p) {
+    return base * NQ + hq_tab[m[p - 1] + m[p - MS] + (m[p - MS - 1] >> 1)];
+}
+/* zero-block flag context: left / top flag of this channel (1 outside the tile) x G's flag (R, B) or none (G) */
+static inline int fctx(const uint8_t *z, const uint8_t *gz, int b) {
+    const int L = (b & 3) ? z[b - 1] : 1, U = b >= 4 ? z[b - 4] : 1;
+    return NCTXV + (L + 2 * U) * 3 + (gz ? gz[b] : 2);
+}
+static inline void mag_fill(uint8_t *m, const uint8_t *v) {
+    memset(m, 0, MS);
+    for (int y = 0; y < T; y++) {
+        uint8_t *row = m + (y + 1) * MS;
+        row[0] = 0;
+        for (int x = 0; x < T; x++) row[x + 1] = mv_tab[v[y * T + x]];
+    }
+}
+static inline void zero_flags(const uint8_t *v, uint8_t *z) {
+    for (int by = 0; by < 4; by++)
+        for (int bx = 0; bx < 4; bx++) {
+            unsigned o = 0;
+            for (int y = 0; y < 4; y++) { uint32_t w; memcpy(&w, v + (by * 4 + y) * T + bx * 4, 4); o |= w; }
+            z[by * 4 + bx] = o == 0;
+        }
+}
+/* encoder cost (1/16 bit) of one tile channel: zero-block flags + symbols + raw bits of non-zero blocks */
+static int chan_cost(const lp_ctx *c, const uint8_t *v, const uint8_t *mg, const uint8_t *gz, uint8_t *m, uint8_t *z) {
+    mag_fill(m, v);
+    zero_flags(v, z);
+    const uint16_t *ct = &c->cost[0][0];
+    int cost = 0;
+    for (int b = 0; b < 16; b++) cost += ct[fctx(z, gz, b) * NS + z[b]];
+    uint16_t a[TP];
+    for (int y = 0; y < T; y++) {
+        const uint8_t *l = m + (y + 1) * MS, *u = m + y * MS + 1, *ul = m + y * MS;
+        for (int x = 0; x < T; x++) a[y * T + x] = (uint16_t)(l[x] + u[x] + (ul[x] >> 1));
+    }
+    for (int y = 0; y < T; y++) {
+        const uint8_t *g = mg ? mg + (y + 1) * MS + 1 : NULL;
+        for (int bx = 0; bx < 4; bx++) {
+            if (z[(y >> 2) * 4 + bx]) continue;
+            for (int x = bx * 4; x < bx * 4 + 4; x++) {
+                const int i = y * T + x;
+                cost += ct[((g ? bq_tab[g[x]] : 0) * NQ + hq_tab[a[i]]) * NS + sym_tab[v[i]]];
+            }
+        }
+    }
+    return cost;
+}
+
+/* Branch-and-bound candidate evaluation with the real coder's cost: finish the residual and add the cost
+   channel by channel (G first; R/B use G for cross-channel and for context). Abandon once off + partial >= best. */
+static int eval_bounded(const lp_ctx *c, uint8_t d[3][TP], int is_xor, int cc, uint8_t out[3][TP], int off, int best) {
+    static const int ord[3] = {1, 0, 2};
+    mag_t m[3];
+    uint8_t z[3][16];
+    int tot = off;
+    for (int oi = 0; oi < 3; oi++) {
+        const int ch = ord[oi];
+        if (is_xor) memcpy(out[ch], d[ch], TP);
+        else if (ch == 1) for (int i = 0; i < TP; i++) out[1][i] = zz8(d[1][i]);
+        else for (int i = 0; i < TP; i++) out[ch][i] = zz8((uint8_t)(d[ch][i] - (cc ? d[1][i] : 0)));
+        tot += ch == 1 ? chan_cost(c, out[1], NULL, NULL, m[1], z[1]) : chan_cost(c, out[ch], m[1], z[1], m[ch], z[ch]);
+        if (tot >= best) return INT_MAX;
+    }
+    return tot;
+}
+
+/* Symbol order of a group of k <= KT payload tiles of one tile row (tiles t = 0..k-1, blocks b = 0..15 in
+   raster order, pixels j = 0..15 of a block in raster order -- block-raster order keeps left/top causal):
+     1. G flags      : for b, for t
+     2. G values     : for b, for j, for t with G block b non-zero
+     3. R, B flags   : for b, for t: R, B
+     4. R, B values  : for b, for j, for t: R (if R block non-zero), B (if B block non-zero)
+   rANS state of a symbol: G and R of tile t -> state t, B of tile t -> state 4 + t (8 states).
+   LSB stream: raw low bits of every value in the order of 2 then 4 (values of zero blocks have none). */
+typedef struct enc_slice_s {
+    uint32_t *sym; size_t nsym;      /* queued MSB symbols of the slice */
+    uint32_t fc[NCTX][NS];           /* symbol counts of the slice */
+    uint8_t (*rowres)[3][TP]; int nrow; /* residuals of the payload tiles of the current tile row */
+    uint16_t *hist;                  /* 256x256 vector histogram */
+} enc_slice;
+#define QSYM(CTX, S, ST) do { const int q_ = (CTX), s_ = (S); \
+        es->sym[es->nsym++] = (uint32_t)q_ | (uint32_t)s_ << 8 | (uint32_t)(ST) << 12; es->fc[q_][s_]++; } while (0)
+static inline void put_lsb(bw_t *lb, unsigned v) { const int nr = nraw_tab[v]; bw_put(lb, v & ((1u << nr) - 1), nr); }
+#ifdef LP_DUMP
+#include <stdio.h>
+#endif
+#ifdef LP_DUMP /* analysis only (1 thread, 1 slice): per payload tile, tile id + per pixel/channel sym, ctx (255 = zero block), nraw, low bits */
+static FILE *g_dump; static int g_tid[1 << 14], g_tbase, g_frame;
+#endif
+static void code_group(enc_slice *es, uint8_t (*r)[3][TP], int k, bw_t *lb) {
+    mag_t m[KT][3];
+    uint8_t z[KT][3][16];
+    for (int t = 0; t < k; t++)
+        for (int ch = 0; ch < 3; ch++) { mag_fill(m[t][ch], r[t][ch]); zero_flags(r[t][ch], z[t][ch]); }
+#ifdef LP_DUMP
+    if (!g_dump) g_dump = fopen(getenv("LP_DUMP_FILE") ? getenv("LP_DUMP_FILE") : "lp_dump.bin", "wb");
+    for (int t = 0; t < k; t++) {
+        const uint16_t hd[2] = {(uint16_t)g_frame, (uint16_t)g_tid[g_tbase + t]};
+        uint8_t rec[3][TP][4];
+        for (int ch = 0; ch < 3; ch++) for (int i = 0; i < TP; i++) {
+            const int b = ((i >> 6) << 2) | ((i & 15) >> 2), p = MP(i), v = r[t][ch][i];
+            const int bq = ch == 1 ? 0 : bq_tab[m[t][1][p]];
+            rec[ch][i][0] = (uint8_t)sym_tab[v]; rec[ch][i][1] = z[t][ch][b] ? 255 : (uint8_t)ctx_p(m[t][ch], bq, p);
+            rec[ch][i][2] = (uint8_t)nraw_tab[v]; rec[ch][i][3] = (uint8_t)(v & ((1u << nraw_tab[v]) - 1));
+        }
+        fwrite(hd, sizeof hd, 1, g_dump); fwrite(rec, sizeof rec, 1, g_dump);
+    }
+    g_tbase += k;
+#endif
+    for (int b = 0; b < 16; b++)
+        for (int t = 0; t < k; t++) QSYM(fctx(z[t][1], NULL, b), z[t][1][b], t);
+    for (int b = 0; b < 16; b++)
+        for (int j = 0; j < 16; j++)
+            for (int t = 0; t < k; t++)
+                if (!z[t][1][b]) { const int i = BI(b, j); QSYM(ctx_p(m[t][1], 0, MP(i)), sym_tab[r[t][1][i]], t); }
+    for (int b = 0; b < 16; b++)
+        for (int t = 0; t < k; t++) {
+            QSYM(fctx(z[t][0], z[t][1], b), z[t][0][b], t);
+            QSYM(fctx(z[t][2], z[t][1], b), z[t][2][b], 4 + t);
+        }
+    for (int b = 0; b < 16; b++)
+        for (int j = 0; j < 16; j++)
+            for (int t = 0; t < k; t++) {
+                const int i = BI(b, j), p = MP(i), bq = bq_tab[m[t][1][p]];
+                if (!z[t][0][b]) QSYM(ctx_p(m[t][0], bq, p), sym_tab[r[t][0][i]], t);
+                if (!z[t][2][b]) QSYM(ctx_p(m[t][2], bq, p), sym_tab[r[t][2][i]], 4 + t);
+            }
+    for (int b = 0; b < 16; b++)
+        for (int j = 0; j < 16; j++)
+            for (int t = 0; t < k; t++) put_lsb(lb, r[t][1][BI(b, j)]);
+    for (int b = 0; b < 16; b++)
+        for (int j = 0; j < 16; j++)
+            for (int t = 0; t < k; t++) { const int i = BI(b, j); put_lsb(lb, r[t][0][i]); put_lsb(lb, r[t][2][i]); }
+}
+static void code_row(lp_ctx *c, enc_slice *es, bw_t *lb) {
+    (void)c;
+#ifdef LP_DUMP
+    g_tbase = 0;
+#endif
+    for (int g = 0; g < es->nrow; g += KT) code_group(es, es->rowres + g, es->nrow - g < KT ? es->nrow - g : KT, lb);
+    es->nrow = 0;
+}
+
+/* encoder: rANS-encode the queued symbols backwards into buf[0..cap), return start pointer */
+static uint8_t *rans_encode(const lp_ctx *c, const uint32_t *sym, size_t n, uint8_t *buf, size_t cap) {
+    uint8_t *ptr = buf + cap;
+    uint32_t x[NST];
+    for (int k = 0; k < NST; k++) x[k] = RANS_L;
+    for (size_t j = n; j-- > 0;) {
+        const uint32_t e = sym[j], ctx = e & 0xFF, sy = (e >> 8) & 15, st = c->cum[ctx][sy], fr = c->freq[ctx][sy];
+        uint32_t *xs = &x[e >> 12];
+        const uint32_t xmax = ((RANS_L >> PSCALE) << RB) * fr;
+#if LP_R16
+        if (*xs >= xmax) { ptr -= 2; ptr[0] = (uint8_t)*xs; ptr[1] = (uint8_t)(*xs >> 8); *xs >>= 16; }
+#else
+        while (*xs >= xmax) { *--ptr = (uint8_t)*xs; *xs >>= 8; }
+#endif
+        *xs = ((*xs / fr) << PSCALE) + (*xs % fr) + st;
+    }
+    for (int k = NST - 1; k >= 0; k--) { ptr -= 4; ptr[0] = (uint8_t)x[k]; ptr[1] = (uint8_t)(x[k] >> 8); ptr[2] = (uint8_t)(x[k] >> 16); ptr[3] = (uint8_t)(x[k] >> 24); }
+    return ptr;
+}
+
+typedef struct { const uint8_t *p, *end; uint32_t x[NST]; int bad; } rd_t;
+static int rd_init(rd_t *d, const uint8_t *p, const uint8_t *end) {
+    d->bad = 0;
+    for (int k = 0; k < NST; k++) {
+        if (end - p < 4) return 0;
+        d->x[k] = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+        p += 4;
+    }
+    d->p = p; d->end = end;
+    return 1;
+}
+static inline int find_sym(const uint16_t *cu, uint32_t slot, int s0) {
+#if defined(__SSE2__)
+    /* s = number of cum[1..15] <= slot (cum[16] = PTOT > slot): two 8x16-bit compares + popcount */
+    const __m128i sl = _mm_set1_epi16((short)(slot + 1));
+    const __m128i a = _mm_loadu_si128((const __m128i *)(cu + 1)), b = _mm_loadu_si128((const __m128i *)(cu + 9));
+    const unsigned ma = (unsigned)_mm_movemask_epi8(_mm_cmpgt_epi16(sl, a));
+    const unsigned mb = (unsigned)_mm_movemask_epi8(_mm_cmpgt_epi16(sl, b)) & 0x3FFF;
+    (void)s0;
+    return (__builtin_popcount(ma) + __builtin_popcount(mb)) >> 1;
+#else
+    int s = s0;
+    while (cu[s + 1] <= slot) s++;
+    return s;
+#endif
+}
+/* one MSB symbol; 'checked' = 0 only when the caller guaranteed >= 2 readable bytes per symbol */
+#if defined(__GNUC__) || defined(__clang__)
+#define LP_INLINE static inline __attribute__((always_inline))
+#else
+#define LP_INLINE static inline
+#endif
+LP_INLINE int dsym(const lp_ctx *c, uint32_t (*cnt)[NS], uint32_t *x, const uint8_t **mpp, const uint8_t *end, int *bad, int ctx, const int checked) {
+    const uint16_t *cu = c->cum[ctx];
+    uint32_t X = *x;
+    const uint32_t sl = X & (PTOT - 1);
+#if LP_SYMLUT
+    const int s = c->slut[ctx][sl];
+#else
+    const int s = find_sym(cu, sl, c->slot0[ctx][sl >> 6]);
+#endif
+    const uint8_t *mp = *mpp;
+    X = (uint32_t)(cu[s + 1] - cu[s]) * (X >> PSCALE) + sl - cu[s];
+#if LP_R16
+    if (!checked) {
+        const uint32_t n1 = X < RANS_L; X = (X << (16 * n1)) | ((uint32_t)(mp[0] | mp[1] << 8) & (0u - n1)); mp += 2 * n1;
+    } else if (X < RANS_L) {
+        if (end - mp < 2) *bad = 1;
+        else { X = X << 16 | mp[0] | (uint32_t)mp[1] << 8; mp += 2; }
+    }
+#else
+    if (!checked) {
+        const uint32_t n1 = X < RANS_L; X = (X << (8 * n1)) | (mp[0] & (0u - n1)); mp += n1;
+        const uint32_t n2 = X < RANS_L; X = (X << (8 * n2)) | (mp[0] & (0u - n2)); mp += n2;
+    } else
+        while (X < RANS_L) {
+            if (mp >= end) { *bad = 1; break; }
+            X = (X << 8) | *mp++;
+        }
+#endif
+    *mpp = mp; *x = X;
+    cnt[ctx][s]++;
+    return s;
+}
+/* decoder: MSB symbols of a group (order as code_group); r receives symbols (0 in zero blocks) */
+LP_INLINE int decode_group_impl(const lp_ctx *c, uint32_t (*cnt)[NS], rd_t *d, uint8_t (*r)[3][TP], int k, const int checked) {
+    mag_t m[KT][3];
+    uint8_t z[KT][3][16];
+    uint32_t x[NST];
+    memcpy(x, d->x, sizeof x);
+    const uint8_t *mp = d->p, *end = d->end;
+    int bad = 0;
+    memset(m, 0, sizeof m);
+    memset(r, 0, (size_t)k * sizeof *r);
+    for (int b = 0; b < 16; b++)
+        for (int t = 0; t < k; t++) { const int s = dsym(c, cnt, &x[t], &mp, end, &bad, fctx(z[t][1], NULL, b), checked); z[t][1][b] = (uint8_t)(s != 0); bad |= s > 1; }
+    for (int b = 0; b < 16; b++)
+        for (int j = 0; j < 16; j++) {
+            const int i = BI(b, j), p = MP(i);
+            for (int t = 0; t < k; t++)
+                if (!z[t][1][b]) { const int s = dsym(c, cnt, &x[t], &mp, end, &bad, ctx_p(m[t][1], 0, p), checked); r[t][1][i] = (uint8_t)s; m[t][1][p] = msym_tab[s]; }
+        }
+    for (int b = 0; b < 16; b++)
+        for (int t = 0; t < k; t++) {
+            const int s0 = dsym(c, cnt, &x[t], &mp, end, &bad, fctx(z[t][0], z[t][1], b), checked);
+            z[t][0][b] = (uint8_t)(s0 != 0);
+            const int s2 = dsym(c, cnt, &x[4 + t], &mp, end, &bad, fctx(z[t][2], z[t][1], b), checked);
+            z[t][2][b] = (uint8_t)(s2 != 0);
+            bad |= (s0 | s2) > 1;
+        }
+    for (int b = 0; b < 16; b++)
+        for (int j = 0; j < 16; j++) {
+            const int i = BI(b, j), p = MP(i);
+            for (int t = 0; t < k; t++) {
+                const int bq = bq_tab[m[t][1][p]];
+                if (!z[t][0][b]) { const int s = dsym(c, cnt, &x[t], &mp, end, &bad, ctx_p(m[t][0], bq, p), checked); r[t][0][i] = (uint8_t)s; m[t][0][p] = msym_tab[s]; }
+                if (!z[t][2][b]) { const int s = dsym(c, cnt, &x[4 + t], &mp, end, &bad, ctx_p(m[t][2], bq, p), checked); r[t][2][i] = (uint8_t)s; m[t][2][p] = msym_tab[s]; }
+            }
+        }
+    memcpy(d->x, x, sizeof x);
+    d->p = mp;
+    d->bad |= bad;
+    return !d->bad;
+}
+static int decode_group(const lp_ctx *c, uint32_t (*cnt)[NS], rd_t *d, uint8_t (*r)[3][TP], int k) {
+    if (d->end - d->p >= 2 * k * (3 * TP + 48) + 8) return decode_group_impl(c, cnt, d, r, k, 0);
+    return decode_group_impl(c, cnt, d, r, k, 1);
+}
+/* LSB pass over a decoded group (order as code_group): symbols -> values */
+static int lsb_pass(br_t *lb, uint8_t (*r)[3][TP], int k) {
+    for (int b = 0; b < 16; b++)
+        for (int j = 0; j < 16; j++) {
+            const int i = BI(b, j);
+            br_fill(lb);
+            for (int t = 0; t < k; t++) { const int s = r[t][1][i]; r[t][1][i] = (uint8_t)(sbase_tab[s] | br_get(lb, snr_tab[s])); }
+        }
+    for (int b = 0; b < 16; b++)
+        for (int j = 0; j < 16; j++) {
+            const int i = BI(b, j);
+            br_fill(lb);
+            for (int t = 0; t < k; t++) {
+                const int s0 = r[t][0][i], s2 = r[t][2][i];
+                r[t][0][i] = (uint8_t)(sbase_tab[s0] | br_get(lb, snr_tab[s0]));
+                r[t][2][i] = (uint8_t)(sbase_tab[s2] | br_get(lb, snr_tab[s2]));
+            }
+        }
+    return !lb->bad;
+}
+
+/* ---------------- header stream with persistence (run of repeated entries) ---------------- */
+typedef struct { uint8_t *p; uint8_t last[3]; int last_len, run; } hw_t;
+static void hw_flush(hw_t *h) {
+    while (h->run > 0) {
+        int n = h->run > 271 ? 271 : h->run;
+        if (n <= 15) *h->p++ = (uint8_t)(LP_K_REPEAT << 4 | (n - 1));
+        else { *h->p++ = (uint8_t)(LP_K_REPEAT << 4 | 15); *h->p++ = (uint8_t)(n - 16); }
+        h->run -= n;
+    }
+}
+static void hw_put(hw_t *h, const uint8_t *e, int len) {
+    if (h->last_len == len && !memcmp(h->last, e, (size_t)len)) { h->run++; return; }
+    hw_flush(h);
+    memcpy(h->p, e, (size_t)len); h->p += len;
+    memcpy(h->last, e, (size_t)len); h->last_len = len;
+}
+typedef struct { const uint8_t *p, *end; uint8_t last[3]; int last_len, rep, pfx; } hr_t;
+/* multi-reference prefix bytes (codes no entry uses): 0x50 = back to t-1, 0xE0 | v = frame t-(v+2),
+   0xD0 d = frame t-d (d >= 18). The reference is sticky along a tile row's explicit-vector tiles (row start: t-1);
+   a prefix stands before the explicit-vector entry that changes it. pfx: 0 none pending, 1 = t-1, d = t-d */
+static inline int is_rpfx(uint8_t b) { return b == 0x50 || b == 0xD0 || (b & 0xF0) == 0xE0; }
+static int entry_len(uint8_t b) { int k = (b >> 4) & 7; return (k == LP_K_COPYMV || k == LP_K_MCRESMV || k == LP_K_MCRESMV2 || k == LP_K_HIST) ? 3 : 1; }
+static const uint8_t *hr_next(hr_t *h) {
+    if (h->rep > 0) { h->rep--; return h->last; }
+    while (h->p < h->end && is_rpfx(*h->p)) {
+        const uint8_t b = *h->p++;
+        if (h->pfx) return NULL; /* two prefixes in a row */
+        if (b == 0x50) h->pfx = 1;
+        else if (b == 0xD0) { if (h->p >= h->end || *h->p < 18) return NULL; h->pfx = *h->p++; }
+        else h->pfx = (b & 15) + 2;
+    }
+    if (h->p >= h->end) return NULL;
+    if (*h->p >> 4 == LP_K_REPEAT) {
+        int n = (*h->p & 15) + 1;
+        h->p++;
+        if (n == 16) { if (h->p >= h->end) return NULL; n = 16 + *h->p++; }
+        if (!h->last_len) return NULL;
+        h->rep = n - 1;
+        return h->last;
+    }
+    int len = entry_len(*h->p);
+    if (h->end - h->p < len) return NULL;
+    memcpy(h->last, h->p, (size_t)len); h->last_len = len; h->p += len;
+    return h->last;
+}
+
+/* ---------------- global motion: row/column brightness profiles (G channel) ---------------- */
+static int best_shift(const uint32_t *a, const uint32_t *b, int n, int R) {
+    int best = 0;
+    double bestc = -1, c0 = -1;
+    for (int s = -R; s <= R; s++) {
+        int lo = s < 0 ? -s : 0, hi = s > 0 ? n - s : n;
+        if (hi - lo < n / 2) continue;
+        int64_t acc = 0;
+        for (int i = lo; i < hi; i++) { int64_t d = (int64_t)a[i] - b[i + s]; acc += d < 0 ? -d : d; }
+        double cst = (double)acc / (hi - lo);
+        if (s == 0) c0 = cst;
+        if (bestc < 0 || cst < bestc) { bestc = cst; best = s; }
+    }
+    return (c0 >= 0 && bestc < 0.9 * c0) ? best : 0;
+}
+/* G projections of cur, banded over the pool: rows direct, columns as per-band partials */
+#define GBANDS (2 * MAXT)
+typedef struct { const lp_ctx *c; const uint8_t *src; uint32_t *dst; int nb; } gproj_job;
+static void gproj_band(void *arg, int j) {
+    const gproj_job *G = (const gproj_job *)arg;
+    const lp_ctx *c = G->c;
+    const int y0 = c->ph * j / G->nb, y1 = c->ph * (j + 1) / G->nb, pw = c->pw;
+    uint32_t *col = c->gpart + (size_t)j * pw, *row = G->dst;
+    memset(col, 0, (size_t)pw * sizeof *col);
+    for (int y = y0; y < y1; y++) {
+        const uint8_t *a = G->src + (size_t)y * c->stride + 1;
+        uint32_t r = 0;
+        for (int x = 0; x < pw; x++) { r += a[x * 3]; col[x] += a[x * 3]; }
+        row[y] = r;
+    }
+}
+static int gproj_alloc(lp_ctx *c) {
+    if (c->gpc && c->gpr && c->gpart) return 1;
+    free(c->gpc); free(c->gpr); free(c->gpart);
+    const size_t n = (size_t)c->ph + c->pw;
+    c->gpc = (uint32_t *)malloc(n * sizeof(uint32_t)); c->gpr = (uint32_t *)malloc(n * sizeof(uint32_t));
+    c->gpart = (uint32_t *)malloc((size_t)GBANDS * c->pw * sizeof(uint32_t));
+    return c->gpc && c->gpr && c->gpart;
+}
+static void gproj(lp_ctx *c, const uint8_t *src, uint32_t *dst) {
+    const int nt = c->cfg.threads > 1 ? c->cfg.threads : 1;
+    int nb = nt > 1 ? 2 * nt : 1;
+    if (nb > GBANDS) nb = GBANDS;
+    if (nb > c->ph / 16) nb = c->ph / 16 > 0 ? c->ph / 16 : 1;
+    gproj_job G = {c, src, dst, nb};
+    pool_run(c->pool, gproj_band, &G, nb);
+    uint32_t *col = dst + c->ph;
+    memcpy(col, c->gpart, (size_t)c->pw * sizeof *col);
+    for (int j = 1; j < nb; j++) {
+        const uint32_t *p = c->gpart + (size_t)j * c->pw;
+        for (int x = 0; x < c->pw; x++) col[x] += p[x];
+    }
+}
+/* cur(y) ~ ref(y + s) -> vector s. Uses the cached projections of the previous frame. */
+static void global_motion(const lp_ctx *c, int *gx, int *gy) {
+    *gy = best_shift(c->gpc, c->gpr, c->ph, c->cfg.global_range);
+    *gx = best_shift(c->gpc + c->ph, c->gpr + c->ph, c->pw, c->cfg.global_range);
+}
+
+/* ---------------- encoder: phase-correlation global vector candidates (v0.10, bitstream unchanged) ----------------
+   The G channel of cur and ref, box-decimated by pcd (power of 2, >= 4, so the transform is <= 512 per side),
+   mean-removed and Hann-windowed, is transformed (pcn x pcm, zero padded). The normalised cross-power spectrum
+   cur * conj(ref) / |..| transforms back to a surface whose peaks sit at -(translation) of each moving layer
+   (Fourier shift theorem). The strongest peaks are refined at full resolution on a sample of changed tiles
+   (exact tile matches first, then SAD) and compete with the projection vector and last frame's dominant
+   vector for the two global slots G0/G1. ref's spectrum is carried from the previous frame (serial calls). */
+#ifndef PC_PEAKS
+#define PC_PEAKS 4      /* correlation peaks refined per frame */
+#endif
+#ifndef PC_WSAMPLE
+#define PC_WSAMPLE 96  /* tiles scored per offset in the refinement window (then the full sample) */
+#endif
+#ifndef PC_GATE
+#define PC_GATE 6 /* quiet frames before PC sleeps; 0 = always run. 3 lost 2.75% on mc3 and 1% on bbb (intermittent PC use), 6 loses <=0.04% */
+#endif
+#ifndef PC_PROBE
+#define PC_PROBE 7 /* probe mask: sleeping PC still runs when (frame_no & PC_PROBE) == 0 */
+#endif
+#ifndef PC_MIN
+#define PC_MIN 4 /* tiles, and 1/PC_DIV of coded tiles, that keep PC awake */
+#endif
+#ifndef PC_DIV
+#define PC_DIV 200
+#endif
+#ifndef PC_EXH
+#define PC_EXH 1   /* exhaustive +-d refinement window around each peak (0 = v0.10-dev hill climb) */
+#endif
+#ifndef PC_SAMPLE
+#define PC_SAMPLE 384   /* changed tiles sampled for refinement scoring */
+#endif
+#ifndef PC_MAXSIDE
+#define PC_MAXSIDE 512  /* max transform side: decimation doubles from 4 until the frame fits */
+#endif
+static void pc_free(lp_ctx *c) {
+    free(c->pcre); free(c->pcim); free(c->pcrre); free(c->pcrim); free(c->pccre); free(c->pccim);
+    free(c->pctwr); free(c->pctwi); free(c->pcl); free(c->pcwx); free(c->pcwy);
+    c->pcre = c->pcim = c->pcrre = c->pcrim = c->pccre = c->pccim = c->pctwr = c->pctwi = c->pcwx = c->pcwy = NULL; c->pcl = NULL;
+    c->pcn = 0; c->pc_ok = 0;
+}
+/* transform side for a decimated extent e: the next power of two, or the one below when e exceeds it by <= 10%
+   (the region is then cropped to its centre: 1080p decimated by 4 = 480 x 270 -> 512 x 256) */
+static int pc_side(int e, int *use) {
+    int n = 1;
+    while (n < e) n *= 2;
+    if (n / 2 >= 16 && e * 10 <= n / 2 * 11) n /= 2;
+    *use = e < n ? e : n;
+    return n;
+}
+static int pc_alloc(lp_ctx *c) {
+    if (c->pcn) return 1;
+    int d = 4;
+    while (c->pw / d > PC_MAXSIDE || c->ph / d > PC_MAXSIDE) d *= 2;
+    int dw, dh;
+    const int n = pc_side(c->pw / d, &dw), m = pc_side(c->ph / d, &dh);
+    if (n < 16 || m < 16) return 0;
+    const size_t N = (size_t)n * m, mx = (size_t)(n > m ? n : m);
+    c->pcre = malloc(N * sizeof(float)); c->pcim = malloc(N * sizeof(float));
+    c->pcrre = malloc(N * sizeof(float)); c->pcrim = malloc(N * sizeof(float));
+    c->pccre = malloc(N * sizeof(float)); c->pccim = malloc(N * sizeof(float));
+    c->pctwr = malloc(mx / 2 * sizeof(float)); c->pctwi = malloc(mx / 2 * sizeof(float));
+    c->pcl = malloc(2 * (size_t)c->tx * c->ty * sizeof(int32_t));
+    c->pcwx = malloc((size_t)dw * sizeof(float)); c->pcwy = malloc((size_t)dh * sizeof(float));
+    if (!c->pcre || !c->pcim || !c->pcrre || !c->pcrim || !c->pccre || !c->pccim || !c->pctwr || !c->pctwi || !c->pcl || !c->pcwx || !c->pcwy) { pc_free(c); return 0; }
+    for (size_t k = 0; k < mx / 2; k++) { c->pctwr[k] = (float)cos(-2 * M_PI * (double)k / (double)mx); c->pctwi[k] = (float)sin(-2 * M_PI * (double)k / (double)mx); }
+    for (int x = 0; x < dw; x++) c->pcwx[x] = (float)(0.5 - 0.5 * cos(2 * M_PI * (x + 0.5) / dw));
+    for (int y = 0; y < dh; y++) c->pcwy[y] = (float)(0.5 - 0.5 * cos(2 * M_PI * (y + 0.5) / dh));
+    c->pcd = d; c->pcn = n; c->pcm = m; c->pcdw = dw; c->pcdh = dh;
+    c->pcx0 = (c->pw / d - dw) / 2 * d; c->pcy0 = (c->ph / d - dh) / 2 * d;
+    c->pc_ok = 0;
+    return 1;
+}
+/* FFT along the slow axis of a rows x width array (radix 2, unscaled; inv = inverse direction): each butterfly
+   works on a whole row segment, so the inner loop runs over contiguous columns and vectorises. Columns xa..xb-1
+   only: jobs take 64-column strips (a 512-row strip is 256 KB, cache resident across the stages). */
+static void pc_vpass(const lp_ctx *c, float *re, float *im, int rows, int width, int inv, int xa, int xb) {
+    const int mx = c->pcn > c->pcm ? c->pcn : c->pcm;
+    for (int i = 1, j = 0; i < rows; i++) {
+        int b = rows >> 1;
+        for (; j & b; b >>= 1) j ^= b;
+        j |= b;
+        if (i < j) {
+            float *ri = re + (size_t)i * width, *rj = re + (size_t)j * width, *ii = im + (size_t)i * width, *ij = im + (size_t)j * width;
+            for (int x = xa; x < xb; x++) { float t = ri[x]; ri[x] = rj[x]; rj[x] = t; t = ii[x]; ii[x] = ij[x]; ij[x] = t; }
+        }
+    }
+    for (int len = 2; len <= rows; len <<= 1) {
+        const int h = len >> 1, ts = mx / len;
+        for (int i = 0; i < rows; i += len)
+            for (int k = 0; k < h; k++) {
+                const float wr = c->pctwr[k * ts], wi = inv ? -c->pctwi[k * ts] : c->pctwi[k * ts];
+                float *restrict ar = re + (size_t)(i + k) * width, *restrict ai = im + (size_t)(i + k) * width;
+                float *restrict br = re + (size_t)(i + k + h) * width, *restrict bi = im + (size_t)(i + k + h) * width;
+                for (int x = xa; x < xb; x++) {
+                    const float xr = br[x] * wr - bi[x] * wi, xi = br[x] * wi + bi[x] * wr;
+                    br[x] = ar[x] - xr; bi[x] = ai[x] - xi; ar[x] += xr; ai[x] += xi;
+                }
+            }
+    }
+}
+typedef struct { const lp_ctx *c; float *re, *im, *dr, *di; int rows, width, inv; } pc_job;
+static void pc_vpass_job(void *arg, int j) {
+    const pc_job *P = (const pc_job *)arg;
+    const int xa = 64 * j, xb = xa + 64 < P->width ? xa + 64 : P->width;
+    pc_vpass(P->c, P->re, P->im, P->rows, P->width, P->inv, xa, xb);
+}
+static void pc_tr_job(void *arg, int j) { /* rows 16j.. of re/im (rows x width) -> columns of dr/di (width x rows) */
+    const pc_job *P = (const pc_job *)arg;
+    const int R = P->rows, Wd = P->width;
+    for (int x0 = 0; x0 < Wd; x0 += 16)
+        for (int y = 16 * j; y < 16 * j + 16 && y < R; y++)
+            for (int x = x0; x < x0 + 16 && x < Wd; x++) {
+                P->dr[(size_t)x * R + y] = P->re[(size_t)y * Wd + x]; P->di[(size_t)x * R + y] = P->im[(size_t)y * Wd + x];
+            }
+}
+/* 2D transform: (re,im) rows x width -> (dr,di) width x rows (transposed), re/im destroyed */
+static void pc_fft2(lp_ctx *c, float *re, float *im, float *dr, float *di, int rows, int width, int inv) {
+    pc_job P = {c, re, im, dr, di, rows, width, inv};
+    pool_run(c->pool, pc_vpass_job, &P, (width + 63) / 64);
+    pool_run(c->pool, pc_tr_job, &P, (rows + 15) / 16);
+    pc_job Q = {c, dr, di, NULL, NULL, width, rows, inv};
+    pool_run(c->pool, pc_vpass_job, &Q, (rows + 63) / 64);
+}
+/* spectrum of the decimated, windowed G channel of src */
+static void pc_spectrum(lp_ctx *c, const uint8_t *src, float *re, float *im) {
+    const int d = c->pcd, n = c->pcn, m = c->pcm, dw = c->pcdw, dh = c->pcdh;
+    float *wr = c->pcre;
+    memset(wr, 0, (size_t)n * m * sizeof(float)); memset(c->pcim, 0, (size_t)n * m * sizeof(float));
+    double sum = 0;
+    for (int y = 0; y < dh; y++) {
+        float *o = wr + (size_t)y * n;
+        for (int yy = 0; yy < d; yy++) {
+            const uint8_t *a = src + (size_t)(c->pcy0 + y * d + yy) * c->stride + (size_t)c->pcx0 * 3 + 1;
+            for (int x = 0; x < dw; x++) {
+                unsigned s = 0;
+                for (int xx = 0; xx < d; xx++) s += a[(x * d + xx) * 3];
+                o[x] += (float)s;
+            }
+        }
+        for (int x = 0; x < dw; x++) sum += o[x];
+    }
+    const float mean = (float)(sum / ((double)dw * dh));
+    for (int y = 0; y < dh; y++) {
+        float *o = wr + (size_t)y * n;
+        const float wy = c->pcwy[y];
+        for (int x = 0; x < dw; x++) o[x] = (o[x] - mean) * c->pcwx[x] * wy;
+    }
+    pc_fft2(c, c->pcre, c->pcim, re, im, m, n, 0); /* spectrum stored transposed (n x m) */
+}
+/* score of vector (vx,vy) on the sampled tiles: exact matches, then summed SAD over in-range tiles */
+typedef struct { int vx, vy, ex; double sad; } pc_cand;
+/* SAD of 4 of a tile's 16 rows (refinement); full tiles for the final ranking */
+static unsigned pc_sad4(const uint8_t *a, const uint8_t *b, size_t stride) {
+    unsigned s = 0;
+    for (int y = 1; y < T; y += 5) {
+        const uint8_t *p = a + (size_t)y * stride, *q = b + (size_t)y * stride;
+#if defined(__SSE2__)
+        __m128i v = _mm_add_epi64(_mm_sad_epu8(_mm_loadu_si128((const __m128i *)p), _mm_loadu_si128((const __m128i *)q)),
+                                  _mm_add_epi64(_mm_sad_epu8(_mm_loadu_si128((const __m128i *)(p + 16)), _mm_loadu_si128((const __m128i *)(q + 16))),
+                                                _mm_sad_epu8(_mm_loadu_si128((const __m128i *)(p + 32)), _mm_loadu_si128((const __m128i *)(q + 32)))));
+        s += (unsigned)_mm_cvtsi128_si32(v) + (unsigned)_mm_cvtsi128_si32(_mm_srli_si128(v, 8));
+#else
+        for (int i = 0; i < TROW; i++) s += (unsigned)abs(p[i] - q[i]);
+#endif
+    }
+    return s;
+}
+static void pc_score_s(const lp_ctx *c, int nl, int st, pc_cand *k, int full, unsigned *nin) {
+    unsigned ex = 0, in = 0, cnt = 0; uint64_t sad = 0;
+    for (int i = 0; i < nl; i += st) {
+        cnt++;
+        const int x0 = c->pcl[2 * i], y0 = c->pcl[2 * i + 1], X = x0 + k->vx, Y = y0 + k->vy;
+        if (X < 0 || Y < 0 || X + T > c->pw || Y + T > c->ph) continue;
+        const uint8_t *a = c->cur + (size_t)y0 * c->stride + (size_t)x0 * 3, *b = c->ref + (size_t)Y * c->stride + (size_t)X * 3;
+        const unsigned s = full ? lp_sad_tile(a, b, c->stride) : pc_sad4(a, b, c->stride);
+        ex += s == 0; sad += s; in++;
+    }
+    k->ex = (int)ex;
+    k->sad = in * 4 >= cnt ? (double)sad / in : 1e30; /* most of the sample must be reachable */
+    if (nin) *nin = in;
+}
+static void pc_score(const lp_ctx *c, int nl, pc_cand *k, int full) { pc_score_s(c, nl, 1, k, full, NULL); }
+static int pc_better(const pc_cand *a, const pc_cand *b) { return a->ex != b->ex ? a->ex > b->ex : a->sad < b->sad; }
+/* pick G0/G1 (g[0..3]) among the projection vector, last frame's dominant vector and the refined peaks */
+static void pc_global(lp_ctx *c, int g[4]) {
+    if (!pc_alloc(c)) return;
+    const int n = c->pcn, m = c->pcm, d = c->pcd;
+    /* sample of changed tiles */
+    int nl = 0, nch = 0;
+    for (int ty = 0; ty < c->ty; ty++)
+        for (int tx = 0; tx < c->tx; tx++) {
+            const size_t o = (size_t)ty * T * c->stride + (size_t)tx * T * 3;
+            if (lp_sad_tile(c->cur + o, c->ref + o, c->stride) == 0) continue;
+            c->pcl[2 * nch] = tx * T; c->pcl[2 * nch + 1] = ty * T; nch++;
+        }
+    if (nch < 8) return;
+    if (nch > PC_SAMPLE) { /* even subsample */
+        for (int i = 0; i < PC_SAMPLE; i++) { const int j = (int)((int64_t)i * nch / PC_SAMPLE); c->pcl[2 * i] = c->pcl[2 * j]; c->pcl[2 * i + 1] = c->pcl[2 * j + 1]; }
+        nl = PC_SAMPLE;
+    } else nl = nch;
+    if (!c->pc_ok) pc_spectrum(c, c->ref, c->pcrre, c->pcrim);
+    pc_spectrum(c, c->cur, c->pccre, c->pccim);
+    c->pc_fresh = 1;
+    const size_t N = (size_t)n * m;
+    for (size_t i = 0; i < N; i++) {
+        const float ar = c->pccre[i], ai = c->pccim[i], br = c->pcrre[i], bi = c->pcrim[i];
+        const float xr = ar * br + ai * bi, xi = ai * br - ar * bi, mg = sqrtf(xr * xr + xi * xi);
+        c->pcre[i] = mg > 1e-3f ? xr / mg : 0; c->pcim[i] = mg > 1e-3f ? xi / mg : 0;
+    }
+    pc_fft2(c, c->pcre, c->pcim, c->pcrre, c->pcrim, n, m, 1); /* back to m x n; ref's spectrum is not needed again */
+    c->pc_ok = 0;
+    const float *sf = c->pcrre;
+    /* strongest local maxima (3x3, cyclic), excluding the static peak */
+    int px[PC_PEAKS], py[PC_PEAKS], np = 0; float pv[PC_PEAKS];
+    for (int y = 0; y < m; y++)
+        for (int x = 0; x < n; x++) {
+            const float v = sf[(size_t)y * n + x];
+            if (np == PC_PEAKS && v <= pv[np - 1]) continue;
+            if (!x && !y) continue;
+            int mx_ = 1;
+            for (int dy = -1; dy <= 1 && mx_; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    if (!dx && !dy) continue;
+                    if (sf[(size_t)((y + dy + m) & (m - 1)) * n + ((x + dx + n) & (n - 1))] > v) { mx_ = 0; break; }
+                }
+            if (!mx_) continue;
+            int k = np < PC_PEAKS ? np++ : PC_PEAKS - 1;
+            while (k > 0 && pv[k - 1] < v) { pv[k] = pv[k - 1]; px[k] = px[k - 1]; py[k] = py[k - 1]; k--; }
+            pv[k] = v; px[k] = x; py[k] = y;
+        }
+    pc_cand cand[PC_PEAKS + 2]; int nc = 0;
+    for (int i = 0; i < np; i++) {
+        const int sx = px[i] < n / 2 ? px[i] : px[i] - n, sy = py[i] < m / 2 ? py[i] : py[i] - m;
+        pc_cand b = {-sx * d, -sy * d, 0, 0};
+        if (b.vx < -32767 || b.vx > 32767 || b.vy < -32767 || b.vy > 32767) continue;
+        pc_score(c, nl, &b, 0);
+#if PC_EXH
+        { /* refine at full resolution: every offset within +-d of the peak (a hill climb random-walks on flat SAD
+             landscapes such as grain, noise or text, where only the exact offset stands out), then 1-px climb */
+            const int cx = b.vx, cy = b.vy, st = nl >= 4 * PC_WSAMPLE ? nl / PC_WSAMPLE : 1;
+            unsigned in = 0;
+            pc_score_s(c, nl, st, &b, 0, &in);
+            for (int dy = -d; dy <= d && !(in && b.ex == (int)in); dy++) /* stop once every sampled tile matches */
+                for (int dx = -d; dx <= d; dx++) {
+                    if (!dx && !dy) continue;
+                    pc_cand q = {cx + dx, cy + dy, 0, 0};
+                    if (!q.vx && !q.vy) continue;
+                    unsigned qin = 0;
+                    pc_score_s(c, nl, st, &q, 0, &qin);
+                    if (pc_better(&q, &b)) { b = q; in = qin; if (in && b.ex == (int)in) break; }
+                }
+            pc_score(c, nl, &b, 0);
+        }
+        for (int step = 1; step >= 1; step /= 2)
+#else
+        for (int step = d / 2; step >= 1; step /= 2)  /* refine at full resolution */
+#endif
+            for (int moved = 1, it = 0; moved && it < 8; it++) {
+                moved = 0;
+                const int cx = b.vx, cy = b.vy;
+                for (int dy = -step; dy <= step; dy += step)
+                    for (int dx = -step; dx <= step; dx += step) {
+                        if (!dx && !dy) continue;
+                        pc_cand q = {cx + dx, cy + dy, 0, 0};
+                        if (!q.vx && !q.vy) continue;
+                        pc_score(c, nl, &q, 0);
+                        if (pc_better(&q, &b)) { b = q; moved = 1; }
+                    }
+            }
+        pc_score(c, nl, &b, 1);
+        cand[nc++] = b;
+    }
+    const int ox[2] = {g[0], g[2]}, oy[2] = {g[1], g[3]};
+    for (int i = 0; i < 2; i++) {
+        if (!ox[i] && !oy[i]) continue;
+        pc_cand q = {ox[i], oy[i], 0, 0};
+        pc_score(c, nl, &q, 1);
+        cand[nc++] = q;
+    }
+    int best[2] = {-1, -1};
+    for (int i = 0; i < nc; i++) {
+        if (cand[i].sad >= 1e30 || (!cand[i].vx && !cand[i].vy)) continue;
+        int dup = 0;
+        for (int j = 0; j < 2; j++) dup |= best[j] >= 0 && cand[best[j]].vx == cand[i].vx && cand[best[j]].vy == cand[i].vy;
+        if (dup) continue;
+        if (best[0] < 0 || pc_better(&cand[i], &cand[best[0]])) { best[1] = best[0]; best[0] = i; }
+        else if (best[1] < 0 || pc_better(&cand[i], &cand[best[1]])) best[1] = i;
+    }
+    if (best[0] >= 0) { g[0] = cand[best[0]].vx; g[1] = cand[best[0]].vy; }
+    if (best[1] >= 0) { g[2] = cand[best[1]].vx; g[3] = cand[best[1]].vy; }
+}
+
+static inline void put16(uint8_t *p, int v) { p[0] = (uint8_t)v; p[1] = (uint8_t)((unsigned)v >> 8); }
+static inline int get16s(const uint8_t *p) { return (int16_t)(uint16_t)(p[0] | p[1] << 8); }
+static inline void put32(uint8_t *p, size_t v) { put16(p, (int)(v & 0xFFFF)); put16(p + 2, (int)((v >> 16) & 0xFFFF)); }
+static inline size_t get32(const uint8_t *p) { return (size_t)p[0] | (size_t)p[1] << 8 | (size_t)p[2] << 16 | (size_t)p[3] << 24; }
+/* frame integrity: CRC-32C (Castagnoli), hardware instruction where available */
+static uint32_t crc32c_sw[8][256];
+static void crc32c_init(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t r = i;
+        for (int k = 0; k < 8; k++) r = r >> 1 ^ (0x82F63B78u & (0u - (r & 1)));
+        crc32c_sw[0][i] = r;
+    }
+    for (int t = 1; t < 8; t++) for (int i = 0; i < 256; i++) crc32c_sw[t][i] = crc32c_sw[t - 1][i] >> 8 ^ crc32c_sw[0][crc32c_sw[t - 1][i] & 255];
+}
+static uint32_t crc32c_upd(uint32_t crc, const uint8_t *p, size_t n) {
+#if defined(__SSE4_2__)
+    uint64_t c = crc;
+    for (; n >= 8; n -= 8, p += 8) { uint64_t v; memcpy(&v, p, 8); c = _mm_crc32_u64(c, v); }
+    crc = (uint32_t)c;
+    for (; n; n--) crc = _mm_crc32_u8(crc, *p++);
+#else
+    for (; n >= 8; n -= 8, p += 8) {
+        const uint32_t lo = crc ^ (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24);
+        crc = crc32c_sw[7][lo & 255] ^ crc32c_sw[6][lo >> 8 & 255] ^ crc32c_sw[5][lo >> 16 & 255] ^ crc32c_sw[4][lo >> 24] ^
+              crc32c_sw[3][p[4]] ^ crc32c_sw[2][p[5]] ^ crc32c_sw[1][p[6]] ^ crc32c_sw[0][p[7]];
+    }
+    for (; n; n--) crc = crc >> 8 ^ crc32c_sw[0][(crc ^ *p++) & 255];
+#endif
+    return crc;
+}
+static uint32_t frame_crc(const uint8_t *f, size_t len) { /* len >= HDR_BYTES */
+    return ~crc32c_upd(crc32c_upd(~0u, f, 16), f + HDR_BYTES, len - HDR_BYTES);
+}
+static int frame_crc_ok(const uint8_t *f, size_t len) { return len >= HDR_BYTES && get32(f + 16) == frame_crc(f, len); }
+
+
+/* SAD of the tile at (x0,y0) against ref displaced by (dx,dy); UINT_MAX if not codable */
+static unsigned sad_at(const lp_ctx *c, const uint8_t *src, int x0, int y0, int dx, int dy) {
+    if (dx < -127 || dx > 127 || dy < -127 || dy > 127) return UINT_MAX;
+    int X = x0 + dx, Y = y0 + dy;
+    if (X < 0 || Y < 0 || X + T > c->pw || Y + T > c->ph) return UINT_MAX;
+    return lp_sad_tile(src, MREF(c) + (size_t)Y * c->stride + (size_t)X * 3, c->stride);
+}
+
+/* candidate vectors for tile t */
+static void candidates(const lp_ctx *c, int tx, int ty, int r0, const int g[4], int cx[4], int cy[4]) {
+    int t = ty * c->tx + tx;
+    cx[0] = g[0]; cy[0] = g[1];
+    cx[1] = g[2]; cy[1] = g[3];
+    cx[2] = tx ? c->mvx[t - 1] : 0; cy[2] = tx ? c->mvy[t - 1] : 0;
+    cx[3] = ty > r0 ? c->mvx[t - c->tx] : 0; cy[3] = ty > r0 ? c->mvy[t - c->tx] : 0; /* not above the slice */
+}
+
+/* ---------------- encoder: independent slices ----------------
+   Each slice (whole tile rows r0..r1-1) is encoded by its own job: decisions, header stream, symbol queue,
+   LSB stream, counts and vector histogram are all slice-local. Candidates never look above the slice (top
+   vector unavailable on its first row) and intra prediction treats pixels above it as unavailable. After
+   all slices: tables are chosen from the summed counts, then every slice is rANS-coded (also in parallel). */
+typedef struct enc_job_s {
+    lp_ctx *c;
+    int r0, r1, key, S;
+    int g[4];
+    hw_t hw;                    /* header stream writer */
+    bw_t lb;                    /* LSB stream writer */
+    uint8_t *h0, *l0;           /* stream starts */
+    uint8_t *mreg; size_t mcap; /* rANS output region (written backwards) */
+    const uint8_t *ms; size_t ml;
+    lp_stats st;
+    int mref_on;                /* search the panel in this frame (encoder gate) */
+    unsigned npay, ncc, pcuse, nmref; uint64_t msave, mcost; /* nmref: tiles coded from the panel, msave / mcost: their saving / all costs (1/16 bit); pcuse: tiles coded with a vector only phase correlation offered */
+} enc_job;
+
+#ifdef LP_PPROBE /* analysis only: 4 x 8x8 motion partitions per tile, each with its own quarter-pel vector */
+#include <stdio.h>
+static double g_pp_gain[2], g_pp_tiles, g_pp_win[2];
+static unsigned qsad(const lp_ctx *c, int x0, int y0, int q, int px, int py, uint8_t *tmp) {
+    const int ix = px >> 2, iy = py >> 2, fr = (px & 3) | (py & 3) << 2;
+    if (ix < -127 || ix > 127 || iy < -127 || iy > 127) return UINT_MAX;
+    if (fr) fetch_sub(c, x0 + ix, y0 + iy, fr, tmp); else fetch(c, x0 + ix, y0 + iy, tmp);
+    const int oy = (q >> 1) * 8, ox = (q & 1) * 8;
+    unsigned s = 0;
+    for (int y = oy; y < oy + 8; y++) {
+        const uint8_t *a = c->cur + (size_t)(y0 + y) * c->stride + (size_t)(x0 + ox) * 3, *b = tmp + y * TROW + ox * 3;
+        for (int i = 0; i < 24; i++) s += (unsigned)abs(a[i] - b[i]);
+    }
+    return s;
+}
+static void pp_probe(const lp_ctx *c, int x0, int y0, const int *cx, const int *cy, int mvx, int mvy, int fr0, int bestcost) {
+    uint8_t tmp[T * TROW], comp[T * TROW], raw[3][TP], res[3][TP];
+    int vx[4], vy[4];
+    for (int q = 0; q < 4; q++) {
+        int sx[6] = {4 * mvx + (fr0 & 3), 0, 4 * cx[0], 4 * cx[1], 4 * cx[2], 4 * cx[3]};
+        int sy[6] = {4 * mvy + (fr0 >> 2), 0, 4 * cy[0], 4 * cy[1], 4 * cy[2], 4 * cy[3]};
+        unsigned bs = UINT_MAX; int bx = 0, by = 0;
+        for (int i = 0; i < 6; i++) { unsigned s1 = qsad(c, x0, y0, q, sx[i], sy[i], tmp); if (s1 < bs) { bs = s1; bx = sx[i]; by = sy[i]; } }
+        static const int dd[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}};
+        for (int step = 16; step >= 1 && bs; step >>= 1)
+            for (int moved = 1, it = 0; moved && it < 8; it++) {
+                moved = 0; const int ox = bx, oy = by;
+                for (int k = 0; k < 8; k++) {
+                    const unsigned s1 = qsad(c, x0, y0, q, ox + dd[k][0] * step, oy + dd[k][1] * step, tmp);
+                    if (s1 < bs) { bs = s1; bx = ox + dd[k][0] * step; by = oy + dd[k][1] * step; moved = 1; }
+                }
+            }
+        vx[q] = bx; vy[q] = by;
+        const int ix = bx >> 2, iy = by >> 2, f = (bx & 3) | (by & 3) << 2;
+        if (f) fetch_sub(c, x0 + ix, y0 + iy, f, tmp); else fetch(c, x0 + ix, y0 + iy, tmp);
+        for (int y = (q >> 1) * 8; y < (q >> 1) * 8 + 8; y++) memcpy(comp + y * TROW + (q & 1) * 24, tmp + y * TROW + (q & 1) * 24, 24);
+    }
+    if (vx[0] == vx[1] && vx[1] == vx[2] && vx[2] == vx[3] && vy[0] == vy[1] && vy[1] == vy[2] && vy[2] == vy[3]) return;
+    mc_residual(c, x0, y0, comp, raw);
+    int pc = INT_MAX;
+    for (int cc = 0; cc <= 1; cc++) { int k = eval_bounded(c, raw, 0, cc, res, 384, INT_MAX); if (k < pc) pc = k; }
+    g_pp_tiles++;
+    int near = 1; /* compact form: every quadrant within -8..7 quarter-pels of the base vector -> 4 bytes over a 3-byte entry */
+    for (int q = 1; q < 4; q++) near &= vx[q] - vx[0] >= -8 && vx[q] - vx[0] <= 7 && vy[q] - vy[0] >= -8 && vy[q] - vy[0] <= 7;
+    for (int h = 0; h < 2; h++) { /* h=0: full 13-byte entry (+12 B); h=1: compact (+6 B incl. base vector), only if near */
+        if (h && !near) continue;
+        const int extra = h ? 6 * 8 * 16 : 12 * 8 * 16;
+        if (pc + extra < bestcost) { g_pp_gain[h] += (bestcost - pc - extra) / 128.0; g_pp_win[h]++; }
+    }
+}
+void pp_report(const lp_ctx *c) {
+    if (c && !c->vtrial && g_pp_tiles) { fprintf(stderr, "PPROBE tiles %.0f win_raw %.0f gain_raw_bytes %.0f win_med %.0f gain_med_bytes %.0f\n", g_pp_tiles, g_pp_win[0], g_pp_gain[0], g_pp_win[1], g_pp_gain[1]); g_pp_tiles = 0; }
+}
+#endif
+#ifdef LP_MRPROBE /* analysis only: extra reference frames (panels 2..32), long-term ref, bi-prediction */
+#include <stdio.h>
+#define MR_N 31 /* distances 2..32 */
+#define MR_P 5  /* panels 2,4,8,16,32 */
+static uint8_t *g_mr[MR_N], *g_lt; static int g_mr_have, g_lt_have;
+static double g_mr_tiles, g_mr_base, g_dw[MR_N], g_dg[MR_N];
+static double g_pw[MR_P][3], g_pg[MR_P][3]; /* [panel][free, log2N bits, +1B] */
+static double g_xw[4], g_xg[4];
+static double g_sw[MR_P][3], g_sg[MR_P][3];
+/* correlation / per-frame-list study, panels 16 (idx 0) and 32 (idx 1) */
+#define MR_MAXT 16384
+typedef struct { int bc; int kc[MR_N]; unsigned sc[MR_N]; } mr_rec;
+static mr_rec *g_rec; static int g_nrec, g_rect[MR_MAXT], g_cur_fno = -1, g_ntiles;
+static int8_t g_choice[2][MR_MAXT];          /* strategy A's chosen ref per tile (-1 none / not probed) */
+static double g_Ag[2], g_nb_same, g_nb_both, g_nb_alt;
+static double g_fl[2][6];                    /* per-frame lists: 0 full, 1 frame-SAD top3, 2 prev-oracle top3 (shifted), 3 prev-oracle top3 + tile top1, 4 oracle top3, 5 oracle top5 */
+static double g_distinct, g_frames, g_top3share;
+static int g_prev_or[2][5], g_prev_ok;
+static unsigned g_fsad[MR_N];
+static double g_bk_n[2], g_bk_delta[2][7], g_bk_soft[2], g_bk_w1[2], g_bk_w2[2], g_bk_set[2][4], g_bk_full[2];
+static int g_rmap[MR_MAXT], g_tx; /* panel with full search on only the top M={1,2,3} refs by cheap score */             /* paths: 0 long-term, 1 bi t-1+best panel32, 2 bi t-1+t-2, 3 everything (panel32 + LT + both bi) */
+static unsigned tsad(const lp_ctx *c, int x0, int y0, int px, int py, uint8_t *tmp) {
+    const int ix = px >> 2, iy = py >> 2, fr = (px & 3) | (py & 3) << 2;
+    if (ix < -127 || ix > 127 || iy < -127 || iy > 127) return UINT_MAX;
+    if (fr) fetch_sub(c, x0 + ix, y0 + iy, fr, tmp); else fetch(c, x0 + ix, y0 + iy, tmp);
+    unsigned s = 0;
+    for (int y = 0; y < T; y++) {
+        const uint8_t *a = c->cur + (size_t)(y0 + y) * c->stride + (size_t)x0 * 3, *b = tmp + y * TROW;
+        for (int i = 0; i < TROW; i++) s += (unsigned)abs(a[i] - b[i]);
+    }
+    return s;
+}
+/* best quarter-pel prediction of the tile from c->ref; pred gets the block */
+static void mr_search(const lp_ctx *c, int x0, int y0, const int *cx, const int *cy, int mvx, int mvy, int d, uint8_t *pred) {
+    uint8_t tmp[T * TROW];
+    int sx[7] = {4 * mvx, 4 * mvx * d, 0, 4 * cx[0] * d, 4 * cx[1], 4 * cx[2], 4 * cx[3]};
+    int sy[7] = {4 * mvy, 4 * mvy * d, 0, 4 * cy[0] * d, 4 * cy[1], 4 * cy[2], 4 * cy[3]};
+    unsigned bs = UINT_MAX; int bx = 0, by = 0;
+    for (int i = 0; i < 7; i++) { unsigned s1 = tsad(c, x0, y0, sx[i] & ~3, sy[i] & ~3, tmp); if (s1 < bs) { bs = s1; bx = sx[i] & ~3; by = sy[i] & ~3; } }
+    static const int dd[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}};
+    for (int step = 32; step >= 1 && bs; step >>= 1)
+        for (int moved = 1, it = 0; moved && it < 8; it++) {
+            moved = 0; const int ox = bx, oy = by;
+            for (int j = 0; j < 8; j++) {
+                const unsigned s1 = tsad(c, x0, y0, ox + dd[j][0] * step, oy + dd[j][1] * step, tmp);
+                if (s1 < bs) { bs = s1; bx = ox + dd[j][0] * step; by = oy + dd[j][1] * step; moved = 1; }
+            }
+        }
+    const int ix = bx >> 2, iy = by >> 2, f = (bx & 3) | (by & 3) << 2;
+    if (f) fetch_sub(c, x0 + ix, y0 + iy, f, pred); else fetch(c, x0 + ix, y0 + iy, pred);
+}
+static int mr_cost(const lp_ctx *c, int x0, int y0, const uint8_t *pred) {
+    uint8_t raw[3][TP], res[3][TP];
+    mc_residual(c, x0, y0, pred, raw);
+    int pc = INT_MAX;
+    for (int cc = 0; cc <= 1; cc++) { int v = eval_bounded(c, raw, 0, cc, res, 384, INT_MAX); if (v < pc) pc = v; }
+    return pc;
+}
+#define MR_ADD(v, e) ((v) == INT_MAX ? INT_MAX : (v) + (e))
+static void mr_tally(double *w, double *g, int alt, int bestcost) { if (alt < bestcost) { (*w)++; *g += (bestcost - alt) / 128.0; } }
+static void mr_probe(lp_ctx *c, int x0, int y0, const int *cx, const int *cy, int mvx, int mvy, int bestcost) {
+    if (g_mr_have < 1) return;
+    uint8_t p1[T * TROW], pk[T * TROW], pbest[T * TROW], pb[T * TROW];
+    uint8_t *own = c->ref;
+    if (g_cur_fno != (int)c->frame_no) {
+        g_cur_fno = (int)c->frame_no; g_ntiles = c->tx * c->ty; g_tx = c->tx;
+        if (!g_rec) g_rec = (mr_rec *)malloc(MR_MAXT * sizeof *g_rec);
+        memset(g_choice, -1, sizeof g_choice); g_nrec = 0;
+        for (int k = 0; k < g_mr_have; k++) { unsigned v = 0;
+            for (int y = 0; y < c->ph; y += 8) { const uint8_t *a = c->cur + (size_t)y * c->stride, *b = g_mr[k] + (size_t)y * c->stride;
+                for (int x = 0; x < c->pw * 3; x += 12) v += (unsigned)abs(a[x] - b[x]); }
+            g_fsad[k] = v; }
+    }
+    const int tt = (y0 / T) * c->tx + x0 / T;
+    g_mr_tiles++; g_mr_base += bestcost / 128.0;
+    mr_search(c, x0, y0, cx, cy, mvx, mvy, 1, p1);             /* t-1 prediction for bi-pred */
+    int best = INT_MAX, bi2 = INT_MAX, pref[MR_N], kc[MR_N];
+    unsigned score[MR_N];
+    { uint8_t t2[T * TROW];
+      for (int k = 0; k < g_mr_have; k++) { /* cheap: integer SAD at the scaled candidate vectors only */
+        c->ref = g_mr[k]; const int d = k + 2; unsigned b = UINT_MAX;
+        const int sx[4] = {mvx, mvx * d, 0, cx[0] * d}, sy[4] = {mvy, mvy * d, 0, cy[0] * d};
+        for (int i = 0; i < 4; i++) { unsigned v = tsad(c, x0, y0, 4 * sx[i], 4 * sy[i], t2); if (v < b) b = v; }
+        score[k] = b;
+      }
+      c->ref = own; }
+    static const int pend[MR_P] = {0, 2, 6, 14, 30}, pbits[MR_P] = {1, 2, 3, 4, 5};
+    for (int k = 0; k < g_mr_have; k++) {
+        c->ref = g_mr[k];
+        mr_search(c, x0, y0, cx, cy, mvx, mvy, k + 2, pk);
+        const int pc = mr_cost(c, x0, y0, pk);
+        mr_tally(&g_dw[k], &g_dg[k], pc + 128, bestcost);
+        kc[k] = pc;
+        if (pc < best) { best = pc; memcpy(pbest, pk, sizeof pk); }
+        if (k == 0) { for (int i = 0; i < T * TROW; i++) pb[i] = (uint8_t)((p1[i] + pk[i] + 1) >> 1); bi2 = mr_cost(c, x0, y0, pb); }
+        pref[k] = best;
+    }
+    for (int p = 0; p < MR_P; p++) { /* selected: full search only on the M best-scoring refs of the panel */
+        const int last = pend[p] < g_mr_have - 1 ? pend[p] : g_mr_have - 1;
+        for (int M = 1; M <= 3; M++) {
+            int used[MR_N] = {0}, bsel = INT_MAX;
+            for (int m = 0; m < M; m++) {
+                int bk = -1;
+                for (int k = 0; k <= last; k++) if (!used[k] && (bk < 0 || score[k] < score[bk])) bk = k;
+                if (bk < 0) break;
+                used[bk] = 1; if (kc[bk] < bsel) bsel = kc[bk];
+            }
+            mr_tally(&g_sw[p][M - 1], &g_sg[p][M - 1], MR_ADD(bsel, pbits[p] * 16), bestcost);
+        }
+    }
+    for (int q = 0; q < 2; q++) { /* A: top3 by score + left/up neighbour's choice; panels 16 / 32 */
+        const int last = (q ? 30 : 14) < g_mr_have - 1 ? (q ? 30 : 14) : g_mr_have - 1, bits = q ? 5 : 4;
+        int used[MR_N] = {0}, bsel = INT_MAX, bk2 = -1;
+        for (int m = 0; m < 3; m++) { int bk = -1;
+            for (int k = 0; k <= last; k++) if (!used[k] && (bk < 0 || score[k] < score[bk])) bk = k;
+            if (bk >= 0) used[bk] = 1; }
+        const int tx0 = x0 / T;
+        if (tx0 > 0 && g_choice[q][tt - 1] >= 0 && g_choice[q][tt - 1] <= last) used[g_choice[q][tt - 1]] = 1;
+        if (tt >= c->tx && g_choice[q][tt - c->tx] >= 0 && g_choice[q][tt - c->tx] <= last) used[g_choice[q][tt - c->tx]] = 1;
+        for (int k = 0; k <= last; k++) if (used[k] && kc[k] < bsel) { bsel = kc[k]; bk2 = k; }
+        const int alt = MR_ADD(bsel, bits * 16);
+        if (alt < bestcost) { g_Ag[q] += (bestcost - alt) / 128.0; g_choice[q][tt] = (int8_t)bk2; }
+        if (q == 1) { /* neighbour agreement on the full-search best ref (panel 32) */
+            int fb = -1, fc = INT_MAX; for (int k = 0; k <= last; k++) if (kc[k] < fc) { fc = kc[k]; fb = k; }
+            if (MR_ADD(fc, bits * 16) < bestcost) { g_nb_alt++;
+                static int8_t fbest[MR_MAXT]; static int fbf = -1;
+                if (fbf != g_cur_fno) { memset(fbest, -1, sizeof fbest); fbf = g_cur_fno; }
+                fbest[tt] = (int8_t)fb;
+                if (tx0 > 0 && fbest[tt - 1] >= 0) { g_nb_both++; g_nb_same += fbest[tt - 1] == fb; } }
+        }
+    }
+    if (g_nrec < MR_MAXT) { mr_rec *r = &g_rec[g_nrec]; g_rect[g_nrec++] = tt; r->bc = bestcost;
+        for (int k = 0; k < MR_N; k++) { r->kc[k] = k < g_mr_have ? kc[k] : INT_MAX; r->sc[k] = k < g_mr_have ? score[k] : UINT_MAX; } }
+    for (int p = 0; p < MR_P; p++) { /* panel N uses whatever of t-2..t-N exists yet */
+        const int b0 = pref[pend[p] < g_mr_have - 1 ? pend[p] : g_mr_have - 1], hc[3] = {0, pbits[p] * 16, 128};
+        for (int h = 0; h < 3; h++) mr_tally(&g_pw[p][h], &g_pg[p][h], MR_ADD(b0, hc[h]), bestcost);
+    }
+    int lt = INT_MAX, bi = INT_MAX;
+    if (g_lt_have) { c->ref = g_lt; mr_search(c, x0, y0, cx, cy, mvx, mvy, 1, pk); lt = mr_cost(c, x0, y0, pk); }
+    c->ref = own;
+    if (best < INT_MAX) { for (int i = 0; i < T * TROW; i++) pb[i] = (uint8_t)((p1[i] + pbest[i] + 1) >> 1); bi = mr_cost(c, x0, y0, pb); }
+    const int add[3] = {MR_ADD(lt, 128), MR_ADD(bi, 4 * 128), MR_ADD(bi2, 3 * 128)}; /* LT: +1B idx; bi: 2nd vector 3B + idx; bi2: 2nd vector */
+    int all = MR_ADD(best, 128);
+    for (int i = 0; i < 3; i++) { if (add[i] < all) all = add[i]; mr_tally(&g_xw[i], &g_xg[i], add[i], bestcost); }
+    mr_tally(&g_xw[3], &g_xg[3], all, bestcost);
+}
+static double mr_set_gain(const int *set, int ns, int bits, int tile_top1, const unsigned *dummy) {
+    (void)dummy; double g = 0;
+    for (int i = 0; i < g_nrec; i++) { const mr_rec *r = &g_rec[i]; int b = INT_MAX;
+        for (int j = 0; j < ns; j++) if (set[j] >= 0 && r->kc[set[j]] < b) b = r->kc[set[j]];
+        (void)tile_top1;
+        const int alt = MR_ADD(b, bits * 16); if (alt < r->bc) g += (r->bc - alt) / 128.0; }
+    return g;
+}
+static int rbest(const mr_rec *r, int last) { int b = INT_MAX, bk = -1; for (int k = 0; k <= last; k++) if (r->kc[k] < b) { b = r->kc[k]; bk = k; } return bk; }
+static int rwin(const mr_rec *r, int c0, int w, int last) { int b = INT_MAX; for (int k = c0 - w; k <= c0 + w; k++) if (k >= 0 && k <= last && r->kc[k] < b) b = r->kc[k]; return b; }
+static void mr_bucket(int tx) { /* neighbour bucket study over this frame's records (raster order) */
+    for (int i = 0; i < MR_MAXT; i++) g_rmap[i] = -1;
+    for (int i = 0; i < g_nrec; i++) g_rmap[g_rect[i]] = i;
+    for (int q = 0; q < 2; q++) {
+        const int last = (q ? 30 : 14) < g_mr_have - 1 ? (q ? 30 : 14) : g_mr_have - 1, bits = q ? 5 : 4;
+        for (int i = 0; i < g_nrec; i++) {
+            const mr_rec *r = &g_rec[i]; const int t = g_rect[i], own = rbest(r, last);
+            if (own < 0 || MR_ADD(r->kc[own], bits * 16) >= r->bc) continue; /* tile does not use an older frame */
+            g_bk_full[q] += (r->bc - r->kc[own] - bits * 16) / 128.0;
+            int nb[2] = {-1, -1};
+            const int L = t % tx ? g_rmap[t - 1] : -1, U = t >= tx ? g_rmap[t - tx] : -1;
+            if (L >= 0) { int b = rbest(&g_rec[L], last); if (b >= 0 && MR_ADD(g_rec[L].kc[b], bits * 16) < g_rec[L].bc) nb[0] = b; }
+            if (U >= 0) { int b = rbest(&g_rec[U], last); if (b >= 0 && MR_ADD(g_rec[U].kc[b], bits * 16) < g_rec[U].bc) nb[1] = b; }
+            if (nb[0] >= 0) { /* left-neighbour statistics */
+                g_bk_n[q]++;
+                const int d = abs(own - nb[0]), bin = d == 0 ? 0 : d == 1 ? 1 : d == 2 ? 2 : d <= 4 ? 3 : d <= 8 ? 4 : d <= 16 ? 5 : 6;
+                g_bk_delta[q][bin]++;
+                g_bk_soft[q] += r->kc[nb[0]] <= r->kc[own] + 128;
+                g_bk_w1[q] += rwin(r, nb[0], 1, last) <= r->kc[own] + 128;
+                g_bk_w2[q] += rwin(r, nb[0], 2, last) <= r->kc[own] + 128;
+            }
+            /* candidate sets: 0 top3 score; 1 top3 + nb exact; 2 top3 + nb +-1; 3 top1 + nb +-2 */
+            int top[3] = {-1, -1, -1};
+            for (int m = 0; m < 3; m++) { int bk = -1; for (int k = 0; k <= last; k++) { if (k == top[0] || k == top[1]) continue; if (bk < 0 || r->sc[k] < r->sc[bk]) bk = k; } top[m] = bk; }
+            for (int sset = 0; sset < 4; sset++) {
+                int b = INT_MAX; const int nt = sset == 3 ? 1 : 3;
+                for (int m = 0; m < nt; m++) if (top[m] >= 0 && r->kc[top[m]] < b) b = r->kc[top[m]];
+                const int w = sset == 1 ? 0 : sset == 2 ? 1 : 2;
+                if (sset) for (int j = 0; j < 2; j++) if (nb[j] >= 0) { int v = rwin(r, nb[j], w, last); if (v < b) b = v; }
+                const int alt = MR_ADD(b, bits * 16);
+                if (alt < r->bc) g_bk_set[q][sset] += (r->bc - alt) / 128.0;
+            }
+        }
+    }
+}
+static void mr_frame_end(void) {
+    if (!g_nrec || !g_rec) { g_prev_ok = 0; return; }
+    mr_bucket(g_tx);
+    g_frames++;
+    for (int q = 0; q < 2; q++) {
+        const int last = (q ? 30 : 14) < g_mr_have - 1 ? (q ? 30 : 14) : g_mr_have - 1, bits = q ? 5 : 4;
+        int all[MR_N]; for (int k = 0; k < MR_N; k++) all[k] = k <= last ? k : -1;
+        g_fl[q][0] += mr_set_gain(all, MR_N, bits, 0, 0);
+        /* frame-SAD top3 */
+        int fs[3] = {-1, -1, -1};
+        for (int m = 0; m < 3; m++) { int bk = -1; for (int k = 0; k <= last; k++) { int u = 0; for (int j = 0; j < m; j++) u |= fs[j] == k; if (!u && (bk < 0 || g_fsad[k] < g_fsad[bk])) bk = k; } fs[m] = bk; }
+        g_fl[q][1] += mr_set_gain(fs, 3, bits, 0, 0);
+        /* oracle greedy top5 */
+        int or[5] = {-1, -1, -1, -1, -1};
+        for (int m = 0; m < 5; m++) { double bg = -1; int bk = -1;
+            for (int k = 0; k <= last; k++) { int u = 0; for (int j = 0; j < m; j++) u |= or[j] == k; if (u) continue;
+                or[m] = k; double g = mr_set_gain(or, m + 1, bits, 0, 0); if (g > bg) { bg = g; bk = k; } }
+            or[m] = bk; }
+        g_fl[q][4] += mr_set_gain(or, 3, bits, 0, 0); g_fl[q][5] += mr_set_gain(or, 5, bits, 0, 0);
+        /* previous frame's oracle top3, one distance older now */
+        if (g_prev_ok) { int ps[3]; for (int j = 0; j < 3; j++) ps[j] = g_prev_or[q][j] >= 0 && g_prev_or[q][j] + 1 <= last ? g_prev_or[q][j] + 1 : -1;
+            g_fl[q][2] += mr_set_gain(ps, 3, bits, 0, 0);
+            /* + each tile's own best-scoring ref is not stored here: approximate with distance-2 (t-2) as the 4th */
+            int ps4[4] = {ps[0], ps[1], ps[2], 0}; g_fl[q][3] += mr_set_gain(ps4, 4, bits, 0, 0); }
+        for (int j = 0; j < 5; j++) g_prev_or[q][j] = or[j];
+        if (q == 1) { /* concentration: distinct winning refs, share of full gain in oracle top3 */
+            int seen[MR_N] = {0}, nd = 0;
+            for (int i = 0; i < g_nrec; i++) { int b = INT_MAX, bk = -1; for (int k = 0; k <= last; k++) if (g_rec[i].kc[k] < b) { b = g_rec[i].kc[k]; bk = k; }
+                if (bk >= 0 && MR_ADD(b, bits * 16) < g_rec[i].bc && !seen[bk]) { seen[bk] = 1; nd++; } }
+            g_distinct += nd; }
+    }
+    g_prev_ok = 1; g_nrec = 0;
+}
+static void mr_push(lp_ctx *c) { /* before the ref/cur swap: c->ref is t-1; becomes distance 2 next frame */
+    mr_frame_end();
+    const size_t n = c->stride * (size_t)c->ph;
+    if (!g_lt_have && c->have_ref) { g_lt = (uint8_t *)malloc(n + 32); memcpy(g_lt, c->ref, n); g_lt_have = 1; } /* frame 0 */
+    uint8_t *last = g_mr[MR_N - 1];
+    if (!last) last = (uint8_t *)malloc(n + 32);
+    for (int k = MR_N - 1; k > 0; k--) g_mr[k] = g_mr[k - 1];
+    g_mr[0] = last; memcpy(last, c->ref, n);
+    if (c->have_ref && g_mr_have < MR_N) g_mr_have++;
+}
+void mr_report(const lp_ctx *c) {
+    if (!c || c->vtrial || !g_mr_tiles) return;
+    fprintf(stderr, "MRPROBE tiles %.0f base_bytes %.0f\n", g_mr_tiles, g_mr_base);
+    for (int p = 0; p < MR_P; p++) fprintf(stderr, "MRPROBE panel %2d  free: win %.0f gain %.0f | log2N bits: win %.0f gain %.0f | +1B: win %.0f gain %.0f\n", 2 << p, g_pw[p][0], g_pg[p][0], g_pw[p][1], g_pg[p][1], g_pw[p][2], g_pg[p][2]);
+    for (int p = 0; p < MR_P; p++) fprintf(stderr, "MRPROBE select panel %2d (log2N bits)  top1 gain %.0f | top2 gain %.0f | top3 gain %.0f\n", 2 << p, g_sg[p][0], g_sg[p][1], g_sg[p][2]);
+    for (int q = 0; q < 2; q++) fprintf(stderr, "MRPROBE study panel %d: full %.0f | A top3+neighbours %.0f | frameSAD top3 %.0f | prev-oracle top3 %.0f | prev-oracle top3+t-2 %.0f | oracle top3 %.0f | oracle top5 %.0f\n", q ? 32 : 16, g_fl[q][0], g_Ag[q], g_fl[q][1], g_fl[q][2], g_fl[q][3], g_fl[q][4], g_fl[q][5]);
+    fprintf(stderr, "MRPROBE neighbour: left tile also multi-ref %.0f of %.0f alt tiles, same ref %.0f (%.1f%%); distinct winning refs per frame %.1f\n", g_nb_both, g_nb_alt, g_nb_same, 100.0 * g_nb_same / (g_nb_both > 0 ? g_nb_both : 1), g_distinct / (g_frames > 0 ? g_frames : 1));
+    for (int q = 0; q < 2; q++) {
+        const double n = g_bk_n[q] > 0 ? g_bk_n[q] : 1;
+        fprintf(stderr, "MRPROBE bucket panel %d: pairs %.0f | delta 0:%.1f%% 1:%.1f%% 2:%.1f%% 3-4:%.1f%% 5-8:%.1f%% 9-16:%.1f%% 17+:%.1f%% | soft hit %.1f%% | win+-1 %.1f%% | win+-2 %.1f%%\n", q ? 32 : 16, g_bk_n[q],
+            100 * g_bk_delta[q][0] / n, 100 * g_bk_delta[q][1] / n, 100 * g_bk_delta[q][2] / n, 100 * g_bk_delta[q][3] / n, 100 * g_bk_delta[q][4] / n, 100 * g_bk_delta[q][5] / n, 100 * g_bk_delta[q][6] / n,
+            100 * g_bk_soft[q] / n, 100 * g_bk_w1[q] / n, 100 * g_bk_w2[q] / n);
+        fprintf(stderr, "MRPROBE bucket panel %d gain kept: full %.0f | top3 %.0f | top3+nb %.0f | top3+nb+-1 %.0f | top1+nb+-2 %.0f\n", q ? 32 : 16, g_bk_full[q], g_bk_set[q][0], g_bk_set[q][1], g_bk_set[q][2], g_bk_set[q][3]);
+    }
+    static const char *nm[4] = {"longterm_f0", "bi_t1+best32", "bi_t1+t2", "all_paths"};
+    for (int i = 0; i < 4; i++) fprintf(stderr, "MRPROBE path %-13s win %.0f gain %.0f\n", nm[i], g_xw[i], g_xg[i]);
+    fprintf(stderr, "MRPROBE dist_gain(+1B)");
+    for (int k = 0; k < MR_N; k++) fprintf(stderr, " %d:%.0f", k + 2, g_dg[k]);
+    fprintf(stderr, "\n");
+    g_mr_tiles = 0;
+}
+#endif
+#ifndef LP_MREF
+#define LP_MREF 1 /* encoder: search the multi-reference panel (decoder always supports it) */
+#endif
+#ifndef MREF_TOP
+#define MREF_TOP 3
+#endif
+#ifndef MREF_NBW
+#define MREF_NBW 1 /* neighbour window: their frame +-MREF_NBW */
+#endif
+/* MREF_TOP: panel frames searched per tile by quick score, plus the neighbours' frames +-1 */
+#ifndef MREF_SUBGATE
+#define MREF_SUBGATE 8 /* quarter-pel search of a panel frame only if its integer cost is within best + best/8 */
+#endif
+#ifndef MREF_QPOS
+#define MREF_QPOS 4 /* quick score positions per panel frame: current vector, scaled, zero, scaled G0 */
+#endif
+#ifndef MREF_BAR
+#define MREF_BAR 16 /* phase 2 only if the panel frame's integer SAD < t-1's * MREF_BAR / 16 (fast presets: 12) */
+#endif
+#ifndef MREF_ONECC
+#define MREF_ONECC 1 /* 1: cost only the cross-channel variant the t-1 choice used */
+#endif
+#ifndef MREF_FILT
+#define MREF_FILT 2 /* panel quarter-pel filters: 2 = both (per LP_QFILT), 0 = bilinear only, 1 = bicubic only */
+#endif
+#ifndef MREF_PROBE
+#define MREF_PROBE 7 /* gate: a sleeping panel is still searched when (frame_no & MREF_PROBE) == 0 */
+#endif
+#define MREF_MIN 4    /* gate: awake while >= MREF_MIN tiles use the panel and it saves >= 1/MREF_DIV of the frame's cost */
+#ifndef MREF_DIV
+#define MREF_DIV 333
+#endif
+#ifndef MREF_EVAL
+#define MREF_EVAL 2 /* of those, the best by integer SAD get the quarter-pel search and exact costing */
+#endif
+/* reference prefix cost (1/16 bit) of switching the row's sticky reference to d */
+static inline int rpfx_cost(int d, int sticky) { return d == sticky ? 0 : d <= 17 ? 128 : 256; }
+/* multi-reference search for one tile: quick integer SAD of every panel frame at the scaled current vector / zero /
+   G0, full search (diamond, quarter-pel, both filters, exact cost) on the best MREF_TOP plus the left / upper
+   neighbours' frames +-1; takes over the tile if cheaper than *bestcost (prefix cost included) */
+typedef struct { int kind, arg, mvx, mvy, cost, ref; } mref_res;
+static void mref_search(const lp_ctx *c, int x0, int y0, int t, int tx, int up_ok, const int *cx, const int *cy,
+                        int try0, int try1, int sticky, mref_res *b, uint8_t best_res[3][TP]) {
+    const int n = c->pan_n, R = c->cfg.search_range;
+    const uint8_t *src = c->cur + (size_t)y0 * c->stride + (size_t)x0 * 3;
+    unsigned score[PAN_MAX]; uint8_t sel[PAN_MAX] = {0};
+    const int bmx = b->mvx, bmy = b->mvy;
+    if (MREF_ONECC && ((b->kind & 7) == LP_K_MCRES || (b->kind & 7) == LP_K_MCRESMV || (b->kind & 7) == LP_K_CODED)) {
+        const int cc0 = b->kind >> 3; if ((cc0 ? try1 : try0)) { try0 = !cc0; try1 = cc0; } }
+    for (int k = 0; k < n; k++) {
+        tl_mref = c->pan[k];
+        const int d = k + 2, sx[4] = {bmx, bmx * d, 0, cx[0] * d}, sy[4] = {bmy, bmy * d, 0, cy[0] * d};
+        unsigned v = UINT_MAX;
+        for (int i = 0; i < MREF_QPOS; i++) { const unsigned s1 = sad_at(c, src, x0, y0, sx[i], sy[i]); if (s1 < v) v = s1; }
+        score[k] = v;
+    }
+    tl_mref = NULL;
+    for (int m = 0; m < MREF_TOP; m++) {
+        int bk = -1;
+        for (int k = 0; k < n; k++) if (!sel[k] && score[k] != UINT_MAX && (bk < 0 || score[k] < score[bk])) bk = k;
+        if (bk >= 0) sel[bk] = 1;
+    }
+    const int nb[2] = {tx > 0 ? c->mref[t - 1] : 0, up_ok ? c->mref[t - c->tx] : 0};
+    for (int j = 0; j < 2; j++) if (nb[j] >= 2) for (int k = nb[j] - 2 - MREF_NBW; k <= nb[j] - 2 + MREF_NBW; k++) if (k >= 0 && k < n) sel[k] = 1;
+    uint8_t blk[T * TROW], raw[3][TP], res[3][TP];
+    static const int dd[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}};
+    unsigned isad[PAN_MAX]; int ivx[PAN_MAX], ivy[PAN_MAX];
+    /* bar: integer SAD of the current choice's vector against t-1 */
+    const unsigned base = sad_at(c, src, x0, y0, bmx, bmy);
+    for (int k = 0; k < n; k++) { /* phase 1: integer search of the selected frames */
+        isad[k] = UINT_MAX;
+        if (!sel[k]) continue;
+        const int d = k + 2;
+        tl_mref = c->pan[k];
+        /* integer: best start of the scaled / zero / candidate vectors, then a diamond as for t-1 */
+        const int sx[6] = {bmx, bmx * d, 0, cx[0] * d, cx[1], cx[2]}, sy[6] = {bmy, bmy * d, 0, cy[0] * d, cy[1], cy[2]};
+        unsigned csad = UINT_MAX; int ccx = 0, ccy = 0;
+        for (int i = 0; i < 6; i++) { const unsigned s1 = sad_at(c, src, x0, y0, sx[i], sy[i]); if (s1 < csad) { csad = s1; ccx = sx[i]; ccy = sy[i]; } }
+        if (csad == UINT_MAX) { tl_mref = NULL; continue; }
+        for (int step = R / 2 > 0 ? R / 2 : 1; step >= 1 && csad; step /= 2)
+            for (int moved = 1, it = 0; moved && it < 16; it++) {
+                moved = 0;
+                for (int q = 0; q < (step == 1 ? 8 : 4); q++) {
+                    const int dx = ccx + dd[q][0] * step, dy = ccy + dd[q][1] * step;
+                    const unsigned s1 = sad_at(c, src, x0, y0, dx, dy);
+                    if (s1 < csad) { csad = s1; ccx = dx; ccy = dy; moved = 1; }
+                }
+            }
+        isad[k] = csad; ivx[k] = ccx; ivy[k] = ccy;
+    }
+    tl_mref = NULL;
+    for (int m = 0; m < MREF_EVAL; m++) { /* phase 2: the best by SAD, if they beat the t-1 bar */
+        int k = -1;
+        for (int j = 0; j < n; j++) if (isad[j] != UINT_MAX && (k < 0 || isad[j] < isad[k])) k = j;
+        if (k < 0 || (isad[k] && (uint64_t)isad[k] * 16 >= (uint64_t)base * (c->cfg.fast ? 12 : MREF_BAR))) break;
+        const unsigned csad = isad[k]; const int ccx = ivx[k], ccy = ivy[k], d = k + 2, pc = rpfx_cost(d, sticky);
+        isad[k] = UINT_MAX;
+        if (b->cost <= 2 + pc) continue;
+        tl_mref = c->pan[k];
+        if (csad == 0) { /* exact copy from the panel frame */
+            if (2 + pc < b->cost) { b->kind = LP_K_COPYMV; b->arg = 0; b->mvx = ccx; b->mvy = ccy; b->cost = 2 + pc; b->ref = d; }
+            tl_mref = NULL; continue;
+        }
+        int qx = 4 * ccx, qy = 4 * ccy, sub = 0, done0 = 0;
+        { /* integer first; the quarter-pel search only if it comes within 1/MREF_SUBGATE of the best */
+            fetch(c, x0 + ccx, y0 + ccy, blk);
+            mc_residual(c, x0, y0, blk, raw);
+            int c0 = INT_MAX;
+            for (int cc = 0; cc <= 1; cc++) {
+                if (!(cc ? try1 : try0)) continue;
+                const int cost = eval_bounded(c, raw, 0, cc, res, 384 + pc, b->cost + b->cost / MREF_SUBGATE);
+                if (cost < c0) c0 = cost;
+                if (cost < b->cost) {
+                    b->cost = cost; b->kind = LP_K_MCRESMV | cc << 3; b->arg = 0; b->mvx = ccx; b->mvy = ccy; b->ref = d;
+                    memcpy(best_res, res, sizeof res);
+                }
+            }
+            done0 = 1;
+#if LP_SUBPEL
+            if (c0 != INT_MAX) sub = subpel_search(c, x0, y0, ccx, ccy, csad, &qx, &qy, blk);
+#endif
+        }
+        for (int pass = done0; pass < 1 + 2 * sub; pass++) {
+            if (pass && LP_QFILT != 2 && pass != 1 + (LP_QFILT == 1)) continue;
+            if (pass && MREF_FILT != 2 && pass != 1 + MREF_FILT) continue;
+            const int ix = pass ? qx >> 2 : ccx, iy = pass ? qy >> 2 : ccy, fr = pass ? (qx & 3) | (qy & 3) << 2 | (pass == 2) << 4 : 0;
+            if (fr) fetch_sub(c, x0 + ix, y0 + iy, fr, blk); else fetch(c, x0 + ix, y0 + iy, blk);
+            mc_residual(c, x0, y0, blk, raw);
+            for (int cc = 0; cc <= 1; cc++) {
+                if (!(cc ? try1 : try0)) continue;
+                const int cost = eval_bounded(c, raw, 0, cc, res, 384 + pc, b->cost);
+                if (cost < b->cost) {
+                    b->cost = cost; b->kind = LP_K_MCRESMV | cc << 3; b->arg = fr; b->mvx = ix; b->mvy = iy; b->ref = d;
+                    memcpy(best_res, res, sizeof res);
+                }
+            }
+        }
+        tl_mref = NULL;
+    }
+}
+static void encode_slice(enc_job *J) {
+    lp_ctx *c = J->c;
+    const int key = J->key, R = c->cfg.search_range, *g = J->g, ys = J->r0 * T;
+    enc_slice *es = &c->es[J - c->ejobs];
+    lp_stats *st = &J->st;
+    uint8_t res[3][TP], best_res[3][TP], raw[3][TP], blk[T * TROW];
+    const int fast = c->cfg.fast && !key && (c->frame_no & 7);
+    const int try_cc0 = !(fast && c->cc_prev_pct > 90), try_cc1 = !(fast && c->cc_prev_pct < 10);
+    for (int ty = J->r0; ty < J->r1; ty++) {
+        if (ty > J->r0) code_row(c, es, &J->lb);
+        int sticky = 0; /* reference of the row's explicit-vector tiles so far (0 = t-1) */
+        for (int tx = 0; tx < c->tx; tx++) {
+            const int t = ty * c->tx + tx, x0 = tx * T, y0 = ty * T;
+            c->mvx[t] = c->mvy[t] = 0; c->mfr[t] = 0; c->mref[t] = 0;
+            int mr = 0;
+            c->skipb[t] = 0;
+            st->tiles++;
+            if (!key) {
+                size_t o = (size_t)y0 * c->stride + (size_t)x0 * 3;
+                if (lp_sad_tile(c->cur + o, c->ref + o, c->stride) == 0) {
+                    c->ckind[t] = LP_K_SKIP; c->skipb[t] = 1;
+                    st->skipped++; st->kind_hist[LP_K_SKIP]++;
+                    continue;
+                }
+            }
+            int cx[4], cy[4], kind = -1, arg = 0, mvx = 0, mvy = 0;
+            if (!key) {
+                candidates(c, tx, ty, J->r0, g, cx, cy);
+                for (int i = 0; i < 4 && kind < 0; i++) {
+                    if (!cx[i] && !cy[i]) continue;
+                    fetch(c, x0 + cx[i], y0 + cy[i], blk);
+                    if (tile_eq_blk(c, x0, y0, blk)) { kind = LP_K_COPY; arg = i; mvx = cx[i]; mvy = cy[i]; }
+                }
+            }
+            int64_t hs = -1;
+            if (kind < 0 && !key && c->hlog) hs = hist_match(c, x0, y0);
+            if (kind < 0) {
+                int bestcost = INT_MAX;
+                if (hs >= 0) { kind = LP_K_HIST; bestcost = HIST_COST; }
+                uint8_t P[3][17][17], Rf[3][TP];
+                tile_planes(c, x0, y0, ys, P, Rf);
+                for (int op = 0; op < (key ? 2 : 4); op++) {          /* kind 0: intra / temporal operators */
+                    residual_planes(op, P, Rf, raw);
+                    for (int cc = 0; cc <= (op != LP_OP_TXOR); cc++) {
+                        if (op != LP_OP_TXOR && !(cc ? try_cc1 : try_cc0)) continue;
+                        int cost = eval_bounded(c, raw, op == LP_OP_TXOR, cc, res, 128, bestcost);
+                        if (cost < bestcost) { bestcost = cost; kind = LP_K_CODED | cc << 3; arg = op << 2; memcpy(best_res, res, sizeof res); }
+                    }
+                }
+                if (!key) {
+                    for (int i = 0; i < 4; i++) {                      /* kind 2: MC residual from candidates */
+                        if (!cx[i] && !cy[i]) continue;
+                        int dup = 0;
+                        for (int j = 0; j < i; j++) dup |= cx[j] == cx[i] && cy[j] == cy[i];
+                        if (dup) continue;
+                        fetch(c, x0 + cx[i], y0 + cy[i], blk);
+                        mc_residual(c, x0, y0, blk, raw);
+                        for (int cc = 0; cc <= 1; cc++) {
+                            if (!(cc ? try_cc1 : try_cc0)) continue;
+                            int cost = eval_bounded(c, raw, 0, cc, res, 128, bestcost);
+                            if (cost < bestcost) {
+                                bestcost = cost; kind = LP_K_MCRES | cc << 3; arg = i << 2; mvx = cx[i]; mvy = cy[i];
+                                memcpy(best_res, res, sizeof res);
+                            }
+                        }
+                    }
+                    /* kinds 3/4: explicit vector, seeded diamond search from the best of {0, G0, G1, left, top} */
+                    const int pk_ = c->pkind[t], lk_ = tx ? c->ckind[t - 1] : 0xFF;
+                    const int mv_gate = !fast || c->cfg.fast < 2 || bestcost > 768 * 8 * 16 || pk_ == LP_K_COPYMV || pk_ == LP_K_MCRESMV ||
+                                        lk_ == LP_K_COPYMV || lk_ == LP_K_MCRESMV;
+                    if (R > 0 && mv_gate) {
+                        const uint8_t *src = c->cur + (size_t)y0 * c->stride + (size_t)x0 * 3;
+                        unsigned bsad = UINT_MAX, csad = UINT_MAX;
+                        int bx = 0, by = 0, sx[5] = {0, cx[0], cx[1], cx[2], cx[3]}, sy[5] = {0, cy[0], cy[1], cy[2], cy[3]};
+                        int ccx = 0, ccy = 0;
+                        for (int i = 0; i < 5; i++) {
+                            unsigned s0 = sad_at(c, src, x0, y0, sx[i], sy[i]);
+                            if (s0 < csad) { csad = s0; ccx = sx[i]; ccy = sy[i]; }
+                        }
+                        if (ccx || ccy) { bsad = csad; bx = ccx; by = ccy; }
+                        for (int step = R / 2 > 0 ? R / 2 : 1; step >= 1 && csad; step /= 2) {
+                            for (int moved = 1, it = 0; moved && it < 16; it++) {
+                                static const int dd[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}};
+                                moved = 0;
+                                for (int k = 0; k < (step == 1 ? 8 : 4); k++) {
+                                    int dx = ccx + dd[k][0] * step, dy = ccy + dd[k][1] * step;
+                                    unsigned s1 = sad_at(c, src, x0, y0, dx, dy);
+                                    if (s1 < csad) { csad = s1; ccx = dx; ccy = dy; moved = 1; }
+                                }
+                                if (moved && (ccx || ccy) && csad < bsad) { bsad = csad; bx = ccx; by = ccy; }
+                            }
+                        }
+                        if (bsad == 0) {
+                            kind = LP_K_COPYMV; arg = 0; mvx = bx; mvy = by; bestcost = 2;
+                        } else if (bsad != UINT_MAX) {
+                            /* integer vector, then (LP_SUBPEL) the best quarter-pel position: half-pel ring around it,
+                               quarter-pel ring around the best half-pel point, by SAD; both are costed exactly */
+                            int qx = 4 * bx, qy = 4 * by;
+                            unsigned qsad = UINT_MAX;
+#if LP_SUBPEL
+                            if (subpel_search(c, x0, y0, bx, by, bsad, &qx, &qy, blk)) qsad = 0;
+#endif
+                            for (int pass = 0; pass < 1 + 2 * (qsad != UINT_MAX); pass++) { /* integer, then the filters */
+                                if (pass && LP_QFILT != 2 && pass != 1 + (LP_QFILT == 1)) continue;
+                                const int ix = pass ? qx >> 2 : bx, iy = pass ? qy >> 2 : by, fr = pass ? (qx & 3) | (qy & 3) << 2 | (pass == 2) << 4 : 0;
+                                if (fr) fetch_sub(c, x0 + ix, y0 + iy, fr, blk); else fetch(c, x0 + ix, y0 + iy, blk);
+                                mc_residual(c, x0, y0, blk, raw);
+                                for (int cc = 0; cc <= 1; cc++) {
+                                    if (!(cc ? try_cc1 : try_cc0)) continue;
+                                    int cost = eval_bounded(c, raw, 0, cc, res, 384, bestcost);
+                                    if (cost < bestcost) {
+                                        bestcost = cost; kind = LP_K_MCRESMV | cc << 3; arg = fr; mvx = ix; mvy = iy;
+                                        memcpy(best_res, res, sizeof res);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+#if LP_SUBPEL
+            if ((kind & 7) == LP_K_MCRES && R > 0) { /* candidate vector won: try quarter-pel around it as an explicit vector */
+                fetch(c, x0 + mvx, y0 + mvy, blk);
+                int qx, qy;
+                if (subpel_search(c, x0, y0, mvx, mvy, sad_blk(c, x0, y0, blk), &qx, &qy, blk))
+                  for (int fl = 0; fl < 2; fl++) {
+                    if (LP_QFILT != 2 && fl != LP_QFILT) continue;
+                    const int ix = qx >> 2, iy = qy >> 2, fr = (qx & 3) | (qy & 3) << 2 | fl << 4;
+                    fetch_sub(c, x0 + ix, y0 + iy, fr, blk);
+                    mc_residual(c, x0, y0, blk, raw);
+                    for (int cc = 0; cc <= 1; cc++) {
+                        if (!(cc ? try_cc1 : try_cc0)) continue;
+                        int cost = eval_bounded(c, raw, 0, cc, res, 384, bestcost - 256); /* +2 header bytes */
+                        if (cost < bestcost - 256) { /* INT_MAX = bound exceeded */
+                            bestcost = cost + 256; kind = LP_K_MCRESMV | cc << 3; arg = fr; mvx = ix; mvy = iy;
+                            memcpy(best_res, res, sizeof res);
+                        }
+                    }
+                }
+            }
+#endif
+#if LP_MREF
+                if (!key && kind >= 0 && bestcost != INT_MAX) J->mcost += (uint64_t)bestcost;
+                if (!key && c->pan_n > 0 && R > 0 && kind >= 0 && bestcost > 3 * 128 && J->mref_on) {
+                    mref_res mb = {kind, arg, mvx, mvy, bestcost, 0}; const int c1 = bestcost;
+                    mref_search(c, x0, y0, t, tx, ty > J->r0, cx, cy, try_cc0, try_cc1, sticky, &mb, best_res);
+                    if (mb.ref) { kind = mb.kind; arg = mb.arg; mvx = mb.mvx; mvy = mb.mvy; bestcost = mb.cost; mr = mb.ref; J->nmref++; J->msave += (uint64_t)(c1 - mb.cost); }
+                }
+#endif
+#ifdef LP_MRPROBE
+                if (!key && kind >= 0 && (kind & 7) != LP_K_COPYMV && bestcost > 3 * 128) mr_probe(c, x0, y0, cx, cy, mvx, mvy, bestcost);
+#endif
+#ifdef LP_PPROBE
+                if (!key && kind >= 0 && (kind & 7) != LP_K_HIST && (kind & 7) != LP_K_COPYMV)
+                    pp_probe(c, x0, y0, cx, cy, mvx, mvy, (kind & 7) == LP_K_MCRESMV ? arg : 0, bestcost);
+#endif
+            }
+            const int base = kind & 7, cc = kind >> 3;
+            const int has_payload = base == LP_K_CODED || base == LP_K_MCRES || base == LP_K_MCRESMV;
+            c->ckind[t] = (uint8_t)base;
+            if (has_payload) {
+#ifdef LP_DUMP
+                g_tid[es->nrow] = t; g_frame = c->frame_no;
+#endif
+                J->npay++; J->ncc += (unsigned)cc; memcpy(es->rowres[es->nrow++], best_res, sizeof best_res); }
+            /* header kind 5 (never a stream entry: skips are in the skip map) = explicit vector with the bicubic filter */
+            const int hk = base == LP_K_MCRESMV && (arg & 16) ? (kind & 8) | LP_K_MCRESMV2 : kind;
+            uint8_t e[3] = {(uint8_t)(hk << 4 | (arg & 15)), (uint8_t)(int8_t)mvx, (uint8_t)(int8_t)mvy};
+            if (base == LP_K_HIST) { e[0] = (uint8_t)(LP_K_HIST << 4 | (hs >> 16)); e[1] = (uint8_t)(hs >> 8); e[2] = (uint8_t)hs; }
+            if (base == LP_K_COPYMV || base == LP_K_MCRESMV) { /* reference prefix when the row's reference changes */
+                if (mr != sticky) {
+                    hw_flush(&J->hw);
+                    if (!mr) *J->hw.p++ = 0x50;
+                    else if (mr <= 17) *J->hw.p++ = (uint8_t)(0xE0 | (mr - 2));
+                    else { *J->hw.p++ = 0xD0; *J->hw.p++ = (uint8_t)mr; }
+                    sticky = mr;
+                }
+                c->mref[t] = (uint8_t)mr;
+            }
+            hw_put(&J->hw, e, (base == LP_K_COPYMV || base == LP_K_MCRESMV || base == LP_K_HIST) ? 3 : 1);
+            c->mvx[t] = (int16_t)mvx; c->mvy[t] = (int16_t)mvy; c->mfr[t] = (uint8_t)(base == LP_K_MCRESMV ? arg : 0);
+            st->kind_hist[base]++;
+            st->cc_tiles += (uint32_t)cc;
+            if (base == LP_K_CODED) st->mode_hist[arg]++;
+            if ((mvx || mvy) && mvx >= -128 && mvx < 128 && mvy >= -128 && mvy < 128) es->hist[(mvy + 128) * 256 + (mvx + 128)]++;
+            if (base == LP_K_COPY || base == LP_K_MCRES)
+                for (int i = 0; i < c->npcv; i++) J->pcuse += mvx == c->pcvx[i] && mvy == c->pcvy[i];
+        }
+    }
+    code_row(c, es, &J->lb);
+    hw_flush(&J->hw);
+    bw_flush(&J->lb);
+}
+static void encode_slice_job(void *arg, int j) { encode_slice(&((enc_job *)arg)[j]); }
+static void rans_slice_job(void *arg, int j) {
+    enc_job *J = &((enc_job *)arg)[j];
+    enc_slice *es = &J->c->es[j];
+    J->ms = rans_encode(J->c, es->sym, es->nsym, J->mreg, J->mcap);
+    J->ml = (size_t)(J->mreg + J->mcap - J->ms);
+}
+
+static int frame_slices(const lp_ctx *c) {
+    int S = c->cfg.slices > 0 ? c->cfg.slices : (c->ty + 7) / 8;
+    if (S > MAXS) S = MAXS;
+    if (S > c->ty) S = c->ty;
+    return S < 1 ? 1 : S;
+}
+
+/* ---------------- frame-parallel batches (lp_encode_frames / lp_decode_frames) ----------------
+   Lossless: the encoder's reference is the previous *input* frame, so frames are analysed independently
+   (each on its own slot context, deciding with that slot's last model: a stale cost estimate only, <= 0.1%).
+   The only ordered step is the model chain: frame i's tables need the counts of frame i-1-LP_DELAY, so
+   LP_DELAY + 1 frames are entropy-coded at once. The decoder reconstructs on a row wavefront: row r of frame
+   i waits for the rows of frame i-1 its vectors reach. Output is identical to the serial calls. */
+typedef struct lp_batch {
+    lp_ctx *par; int n, F;
+    uint64_t a0;                       /* absolute frame index (fpos) of batch frame 0 */
+    const uint8_t *const *rgb; uint8_t *const *out; size_t *len; lp_stats *st;     /* encoder */
+    const uint8_t *const *in; const size_t *inlen; uint8_t *const *rgbo;          /* decoder */
+    uint8_t *key; int *klast;          /* per frame: key flag; last key index <= i (-1: none in batch) */
+    uint32_t (*cnts)[NCTX][NS];        /* per frame: symbol counts */
+    int *cready, *rows, *fail, *done;
+    int *loaded;                       /* encoder: frame's padded input (1) and G projections (2) are in its slot */
+    /* decoder dataflow scheduler: tasks E(i) (headers + entropy) and R(i, rows a..b) (reconstruction) */
+    const uint8_t **skm; int *fS;      /* per frame: skip map, slice count */
+    int *estate, *rbusy;               /* E: 0 waiting, 1 running, 2 done; R: a chunk of the frame is running */
+    int next_e, rlo, ndone;
+    uint8_t **ownref;                  /* slots' own ref buffers (the batch points c->ref at other frames) */
+    uint8_t *cpyrows; size_t cpyb;     /* per frame: damage-tracking copy bitmap (cpyb bytes each) */
+    uint32_t ipend[LP_DELAY][NCTX][NS]; /* parent's pending counts at batch start */
+    uint32_t mcnt[NCTX][NS]; int pos, pos_end; /* chain: start-of-frame(pos) counts, or end-of-frame if pos_end */
+    uint32_t (*scnt)[NCTX][NS];        /* per frame: its start-of-frame counts (the chain runs ahead of the frames) */
+    int adv, cprefix;                  /* a thread is advancing the chain; frames 0..cprefix-1 have published counts */
+#ifdef LP_THREADS
+    pthread_mutex_t mu; pthread_cond_t cv;
+#endif
+} lp_batch;
+#ifdef LP_THREADS
+#define B_LOCK(B) pthread_mutex_lock(&(B)->mu)
+#define B_UNLOCK(B) pthread_mutex_unlock(&(B)->mu)
+#define B_WAIT(B) pthread_cond_wait(&(B)->cv, &(B)->mu)
+#define B_BCAST(B) pthread_cond_broadcast(&(B)->cv)
+#else
+#define B_LOCK(B) (void)0
+#define B_UNLOCK(B) (void)0
+#define B_WAIT(B) (void)0
+#define B_BCAST(B) (void)0
+#endif
+/* add the counts that join the model at the end of frame g (those of frame g - LP_DELAY, unless a key
+   frame came after them); lock held, may wait for them */
+static void chain_add_end(lp_batch *B, int g, uint32_t (*cnt)[NS]) {
+    const int f = g - LP_DELAY, k = g >= 0 ? B->klast[g] : -1;
+    const uint32_t (*src)[NS] = NULL;
+    if (k >= 0 && f < k) return;
+    if (f < 0) src = (const uint32_t (*)[NS])B->ipend[(B->a0 + (uint64_t)(f + LP_DELAY)) % LP_DELAY];
+    else { while (!B->cready[f]) B_WAIT(B); src = (const uint32_t (*)[NS])B->cnts[f]; }
+    for (int x = 0; x < NCTX; x++) for (int y = 0; y < NS; y++) cnt[x][y] += src[x][y];
+}
+/* frame i's start-of-frame model into slot c (tables built; encoder cost too) */
+/* frame i's start-of-frame model into slot c (tables built; encoder cost too). The chain itself depends only on
+   counts LP_DELAY frames back, so whichever thread gets here first advances it (no wait on frame i-1's work) */
+static void chain_step(lp_batch *B, int i, lp_ctx *c, int enc) {
+    B_LOCK(B);
+    while (B->pos < i) {
+        if (B->adv) { B_WAIT(B); continue; }
+        B->adv = 1;
+        const int k = B->pos + 1;
+        if (!B->pos_end) chain_add_end(B, k - 1, B->mcnt); /* may wait (lock released) for counts of k-1-D */
+        if (B->key[k]) prior_counts(B->mcnt);
+        else for (int x = 0; x < NCTX; x++) for (int y = 0; y < NS; y++) B->mcnt[x][y] = (B->mcnt[x][y] + 1) >> 1;
+        renorm_counts(B->mcnt);
+        memcpy(B->scnt[k], B->mcnt, sizeof B->mcnt);
+        B->pos = k; B->pos_end = 0; B->adv = 0;
+        B_BCAST(B);
+    }
+    memcpy(c->cnt, B->scnt[i], sizeof c->cnt);
+    B_UNLOCK(B);
+    model_tables(c, enc);
+}
+static void chain_put(lp_batch *B, int i, const uint32_t (*fc)[NS]) {
+    B_LOCK(B);
+    memcpy(B->cnts[i], fc, sizeof B->cnts[i]);
+    B->cready[i] = 1;
+    while (B->cprefix < B->n && B->cready[B->cprefix]) B->cprefix++;
+    B_BCAST(B);
+    B_UNLOCK(B);
+}
+static size_t enc_frame(lp_ctx *c, const uint8_t *rgb, const uint8_t *prev, uint8_t *out, lp_stats *st, lp_batch *B, int bi) {
+    c->vdrop = c->vext = 0;
+    if (!B) vmap_frame(c, rgb, !c->have_ref); /* batch coding is serial when vmap is on */
+    load_padded(c, rgb);
+    if (c->vmask) vmap_apply((const uint8_t (*)[256])c->vfwd, c->vmask, c->cur, c->stride / 3 * (size_t)c->ph);
+    const int ntiles = c->tx * c->ty, key = B ? B->key[bi] : !c->have_ref, S = frame_slices(c);
+    int g[4] = {0, 0, c->dom_x, c->dom_y};
+    if (key) { c->pan_P = B ? 0 : c->enc_P; if (c->pan_P && !pan_alloc(c, c->pan_P)) c->pan_P = 0; c->pan_n = 0; }
+    const int gp_ok = gproj_alloc(c);
+    uint8_t *own_ref = c->ref; uint32_t *own_gpr = c->gpr;
+    if (B) {
+        /* the previous frame's slot holds its padded input and projections: share them (2 fewer frame passes) */
+        if (gp_ok) gproj(c, c->cur, c->gpc);
+        B_LOCK(B); B->loaded[bi] = 1 + gp_ok; B_BCAST(B); B_UNLOCK(B);
+        c->gpr_ok = 0;
+        if (!key && bi > 0) {
+            const lp_ctx *pc = B->par->slot[(bi - 1) % B->F];
+            B_LOCK(B);
+            while (!B->loaded[bi - 1]) B_WAIT(B);
+            const int pg = B->loaded[bi - 1] == 2;
+            B_UNLOCK(B);
+            c->ref = pc->cur;
+            if (pg && gp_ok) { c->gpr = pc->gpc; c->gpr_ok = 1; }
+        } else if (!key) memcpy(c->ref, B->par->ref, c->stride * (size_t)c->ph);
+        (void)prev;
+    }
+    c->have_ref = !key;
+    if (gp_ok) {
+        if (!B) gproj(c, c->cur, c->gpc);
+        if (!key && !c->gpr_ok) gproj(c, c->ref, c->gpr);
+    }
+    if (!key && gp_ok) global_motion(c, &g[0], &g[1]);
+    if (B) c->pc_ok = 0;   /* batch slot: ref is another slot's frame */
+    c->pc_fresh = 0;
+    /* phase-correlation gate (encoder only): after PC_GATE frames in a row in which no tile used a vector only PC
+       offered, PC sleeps and only probes every 8th frame (its cost is fixed per frame: pan 0.8 -> 1.6 s encode with
+       an identical ratio, while mc3 gains 11%) */
+    int run_pc = !key && c->cfg.global_range > 0 && !c->cfg.no_pcorr;
+    if (run_pc && PC_GATE && c->pc_quiet >= PC_GATE && (c->frame_no & PC_PROBE)) run_pc = 0;
+    c->npcv = 0;
+    if (run_pc) {
+        const int g0[4] = {g[0], g[1], g[2], g[3]};
+        pc_global(c, g);
+        for (int i = 0; i < 2; i++) {
+            const int vx = g[2 * i], vy = g[2 * i + 1];
+            if ((vx || vy) && !(vx == g0[0] && vy == g0[1]) && !(vx == g0[2] && vy == g0[3])) { c->pcvx[c->npcv] = vx; c->pcvy[c->npcv++] = vy; }
+        }
+    }
+    uint8_t *p = out;
+    p[0] = MAGIC0; p[1] = MAGIC1; p[2] = VERSION; p[3] = (uint8_t)(key | c->hlog << 1);
+    if (key) { hist_reset(c); c->hy_hit = c->hy_ins = 0; }
+    put16(p + 4, c->w); put16(p + 6, c->h);
+    for (int i = 0; i < 4; i++) put16(p + 8 + 2 * i, key && !i ? c->pan_P : g[i]); /* keyframe: G0 unused, bytes 8-9 = panel size */
+    p += HDR_BYTES;
+    size_t vb = 0;
+    if (key && c->vmask) {
+        out[3] |= 0x80; *p++ = c->vmask; vb = 1;
+        for (int ch = 0; ch < 3; ch++) if (c->vmask >> ch & 1) { memcpy(p, c->vbits[ch], 32); p += 32; vb += 32; }
+    } else if (c->vdrop | c->vext) { /* mid-stream: new mask | extended channels << 3, then their new bitmaps */
+        out[3] |= 0x80; *p++ = (uint8_t)(c->vmask | c->vext << 3); vb = 1;
+        for (int ch = 0; ch < 3; ch++) if (c->vext >> ch & 1) { memcpy(p, c->vbits[ch], 32); p += 32; vb += 32; }
+    }
+    uint8_t *skipmap = p;
+    p += (ntiles + 7) / 8;
+    if (!B) model_frame_start(c, key, 1); /* batch: decide with the slot's last model, exact model below */
+    enc_job *J = c->ejobs;
+    for (int s = 0; s < S; s++) {
+        const int r0 = slice_row(c->ty, s, S), r1 = slice_row(c->ty, s + 1, S), ft = r0 * c->tx, nt = (r1 - r0) * c->tx;
+        enc_slice *es = &c->es[s];
+        es->sym = c->sym + (size_t)ft * (3 * TP + 48); es->nsym = 0; es->nrow = 0;
+        memset(es->fc, 0, sizeof es->fc);
+        memset(es->hist, 0, 256 * 256 * sizeof *es->hist);
+        J[s] = (enc_job){0};
+        J[s].c = c; J[s].r0 = r0; J[s].r1 = r1; J[s].key = key; J[s].S = S;
+        J[s].mref_on = !c->mref_quiet || (c->frame_no & MREF_PROBE) == 0;
+        memcpy(J[s].g, g, sizeof g);
+        J[s].h0 = c->hbuf + (size_t)ft * 5;
+        J[s].hw = (hw_t){J[s].h0, {0, 0, 0}, 0, 0};
+        J[s].l0 = c->lbuf + (size_t)ft * 3 * TP;
+        J[s].lb = (bw_t){J[s].l0, 0, 0};
+        J[s].mcap = (size_t)nt * (3 * TP + 48) * 2 + 64;
+        J[s].mreg = c->mbuf + (size_t)ft * (3 * TP + 48) * 2 + (size_t)s * 64;
+    }
+    pool_run(c->pool, encode_slice_job, J, S);
+    /* merge slice results (counts, vector histogram, stats, fast-mode state) */
+    memset(c->fc, 0, sizeof c->fc);
+    unsigned npay = 0, ncc = 0;
+    if (st) { memset(st, 0, sizeof *st); st->g0x = g[0]; st->g0y = g[1]; st->g1x = g[2]; st->g1y = g[3]; }
+    uint32_t bestn = 0;
+    c->dom_x = c->dom_y = 0;
+    for (int i = 0; i < 256 * 256; i++) {
+        uint32_t n = 0;
+        for (int s = 0; s < S; s++) n += c->es[s].hist[i];
+        if (n > bestn) { bestn = n; c->dom_x = i % 256 - 128; c->dom_y = i / 256 - 128; } /* G1 of the next frame */
+    }
+    unsigned hhits = 0, nskip = 0, pcuse = 0, nmref = 0; uint64_t msave = 0, mcost = 0;
+    for (int s = 0; s < S; s++) {
+        pcuse += J[s].pcuse; nmref += J[s].nmref; msave += J[s].msave; mcost += J[s].mcost;
+        for (int q = 0; q < NCTX; q++) for (int y = 0; y < NS; y++) c->fc[q][y] += c->es[s].fc[q][y];
+        npay += J[s].npay; ncc += J[s].ncc;
+        hhits += J[s].st.kind_hist[LP_K_HIST]; nskip += J[s].st.skipped;
+        if (st) {
+            st->tiles += J[s].st.tiles; st->skipped += J[s].st.skipped; st->cc_tiles += J[s].st.cc_tiles;
+            for (int k = 0; k < 8; k++) st->kind_hist[k] += J[s].st.kind_hist[k];
+            for (int k = 0; k < 16; k++) st->mode_hist[k] += J[s].st.mode_hist[k];
+        }
+    }
+    memset(skipmap, 0, (size_t)(ntiles + 7) / 8);
+    for (int t = 0; t < ntiles; t++) skipmap[t >> 3] |= (uint8_t)(c->skipb[t] << (t & 7));
+    { uint8_t *tk = c->pkind; c->pkind = c->ckind; c->ckind = tk; }
+    c->cc_prev_pct = npay ? (int)(100 * ncc / npay) : 50;
+    if (run_pc) c->pc_quiet = pcuse >= PC_MIN && pcuse * PC_DIV >= (unsigned)(ntiles - nskip) ? 0 : c->pc_quiet + 1;
+    if (key) c->mref_quiet = 0; /* gate: the panel sleeps (searched every MREF_PROBE+1 frames) while it codes few tiles */
+    else if (c->pan_n && J[0].mref_on) c->mref_quiet = nmref >= MREF_MIN && msave * MREF_DIV >= mcost ? 0 : c->mref_quiet + 1;
+    c->frame_no = key ? 1 : c->frame_no + 1;
+    /* tables from the frame's counts, then rANS per slice (parallel) */
+    uint8_t tbuf[NCTX * (1 + 6 * NS) / 8 + 16];
+    bw_t tb = {tbuf, 0, 0};
+    if (B) chain_step(B, bi, c, 1);
+    choose_tables(c, &tb);
+    if (B) chain_put(B, bi, (const uint32_t (*)[NS])c->fc);
+    else model_frame_end(c, (const uint32_t (*)[NS])c->fc);
+    pool_run(c->pool, rans_slice_job, J, S);
+    const size_t tl = (size_t)(tb.p - tbuf);
+    put16(p, (int)tl); p[2] = (uint8_t)S;
+    p += 3;
+    memcpy(p, tbuf, tl); p += tl;
+    uint8_t *stab = p;
+    p += (size_t)S * 12;
+    uint64_t hsum = 0, msum = 0, lsum = 0;
+    for (int s = 0; s < S; s++) {
+        const size_t hl = (size_t)(J[s].hw.p - J[s].h0), ml = J[s].ml, ll = (size_t)(J[s].lb.p - J[s].l0);
+        put32(stab + 12 * s, hl); put32(stab + 12 * s + 4, ml); put32(stab + 12 * s + 8, ll);
+        memcpy(p, J[s].h0, hl); p += hl;
+        memcpy(p, J[s].ms, ml); p += ml;
+        memcpy(p, J[s].l0, ll); p += ll;
+        hsum += hl; msum += ml; lsum += ll;
+    }
+    if (st) {
+        st->side_bytes = HDR_BYTES + vb + (uint64_t)(ntiles + 7) / 8 + 3 + tl + 12 * (uint64_t)S;
+        st->header_bytes = hsum; st->width_bytes = msum; st->payload_bytes = lsum;
+    }
+    if (B) { c->ref = own_ref; c->gpr = own_gpr; }
+    if (!B && c->hlog) {
+        /* insert policy (encoder's choice, flag bit 6 = skip the store update): inserting costs the decoder
+           ~1 us per changed tile, so stop feeding the store when under 1% of recently inserted tiles came back
+           as HIST hits (decayed over ~32 frames); still insert every 16th frame so new repetition is found */
+        c->hy_hit = c->hy_hit * (31.0 / 32) + hhits;
+        const int ins = key || c->frame_no < 32 || c->hy_hit >= 0.01 * c->hy_ins || !(c->frame_no & 15);
+        if (ins) { hist_update(c, c->cur, c->skipb, NULL); c->hy_ins = c->hy_ins * (31.0 / 32) + (ntiles - nskip); }
+        else { out[3] |= 0x40; c->hy_ins *= 31.0 / 32; }
+    }
+    if (!B) {
+        { uint32_t *t2 = c->gpr; c->gpr = c->gpc; c->gpc = t2; }
+        c->gpr_ok = gp_ok;
+        /* cur's spectrum (computed this frame) is ref's next frame */
+        if (c->pcn && !key && c->cfg.global_range > 0 && !c->cfg.no_pcorr) {
+            float *t0 = c->pcrre, *t1 = c->pcrim; c->pcrre = c->pccre; c->pcrim = c->pccim; c->pccre = t0; c->pccim = t1;
+            c->pc_ok = c->pc_fresh;
+        } else c->pc_ok = 0;
+#ifdef LP_MRPROBE
+        mr_push(c);
+#endif
+        pan_swap(c, key, -1);
+    }
+    put32(out + 16, frame_crc(out, (size_t)(p - out)));
+    return (size_t)(p - out);
+}
+size_t lp_encode(lp_ctx *c, const uint8_t *rgb, uint8_t *out, lp_stats *st) { return enc_frame(c, rgb, NULL, out, st, NULL, 0); }
+
+/* reconstruct tile row ty (headers validated and vectors resolved by the header pass); ys = first pixel row
+   of the slice: intra prediction treats rows above it as unavailable */
+static void recon_row(lp_ctx *c, int ty, int ys, const uint8_t *skipmap, const uint8_t (*hdr)[3]) {
+    const size_t stride = c->stride;
+    uint8_t blk[T * TROW];
+    int ri = c->rowpay[ty];
+    for (int tx = 0; tx < c->tx; tx++) {
+        const int t = ty * c->tx + tx, x0 = tx * T, y0 = ty * T;
+        if (skipmap[t >> 3] >> (t & 7) & 1) {
+            if (!(c->cpyp[t >> 3] >> (t & 7) & 1)) continue; /* cur already holds this tile */
+            for (int y = 0; y < T; y++) { size_t o = (size_t)(y0 + y) * stride + (size_t)x0 * 3; memcpy(c->cur + o, c->ref + o, TROW); }
+            continue;
+        }
+        const int kind = (hdr[t][0] >> 4) & 7, cc = hdr[t][0] >> 7, arg = hdr[t][0] & 15;
+        if (kind == LP_K_CODED) {
+            const int op = arg >> 2;
+            uint8_t (*res)[TP] = c->fres[ri++];
+            for (int y = 0; y < T; y++) {
+                const int Y = y0 + y;
+                for (int x = 0; x < T; x++) {
+                    const int X = x0 + x, i = y * T + x;
+                    const size_t o = (size_t)Y * stride + (size_t)X * 3;
+                    if (op == LP_OP_TXOR) {
+                        for (int ch = 0; ch < 3; ch++) c->cur[o + ch] = (uint8_t)(c->ref[o + ch] ^ res[ch][i]);
+                        continue;
+                    }
+                    uint8_t ev[3] = {unzz(res[0][i]), unzz(res[1][i]), unzz(res[2][i])};
+                    if (cc) { ev[0] = (uint8_t)(ev[0] + ev[1]); ev[2] = (uint8_t)(ev[2] + ev[1]); }
+                    for (int ch = 0; ch < 3; ch++) {
+                        const size_t q = o + ch;
+                        int pr;
+                        if (op == LP_OP_TSUB) pr = c->ref[q];
+                        else if (op == LP_OP_LEFT) pr = X ? c->cur[q - 3] : 0;
+                        else {
+                            int a = X ? c->cur[q - 3] : 0, b = Y > ys ? c->cur[q - stride] : 0;
+                            int cn = (X && Y > ys) ? c->cur[q - stride - 3] : 0;
+                            int mx = a > b ? a : b, mn = a < b ? a : b;
+                            pr = cn >= mx ? mn : (cn <= mn ? mx : a + b - cn);
+                        }
+                        c->cur[q] = (uint8_t)(pr + ev[ch]);
+                    }
+                }
+            }
+            continue;
+        }
+        if (kind == LP_K_HIST) {
+            const uint8_t *hp = c->hpix + (size_t)c->hidx[t] * T * TROW;
+            for (int y = 0; y < T; y++) memcpy(c->cur + (size_t)(y0 + y) * stride + (size_t)x0 * 3, hp + y * TROW, TROW);
+            continue;
+        }
+        if (c->mref[t]) tl_mref = c->pan[c->mref[t] - 2];
+        if (c->mfr[t]) fetch_sub(c, x0 + c->mvx[t], y0 + c->mvy[t], c->mfr[t], blk);
+        else fetch(c, x0 + c->mvx[t], y0 + c->mvy[t], blk);
+        tl_mref = NULL;
+        if (kind == LP_K_COPY || kind == LP_K_COPYMV) {
+            for (int y = 0; y < T; y++) memcpy(c->cur + (size_t)(y0 + y) * stride + (size_t)x0 * 3, blk + y * TROW, TROW);
+            continue;
+        }
+        uint8_t (*res)[TP] = c->fres[ri++];
+        for (int y = 0; y < T; y++) {
+            uint8_t *d = c->cur + (size_t)(y0 + y) * stride + (size_t)x0 * 3;
+            const uint8_t *b = blk + y * TROW;
+            for (int x = 0; x < T; x++) {
+                const int i = y * T + x;
+                uint8_t ev[3] = {unzz(res[0][i]), unzz(res[1][i]), unzz(res[2][i])};
+                if (cc) { ev[0] = (uint8_t)(ev[0] + ev[1]); ev[2] = (uint8_t)(ev[2] + ev[1]); }
+                for (int ch = 0; ch < 3; ch++) d[x * 3 + ch] = (uint8_t)(b[x * 3 + ch] + ev[ch]);
+            }
+        }
+    }
+}
+/* ---------------- slices (decoder) ----------------
+   Frame layout after the skip map: u16 table-section bytes, u8 S, table section, S x (u32 H, u32 M, u32 L
+   bytes), then per slice its H, M, L streams. Slice s = tile rows ty*s/S .. ty*(s+1)/S - 1. Slices share
+   only the frame tables and the reference frame: each one parses its headers, entropy-decodes and
+   reconstructs its rows independently (thread pool). */
+typedef struct slice_job_s {
+    lp_ctx *c; const uint8_t *hp, *mp, *lp; size_t hl, ml, ll; int r0, r1, key; const int *g;
+    const uint8_t *skipmap; uint8_t *rgb; int ok;
+} slice_job;
+/* parse and validate the headers of tile row ty, resolve vectors; returns payload tiles or -1 */
+static int parse_row(lp_ctx *c, hr_t *hr, int ty, int r0, int key, const int *g, const uint8_t *skipmap) {
+    uint8_t (*hdr)[3] = (uint8_t (*)[3])c->hbuf;
+    int np = 0, sticky = 0;
+    for (int tx = 0; tx < c->tx; tx++) {
+        const int t = ty * c->tx + tx;
+        c->mvx[t] = c->mvy[t] = 0; c->mfr[t] = 0; c->mref[t] = 0;
+        if (skipmap[t >> 3] >> (t & 7) & 1) { if (key) return -1; continue; }
+        const uint8_t *e = hr_next(hr);
+        if (!e) return -1;
+        const int pend = hr->pfx != 0;
+        if (pend) { sticky = hr->pfx == 1 ? 0 : hr->pfx; hr->pfx = 0; if (sticky > c->pan_n + 1) return -1; }
+        memcpy(hdr[t], e, 3);
+        int kind = (e[0] >> 4) & 7;
+        const int cc = e[0] >> 7, arg = e[0] & 15, bic = kind == LP_K_MCRESMV2;
+        if (bic) { if (!arg) return -1; kind = LP_K_MCRESMV; hdr[t][0] = (uint8_t)((e[0] & 0x8F) | LP_K_MCRESMV << 4); }
+        if ((kind > LP_K_MCRESMV && kind != LP_K_HIST) || (key && kind != LP_K_CODED)) return -1;
+        if (cc && kind != LP_K_CODED && kind != LP_K_MCRES && kind != LP_K_MCRESMV) return -1;
+        np += kind == LP_K_CODED || kind == LP_K_MCRES || kind == LP_K_MCRESMV;
+        if (kind == LP_K_CODED) {
+            const int op = arg >> 2;
+            if ((key && op >= LP_OP_TSUB) || (cc && op == LP_OP_TXOR) || (arg & 3)) return -1;
+        } else if (kind == LP_K_COPY || kind == LP_K_MCRES) {
+            int cx[4], cy[4];
+            const int i = kind == LP_K_COPY ? arg : arg >> 2;
+            if (i > 3 || (kind == LP_K_MCRES && (arg & 3))) return -1;
+            candidates(c, tx, ty, r0, g, cx, cy);
+            c->mvx[t] = (int16_t)cx[i]; c->mvy[t] = (int16_t)cy[i];
+        } else if (kind == LP_K_HIST) {
+            const uint32_t idx = (uint32_t)arg << 16 | (uint32_t)e[1] << 8 | e[2];
+            if (!c->hlog || idx >= c->hcap || !c->hkeys[idx]) return -1;
+            c->hidx[t] = idx;
+        } else {
+            if (arg && kind != LP_K_MCRESMV) return -1; /* MCRESMV: arg = quarter-pel fraction */
+            c->mvx[t] = (int8_t)e[1]; c->mvy[t] = (int8_t)e[2]; c->mfr[t] = (uint8_t)(arg | bic << 4);
+            c->mref[t] = (uint8_t)sticky;
+        }
+        if (pend && kind != LP_K_COPYMV && kind != LP_K_MCRESMV) return -1;
+    }
+    return np;
+}
+#ifndef LP_PANPF
+#define LP_PANPF 1 /* decoder: prefetch panel source blocks after parsing a row */
+#endif
+/* decoder: prefetch the panel source blocks of tile row ty (older frames are mostly out of cache) */
+static void pan_prefetch(const lp_ctx *c, int ty) {
+    for (int tx = 0; tx < c->tx; tx++) {
+        const int t = ty * c->tx + tx;
+        if (!c->mref[t]) continue;
+        const uint8_t *f = c->pan[c->mref[t] - 2];
+        const int X = clampi(tx * T + c->mvx[t] - 1, 0, c->pw - 1), n = c->mfr[t] ? T + 3 : T;
+        for (int y = 0; y < n; y++) {
+            const uint8_t *row = f + (size_t)clampi(ty * T + c->mvy[t] + y - (c->mfr[t] ? 1 : 0), 0, c->ph - 1) * c->stride + (size_t)X * 3;
+            __builtin_prefetch(row); __builtin_prefetch(row + 63);
+        }
+    }
+}
+static void slice_decode(void *arg, int s) {
+    slice_job *j = &((slice_job *)arg)[s];
+    lp_ctx *c = j->c;
+    uint32_t (*cnt)[NS] = c->wcnt[s];
+    memset(c->wcnt[s], 0, sizeof c->wcnt[s]);
+    hr_t hr = {j->hp, j->hp + j->hl, {0, 0, 0}, 0, 0, 0};
+    rd_t md;
+    br_t lr = {j->lp, j->lp + j->ll, 0, 0, 0};
+    j->ok = rd_init(&md, j->mp, j->mp + j->ml);
+    int base = j->r0 * c->tx; /* payload residuals of the slice are stored from its first tile index on */
+    for (int r = j->r0; r < j->r1 && j->ok; r++) {
+        const int np = parse_row(c, &hr, r, j->r0, j->key, j->g, j->skipmap);
+        if (np < 0) { j->ok = 0; break; }
+        if (LP_PANPF && c->pan_n) pan_prefetch(c, r); /* panel blocks arrive while the row's residuals are entropy-decoded */
+        c->rowpay[r] = base;
+        for (int g0 = 0; g0 < np && j->ok; g0 += KT) {
+            const int kk = np - g0 < KT ? np - g0 : KT;
+            j->ok = decode_group(c, cnt, &md, c->fres + base + g0, kk) && lsb_pass(&lr, c->fres + base + g0, kk);
+        }
+        if (!j->ok) break;
+        base += np;
+        recon_row(c, r, j->r0 * T, j->skipmap, (const uint8_t (*)[3])c->hbuf);
+        const int y1 = (r + 1) * T < c->h ? (r + 1) * T : c->h;
+        if (c->dmg_out && !j->key) {
+            for (int tx = 0; tx < c->tx; tx++) {
+                const int t = r * c->tx + tx;
+                if (j->skipmap[t >> 3] >> (t & 7) & 1) continue;
+                const int x0 = tx * T, wd = (x0 + T <= c->w ? T : c->w - x0) * 3;
+                for (int y = r * T; y < y1; y++) {
+                    uint8_t *d = j->rgb + ((size_t)y * c->w + (size_t)x0) * 3;
+                    memcpy(d, c->cur + (size_t)y * c->stride + (size_t)x0 * 3, (size_t)wd);
+                    if (c->vmask) vmap_apply((const uint8_t (*)[256])c->vinv, c->vmask, d, (size_t)wd / 3);
+                }
+            }
+        } else
+            for (int y = r * T; y < y1; y++) {
+                uint8_t *d = j->rgb + (size_t)y * c->w * 3;
+                memcpy(d, c->cur + (size_t)y * c->stride, (size_t)c->w * 3);
+                if (c->vmask) vmap_apply((const uint8_t (*)[256])c->vinv, c->vmask, d, (size_t)c->w);
+            }
+    }
+}
+
+/* batch decoder, one slice: headers + entropy of all its rows (no reconstruction) */
+static int slice_entropy(slice_job *j, int s) {
+    lp_ctx *c = j->c;
+    uint32_t (*cnt)[NS] = c->wcnt[s];
+    memset(c->wcnt[s], 0, sizeof c->wcnt[s]);
+    hr_t hr = {j->hp, j->hp + j->hl, {0, 0, 0}, 0, 0, 0};
+    rd_t md;
+    br_t lr = {j->lp, j->lp + j->ll, 0, 0, 0};
+    if (!rd_init(&md, j->mp, j->mp + j->ml)) return 0;
+    int base = j->r0 * c->tx;
+    for (int r = j->r0; r < j->r1; r++) {
+        const int np = parse_row(c, &hr, r, j->r0, j->key, j->g, j->skipmap);
+        if (np < 0) return 0;
+        c->rowpay[r] = base;
+        for (int g0 = 0; g0 < np; g0 += KT) {
+            const int kk = np - g0 < KT ? np - g0 : KT;
+            if (!decode_group(c, cnt, &md, c->fres + base + g0, kk) || !lsb_pass(&lr, c->fres + base + g0, kk)) return 0;
+        }
+        base += np;
+    }
+    return 1;
+}
+/* which skipped tiles of frame idx need a copy into a buffer holding frame 'holds'; then record its changes */
+static void damage_frame(const lp_ctx *c, int64_t *lastchg, const uint8_t *skipmap, int64_t idx, int64_t holds, uint8_t *cpy) {
+    const int nt = c->tx * c->ty;
+    memset(cpy, 0, (size_t)nt / 8 + 1);
+    for (int t = 0; t < nt; t++) {
+        if (skipmap[t >> 3] >> (t & 7) & 1) { if (holds < 0 || lastchg[t] > holds) cpy[t >> 3] |= (uint8_t)(1u << (t & 7)); }
+        else lastchg[t] = idx;
+    }
+}
+/* last row of the reference that tile row ty reads (vectors are resolved by parse_row) */
+static int ref_need(const lp_ctx *c, int ty) {
+    int m = ty;
+    for (int tx = 0; tx < c->tx; tx++) {
+        const int y = clampi(ty * T + c->mvy[ty * c->tx + tx] + T - 1 + ((c->mfr[ty * c->tx + tx] & 12) ? QF_DN : 0), 0, c->ph - 1) / T;
+        if (y > m) m = y;
+    }
+    return m;
+}
+
+static size_t dec_frame(lp_ctx *c, const uint8_t *in, size_t in_len, uint8_t *rgb, lp_batch *B, int bi) {
+    const int ntiles = c->tx * c->ty;
+    if (in_len < HDR_BYTES || in[0] != MAGIC0 || in[1] != MAGIC1 || in[2] != VERSION) return 0;
+    if (!B && !frame_crc_ok(in, in_len)) return 0; /* batch: checked by the header scan */
+    int key = in[3] & 1, w = in[4] | in[5] << 8, h = in[6] | in[7] << 8, hl = (in[3] >> 1) & 31;
+    if (w != c->w || h != c->h || (!key && !c->have_ref && !B)) return 0;
+    if ((in[3] & 0x80) && B) return 0;
+    if (hl != c->hlog && (!key || !hist_alloc(c, hl))) return 0;
+    if (key) hist_reset(c);
+    int g[4];
+    for (int i = 0; i < 4; i++) g[i] = get16s(in + 8 + 2 * i);
+    if (key) { /* panel size for frames up to the next keyframe */
+        const int P = g[0]; g[0] = 0;
+        if (P < 0 || P > PAN_MAX || (P && B) || (P && !pan_alloc(c, P))) return 0;
+        c->pan_P = P; c->pan_n = 0;
+    }
+    const uint8_t *p = in + HDR_BYTES, *end = in + in_len;
+    if (key && !B) { /* value map: replaced on every keyframe (absent = none) */
+        int vm = 0;
+        if (in[3] & 0x80) {
+            if (end - p < 1 || !(vm = p[0]) || vm > 7) return 0;
+            p++;
+            for (int ch = 0; ch < 3; ch++) if (vm >> ch & 1) {
+                if (end - p < 32) return 0;
+                memcpy(c->vbits[ch], p, 32); p += 32; vmap_build(c, ch);
+            }
+        }
+        c->vmask = (uint8_t)vm;
+    } else if (in[3] & 0x80) { /* maps changed mid-stream: kept mask (a subset) | extended << 3, new bitmaps */
+        if (end - p < 1) return 0;
+        const int nm = p[0] & 7, ext = p[0] >> 3, drop = c->vmask & ~nm;
+        if ((nm & ~c->vmask) || ext > 7 || (ext & ~nm) || !(drop | ext)) return 0;
+        p++;
+        uint8_t nb[3][32];
+        for (int ch = 0; ch < 3; ch++) if (ext >> ch & 1) {
+            if (end - p < 32) return 0;
+            int k = 0;
+            for (int b = 0; b < 32; b++) { nb[ch][b] = p[b]; k += __builtin_popcount(p[b]); if (c->vbits[ch][b] & ~p[b]) return 0; }
+            if (k > 256) return 0;
+            p += 32;
+        }
+        vmap_change(c, drop, ext, (const uint8_t (*)[32])nb);
+    }
+    const uint8_t *skipmap = p;
+    if ((size_t)(end - p) < (size_t)(ntiles + 7) / 8 + 3) return 0;
+    p += (ntiles + 7) / 8;
+    const size_t tl = (size_t)(p[0] | p[1] << 8);
+    const int S = p[2];
+    p += 3;
+    if (S < 1 || S > MAXS || S > c->ty || (size_t)(end - p) < tl || (size_t)(end - p) - tl < (size_t)S * 12) return 0;
+    if (B) chain_step(B, bi, c, 0);
+    else model_frame_start(c, key, 0);
+    br_t tr = {p, p + tl, 0, 0, 0};
+    if (!read_tables(c, &tr)) return 0;
+    p += tl;
+    slice_job *jobs = c->djobs;
+    const uint8_t *q = p + (size_t)S * 12;
+    for (int s = 0; s < S; s++, p += 12) {
+        const size_t hl = get32(p), ml = get32(p + 4), ll = get32(p + 8);
+        if ((size_t)(end - q) < hl || (size_t)(end - q) - hl < ml || (size_t)(end - q) - hl - ml < ll) return 0;
+        jobs[s] = (slice_job){c, q, q + hl, q + hl + ml, hl, ml, ll, slice_row(c->ty, s, S), slice_row(c->ty, s + 1, S), key, g, skipmap, rgb, 0};
+        q += hl + ml + ll;
+    }
+    if (B) { /* batch: entropy of all slices and publish the counts; reconstruction is scheduled separately */
+        int ok = 1;
+        for (int s = 0; s < S && ok; s++) ok = slice_entropy(&jobs[s], s);
+        memset(c->fc, 0, sizeof c->fc);
+        for (int s = 0; s < S && ok; s++)
+            for (int y = 0; y < NCTX; y++) for (int k = 0; k < NS; k++) c->fc[y][k] += c->wcnt[s][y][k];
+        chain_put(B, bi, (const uint32_t (*)[NS])c->fc);
+        if (!ok) return 0;
+        for (int r = 0; r < c->ty; r++) c->rneed[r] = ref_need(c, r) + 1;
+        B->skm[bi] = skipmap; B->fS[bi] = S;
+        return (size_t)(q - in);
+    }
+    { /* damage: cur holds frame cur_holds; lastchg is updated for this frame (undone below on failure: holds = -1) */
+        damage_frame(c, c->lastchg, skipmap, (int64_t)c->fpos, c->cur_holds, c->cpy);
+        c->cpyp = c->cpy; c->cur_holds = -1;
+    }
+    pool_run(c->pool, slice_decode, jobs, S);
+    int ok = 1;
+    for (int s = 0; s < S; s++) ok &= jobs[s].ok;
+    if (!ok) return 0;
+    memset(c->fc, 0, sizeof c->fc);
+    for (int s = 0; s < S; s++)
+        for (int y = 0; y < NCTX; y++) for (int k = 0; k < NS; k++) c->fc[y][k] += c->wcnt[s][y][k];
+    const int64_t idx = (int64_t)c->fpos;
+    model_frame_end(c, (const uint32_t (*)[NS])c->fc);
+    if (!(in[3] & 0x40)) hist_update(c, c->cur, NULL, skipmap);
+    pan_swap(c, key, idx);
+    return (size_t)(q - in);
+}
+size_t lp_decode(lp_ctx *c, const uint8_t *in, size_t in_len, uint8_t *rgb) { c->dmg_out = c->dmg_ok = 0; return dec_frame(c, in, in_len, rgb, NULL, 0); }
+size_t lp_decode_damage(lp_ctx *c, const uint8_t *in, size_t in_len, uint8_t *rgb) {
+    /* the buffer holds the previous output only after a successful lp_decode_damage into it */
+    c->dmg_out = c->dmg_ok;
+    const size_t r = dec_frame(c, in, in_len, rgb, NULL, 0);
+    c->dmg_ok = r != 0; c->dmg_out = 0;
+    return r;
+}
+
+/* ---------------- batch API ---------------- */
+static int slots_ready(lp_ctx *c, int F) {
+    if (c->nslot >= F) return 1;
+    lp_ctx **sl = (lp_ctx **)realloc(c->slot, (size_t)F * sizeof *sl);
+    if (!sl) return 0;
+    c->slot = sl;
+    lp_config sc = c->cfg;
+    sc.threads = 1;
+    while (c->nslot < F) {
+        lp_ctx *x = lp_create_cfg(c->w, c->h, &sc);
+        if (!x) return 0;
+        c->slot[c->nslot++] = x;
+    }
+    return 1;
+}
+/* slots: threads + 4. Run-ahead: fast threads keep claiming frames while a slow one is in flight (measured:
+   +0 -> +4 slots = decode +25..70%, +8 no better; ~18 MiB per slot at 1080p) */
+static int batch_frames(const lp_ctx *c) { return c->pool && c->cfg.threads > 1 && !c->hlog && !c->cfg.hist && !c->vmask && !c->pan_P ? c->cfg.threads + 4 : 1; }
+static void batch_free(lp_batch *B) {
+    free(B->key); free(B->klast); free(B->cnts); free(B->scnt); free(B->cready); free(B->rows); free(B->fail); free(B->done); free(B->loaded);
+    free(B->skm); free(B->fS); free(B->estate); free(B->rbusy); free(B->ownref); free(B->cpyrows); free(B);
+}
+static lp_batch *batch_new(lp_ctx *c, int n) {
+    lp_batch *B = (lp_batch *)calloc(1, sizeof *B);
+    if (!B) return NULL;
+    B->par = c; B->n = n; B->F = batch_frames(c); B->a0 = c->fpos;
+    B->key = (uint8_t *)calloc((size_t)n, 1);
+    B->klast = (int *)calloc((size_t)n, sizeof(int));
+    B->cnts = malloc((size_t)n * sizeof *B->cnts); B->scnt = malloc((size_t)n * sizeof *B->scnt);
+    B->cready = (int *)calloc((size_t)n, sizeof(int)); B->rows = (int *)calloc((size_t)n, sizeof(int));
+    B->fail = (int *)calloc((size_t)n, sizeof(int)); B->done = (int *)calloc((size_t)n, sizeof(int));
+    B->loaded = (int *)calloc((size_t)n, sizeof(int));
+    B->skm = (const uint8_t **)calloc((size_t)n, sizeof *B->skm); B->fS = (int *)calloc((size_t)n, sizeof(int));
+    B->estate = (int *)calloc((size_t)n, sizeof(int)); B->rbusy = (int *)calloc((size_t)n, sizeof(int));
+    B->ownref = (uint8_t **)calloc((size_t)B->F, sizeof *B->ownref);
+    memcpy(B->ipend, c->pend, sizeof B->ipend);
+    memcpy(B->mcnt, c->cnt, sizeof B->mcnt);
+    B->pos = -1; B->pos_end = 1;
+#ifdef LP_THREADS
+    pthread_mutex_init(&B->mu, NULL); pthread_cond_init(&B->cv, NULL);
+#endif
+    if (!B->key || !B->klast || !B->cnts || !B->scnt || !B->cready || !B->rows || !B->fail || !B->done || !B->loaded || !B->skm || !B->fS ||
+        !B->estate || !B->rbusy || !B->ownref || !slots_ready(c, B->F)) {
+        batch_free(B);
+        return NULL;
+    }
+    return B;
+}
+static void batch_keys(lp_batch *B) {
+    for (int i = 0, k = -1; i < B->n; i++) { if (B->key[i]) k = i; B->klast[i] = k; }
+}
+/* parent state = as if the batch had been coded by the serial calls */
+static void batch_end(lp_batch *B) {
+    lp_ctx *c = B->par;
+    const int n = B->n;
+    B_LOCK(B);
+    while (B->adv) B_WAIT(B);
+    chain_add_end(B, n - 1, B->mcnt); /* pos == n - 1: every frame stepped */
+    B_UNLOCK(B);
+    memcpy(c->cnt, B->mcnt, sizeof c->cnt);
+    for (int f = n - LP_DELAY; f < n; f++) {
+        uint32_t (*q)[NS] = c->pend[(B->a0 + (uint64_t)(f + LP_DELAY)) % LP_DELAY];
+        if (B->klast[n - 1] >= 0 && f < B->klast[n - 1]) memset(q, 0, sizeof c->pend[0]);
+        else if (f >= 0) memcpy(q, B->cnts[f], sizeof c->pend[0]);
+    }
+    c->fpos = B->a0 + (uint64_t)n;
+    c->have_ref = 1;
+#ifdef LP_THREADS
+    pthread_mutex_destroy(&B->mu); pthread_cond_destroy(&B->cv);
+#endif
+    batch_free(B);
+}
+/* a slot is reused by frame i only once frame i - F has finished with it (jobs are claimed in order, but a
+   fast thread can claim i while a slow one still runs i - F) */
+static void slot_acquire(lp_batch *B, int i) { /* encoder: frame i-F+1 also reads the slot (its reference) */
+    if (i < B->F) return;
+    B_LOCK(B);
+    while (!B->done[i - B->F] || !B->done[i - B->F + 1]) B_WAIT(B);
+    B_UNLOCK(B);
+}
+static void slot_release(lp_batch *B, int i) { B_LOCK(B); B->done[i] = 1; B_BCAST(B); B_UNLOCK(B); }
+static void enc_batch_job(void *arg, int i) {
+    lp_batch *B = (lp_batch *)arg;
+    lp_ctx *c = B->par->slot[i % B->F], *p = B->par;
+    const int k = i ? B->klast[i - 1] : -1;
+    slot_acquire(B, i);
+    c->frame_no = k >= 0 ? i - k : p->frame_no + i;
+    B->len[i] = enc_frame(c, B->rgb[i], i ? B->rgb[i - 1] : NULL, B->out[i], B->st ? &B->st[i] : NULL, B, i);
+    slot_release(B, i);
+}
+size_t lp_encode_frames(lp_ctx *c, const uint8_t *const *rgb, int n, uint8_t *const *out, size_t *len, lp_stats *st) {
+    size_t total = 0;
+    if (n <= 0) return 0;
+    if (c->cfg.vmap >= 0 && !c->have_ref && batch_frames(c) > 1) { /* keyframe: the value-map decision is serial */
+        total += len[0] = lp_encode(c, rgb[0], out[0], st ? &st[0] : NULL);
+        if (n == 1) return total;
+        return total + lp_encode_frames(c, rgb + 1, n - 1, out + 1, len + 1, st ? st + 1 : NULL);
+    }
+    lp_batch *B = batch_frames(c) > 1 && !c->enc_P ? batch_new(c, n) : NULL;
+    if (!B) { /* one frame at a time (history store, value map or panel on) */
+        for (int i = 0; i < n; i++) total += len[i] = lp_encode(c, rgb[i], out[i], st ? &st[i] : NULL);
+        return total;
+    }
+    B->rgb = rgb; B->out = out; B->len = len; B->st = st;
+    B->key[0] = (uint8_t)!c->have_ref;
+    batch_keys(B);
+    { /* decision costs of the batch's first frames: the model serial coding would start frame 0 with */
+        lp_ctx *x = c->slot[0];
+        if (B->key[0]) model_prior(x);
+        else for (int q = 0; q < NCTX; q++) for (int y = 0; y < NS; y++) x->cnt[q][y] = (c->cnt[q][y] + 1) >> 1;
+        model_renorm(x, 1);
+    }
+    for (int f = 0; f < B->F; f++) { /* slots start from the parent's decision state */
+        lp_ctx *x = c->slot[f];
+        if (f) memcpy(x->cost, c->slot[0]->cost, sizeof x->cost);
+        x->dom_x = c->dom_x; x->dom_y = c->dom_y; x->cc_prev_pct = c->cc_prev_pct;
+        memcpy(x->pkind, c->pkind, (size_t)c->tx * c->ty);
+    }
+    pool_run(c->pool, enc_batch_job, B, n);
+    lp_ctx *last = c->slot[(n - 1) % B->F];
+    load_padded(c, rgb[n - 1]);
+    { uint8_t *t = c->ref; c->ref = c->cur; c->cur = t; }
+    c->gpr_ok = 0; c->pc_ok = 0; /* the parent's carried spectra are stale after a batch */
+    c->dom_x = last->dom_x; c->dom_y = last->dom_y; c->cc_prev_pct = last->cc_prev_pct;
+    memcpy(c->pkind, last->pkind, (size_t)c->tx * c->ty);
+    c->frame_no = B->klast[n - 1] >= 0 ? n - B->klast[n - 1] : c->frame_no + n;
+    batch_end(B);
+    for (int i = 0; i < n; i++) total += len[i];
+    return total;
+}
+/* reconstruct rows r0..r1-1 of frame i (its E task is done, the reference rows they read are ready) */
+static void dec_recon(lp_batch *B, int i, int r0, int r1) {
+    lp_ctx *c = B->par->slot[i % B->F];
+    const int S = B->fS[i];
+    for (int r = r0; r < r1; r++) {
+        recon_row(c, r, slice_row(c->ty, slice_of(c->ty, r, S), S) * T, B->skm[i], (const uint8_t (*)[3])c->hbuf);
+        const int y1 = (r + 1) * T < c->h ? (r + 1) * T : c->h;
+        for (int y = r * T; y < y1; y++) memcpy(B->rgbo[i] + (size_t)y * c->w * 3, c->cur + (size_t)y * c->stride, (size_t)c->w * 3);
+    }
+}
+static void dec_entropy_task(lp_batch *B, int i) {
+    lp_ctx *c = B->par->slot[i % B->F];
+    c->ref = B->key[i] ? B->ownref[i % B->F] : i ? B->par->slot[(i - 1) % B->F]->cur : B->par->ref;
+    c->have_ref = !B->key[i];
+    c->cpyp = B->cpyrows + (size_t)i * B->cpyb;
+    if (dec_frame(c, B->in[i], B->inlen[i], B->rgbo[i], B, i) != B->inlen[i]) { /* as lp_decode: all bytes consumed */
+        B_LOCK(B);
+        const int stepped = B->pos >= i, put = B->cready[i];
+        B->fail[i] = 1;
+        B_UNLOCK(B);
+        if (!stepped) chain_step(B, i, c, 0);
+        if (!put) { memset(c->fc, 0, sizeof c->fc); chain_put(B, i, (const uint32_t (*)[NS])c->fc); }
+    }
+}
+#define RCHUNK 4 /* tile rows per reconstruction task */
+/* worker: take the oldest reconstruction chunk whose reference rows are done, else the next entropy task;
+   no task ever blocks inside (dependencies are checked when it is taken) */
+static void dec_worker(void *arg, int w) {
+    lp_batch *B = (lp_batch *)arg;
+    const int ty = B->par->ty, m = B->n, F = B->F;
+    (void)w;
+    B_LOCK(B);
+    while (B->ndone < m) {
+        int task = 0, fi = -1, ra = 0, rb = 0;
+        for (int i = B->rlo; i < B->next_e && !task; i++) {
+            if (B->estate[i] != 2 || B->rbusy[i] || B->rows[i] >= ty) continue;
+            const lp_ctx *c = B->par->slot[i % F];
+            const int indep = B->key[i] || i == 0, have = indep ? ty : B->rows[i - 1];
+            int e = B->rows[i];
+            while (e < ty && e - B->rows[i] < RCHUNK && (indep || c->rneed[e] <= have)) e++;
+            if (e > B->rows[i]) { task = 2; fi = i; ra = B->rows[i]; rb = e; }
+        }
+        if (!task && B->next_e < m) {
+            const int j = B->next_e;
+            const int slot_free = j < F || (B->rows[j - F] >= ty && B->rows[j - F + 1] >= ty);
+            const int chain_ok = B->pos >= j || j - 1 - LP_DELAY < B->cprefix; /* chain_step(j) will not wait */
+            if (slot_free && chain_ok) { task = 1; fi = j; B->next_e++; B->estate[j] = 1; }
+        }
+        if (!task) { B_WAIT(B); continue; }
+        if (task == 2) B->rbusy[fi] = 1;
+        B_UNLOCK(B);
+        if (task == 1) dec_entropy_task(B, fi);
+        else dec_recon(B, fi, ra, rb);
+        B_LOCK(B);
+        if (task == 1) {
+            B->estate[fi] = 2;
+            if (B->fail[fi]) { B->rows[fi] = ty; B->ndone++; }
+        } else {
+            B->rows[fi] = rb; B->rbusy[fi] = 0;
+            if (rb == ty) B->ndone++;
+        }
+        while (B->rlo < m && B->rows[B->rlo] >= ty) B->rlo++;
+        B_BCAST(B);
+    }
+    B_BCAST(B);
+    B_UNLOCK(B);
+}
+int lp_decode_frames(lp_ctx *c, const uint8_t *const *in, const size_t *len, int n, uint8_t *const *rgb) {
+    c->dmg_ok = 0;
+    int m = 0; /* frames with a valid header, in order */
+    for (; m < n; m++) {
+        const uint8_t *h = in[m];
+        if (len[m] < HDR_BYTES || h[0] != MAGIC0 || h[1] != MAGIC1 || h[2] != VERSION) break;
+        if ((h[4] | h[5] << 8) != c->w || (h[6] | h[7] << 8) != c->h) break;
+        if (!(h[3] & 1) && !m && !c->have_ref) break;
+        if (len[m] < HDR_BYTES + (size_t)(c->tx * c->ty + 7) / 8 + 3) break;
+        if (!frame_crc_ok(h, len[m])) break;
+    }
+    int hist_on = c->hlog;
+    for (int i = 0; i < m; i++) hist_on |= ((in[i][3] >> 1) & 31) | (in[i][3] & 0x80) | ((in[i][3] & 1) && (in[i][8] | in[i][9]));
+    if (!m) return 0;
+    lp_batch *B = batch_frames(c) > 1 && m > 1 && !hist_on ? batch_new(c, m) : NULL;
+    if (!B) {
+        for (int i = 0; i < m; i++) if (lp_decode(c, in[i], len[i], rgb[i]) != len[i]) return i;
+        return m;
+    }
+    B->in = in; B->inlen = len; B->rgbo = rgb;
+    for (int i = 0; i < m; i++) B->key[i] = in[i][3] & 1;
+    batch_keys(B);
+    for (int f = 0; f < B->F; f++) B->ownref[f] = c->slot[f]->ref;
+    B->cpyb = (size_t)(c->tx * c->ty) / 8 + 1;
+    B->cpyrows = (uint8_t *)malloc((size_t)m * B->cpyb);
+    if (!B->cpyrows) { batch_free(B); return 0; } /* parent state untouched */
+    for (int i = 0; i < m; i++) { /* frame i lands in slot i % F, which holds frame i - F (or its last one) */
+        const int64_t holds = i >= B->F ? (int64_t)(B->a0 + (uint64_t)(i - B->F)) : c->slot[i]->cur_holds;
+        damage_frame(c, c->lastchg, in[i] + HDR_BYTES, (int64_t)(B->a0 + (uint64_t)i), holds, B->cpyrows + (size_t)i * B->cpyb);
+    }
+    pool_run(c->pool, dec_worker, B, c->cfg.threads);
+    for (int f = 0; f < B->F; f++) c->slot[f]->ref = B->ownref[f];
+    for (int i = m - B->F < 0 ? 0 : m - B->F; i < m; i++) /* what each slot holds now */
+        c->slot[i % B->F]->cur_holds = B->fail[i] ? -1 : (int64_t)(B->a0 + (uint64_t)i);
+    int ok = 0;
+    while (ok < m && !B->fail[ok]) ok++;
+    memcpy(c->ref, c->slot[(m - 1) % B->F]->cur, c->stride * (size_t)c->ph);
+    c->ref_holds = (int64_t)(B->a0 + (uint64_t)m - 1);
+    batch_end(B);
+    return ok;
+}
+
+static int slices_alloc(lp_ctx *c) {
+    c->es = (enc_slice *)calloc(MAXS, sizeof *c->es);
+    c->ejobs = (enc_job *)calloc(MAXS, sizeof *c->ejobs);
+    c->djobs = (slice_job *)calloc(MAXS, sizeof *c->djobs);
+    if (!c->es || !c->ejobs || !c->djobs) return 0;
+    for (int s = 0; s < MAXS; s++) {
+        c->es[s].rowres = malloc((size_t)c->tx * sizeof *c->es[s].rowres);
+        c->es[s].hist = (uint16_t *)malloc(256 * 256 * sizeof *c->es[s].hist);
+        if (!c->es[s].rowres || !c->es[s].hist) return 0;
+    }
+    return 1;
+}
+static void slices_free(lp_ctx *c) {
+    if (c->es) for (int s = 0; s < MAXS; s++) { free(c->es[s].rowres); free(c->es[s].hist); }
+    free(c->es); free(c->ejobs); free(c->djobs);
+}

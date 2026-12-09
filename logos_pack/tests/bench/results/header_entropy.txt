@@ -1,0 +1,81 @@
+# tile-header entropy coding study (LP_HDUMP, 60 frames h17 S1, P frames only; tools: scratchpad tools/hdr_an.py)
+# header share of stream: pan 5.0% clip 2.1% scroll 2.0% mc3 1.7% hgame 1.5% sc 1.4% bbb 1.0% csgo 0.8% hui 0.8% ducks 0.4%
+# static/f = per-frame optimal table + table cost (8-10 bits/used symbol); preset = 4 complexity classes (header bytes/tile),
+#   tables trained on the other 9 clips, 1 B/frame side; adapt = order-0 adaptive; prev-frames = decayed counts of earlier frames, no side cost
+== vector prediction none ==
+clip        raw B  static/f    preset     adapt   (bytes, P frames)
+bbb         69757     35853     68215     35236   static -49%  preset -2%  adapt -49%
+clip        61017     44225     43190     38957   static -28%  preset -29%  adapt -36%
+csgo      1029999    690498   1271687    690704   static -33%  preset +23%  adapt -33%
+ducks      353260    125809    221100    128345   static -64%  preset -37%  adapt -64%
+hgame      105224     53020     69666     52933   static -50%  preset -34%  adapt -50%
+hui         29848     15783     16676     15706   static -47%  preset -44%  adapt -47%
+mc3        115228     77465     89577     73157   static -33%  preset -22%  adapt -37%
+pan         77642     52445     71813     49016   static -32%  preset -8%  adapt -37%
+sc         365003    172710    267996    173767   static -53%  preset -27%  adapt -52%
+scroll      61391     45265     43897     40506   static -26%  preset -28%  adapt -34%
+== vector prediction previous vector ==
+clip        raw B  static/f    preset     adapt   (bytes, P frames)
+bbb         69757     36121     42719     35348   static -48%  preset -39%  adapt -49%
+clip        61017     44802     43273     39312   static -27%  preset -29%  adapt -36%
+csgo      1029999    522957   1013811    521474   static -49%  preset -2%  adapt -49%
+ducks      353260    124020    190051    126481   static -65%  preset -46%  adapt -64%
+hgame      105224     55419     71128     54966   static -47%  preset -32%  adapt -48%
+hui         29848     16314     16893     16044   static -45%  preset -43%  adapt -46%
+mc3        115228     78370     87877     73874   static -32%  preset -24%  adapt -36%
+pan         77642     53325     68819     49606   static -31%  preset -11%  adapt -36%
+sc         365003    173106    228975    173745   static -53%  preset -37%  adapt -52%
+scroll      61391     45719     43915     40791   static -26%  preset -28%  adapt -34%
+== zero side-cost: table = decayed counts of earlier frames of the same stream (vector prediction on) ==
+bbb     raw    69757  prev-frames     44764  -36%
+clip    raw    61017  prev-frames     48481  -21%
+csgo    raw  1029999  prev-frames    533136  -48%
+ducks   raw   353260  prev-frames    134187  -62%
+hgame   raw   105224  prev-frames     55727  -47%
+hui     raw    29848  prev-frames     17770  -40%
+mc3     raw   115228  prev-frames     80348  -30%
+pan     raw    77642  prev-frames     59359  -24%
+sc      raw   365003  prev-frames    191255  -48%
+scroll  raw    61391  prev-frames     48531  -21%
+
+## hybrid (per context per frame: carry earlier frames' model or resend, the residual coder's rule) vs one table per window of W frames (W=16 = panel size; needs W-frame encoder lookahead); vector prediction on
+clip     raw     hybrid(carry|resend)  per-panel W=8   W=16    W=32   (header bytes, % vs raw)
+bbb        69757      35412  -49%      35183  -50%     34857  -50%     34693  -50%
+clip       61017      43393  -29%      38545  -37%     38478  -37%     38956  -36%
+csgo     1029999     517760  -50%     512211  -50%    513384  -50%    514559  -50%
+ducks     353260     124211  -65%     121527  -66%    121270  -66%    121132  -66%
+hgame     105224      54558  -48%      51255  -51%     50763  -52%     50476  -52%
+hui        29848      15972  -46%      15036  -50%     14914  -50%     14745  -51%
+mc3       115228      75804  -34%      71196  -38%     71201  -38%     71298  -38%
+pan        77642      52609  -32%      50187  -35%     49986  -36%     50445  -35%
+sc        365003     172987  -53%     175908  -52%    178546  -51%    180795  -50%
+scroll     61391      44403  -28%      40216  -34%     40069  -35%     40353  -34%
+
+## address tables (generator families, no lookahead): per frame per stream min(carry, exact table, address); vectors: 2-sided geometric + zero mass (9-bit address), kind tokens: top-k named + rank decay + floor (10+10k bits)
+clip      raw   hybrid(carry|exact)  +address    per-window16   address share of decisions
+bbb        69757     35441  -49%     35017  -50%     34853  -50%   addr 31% carry 39% exact 30%
+clip       61017     43422  -29%     40487  -34%     38474  -37%   addr 61% carry 13% exact 25%
+csgo     1029999    517782  -50%    517687  -50%    513380  -50%   addr 7% carry 82% exact 11%
+ducks     353260    124233  -65%    123495  -65%    121266  -66%   addr 51% carry 6% exact 43%
+hgame     105224     54587  -48%     52296  -50%     50759  -52%   addr 51% carry 40% exact 9%
+hui        29848     15997  -46%     15366  -49%     14910  -50%   addr 52% carry 26% exact 23%
+mc3       115228     75832  -34%     75085  -35%     71197  -38%   addr 47% carry 30% exact 22%
+pan        77642     52636  -32%     52064  -33%     49982  -36%   addr 49% carry 11% exact 39%
+sc        365003    173016  -53%    171979  -53%    178542  -51%   addr 40% carry 24% exact 36%
+scroll     61391     44433  -28%     42593  -31%     40065  -35%   addr 62% carry 9% exact 28%
+# side bytes: residual tables ~0.2-0.6% of stream on small-stream clips (hui pan scroll clip mc3), ~0 on sc/csgo; raw skip map (1 bit/tile) 1.6-1.9% on clip/scroll/pan/hui
+
+## lookahead sweep with address tables (window W = encoder lookahead; per window per stream min(carry, exact, address))
+header bytes vs raw; window W = encoder lookahead in frames; per window per stream: min(carry, exact table, address)
+clip         raw           W=1           W=2           W=4           W=8          W=16    exact-only W=16
+bbb        69757    35017 -50%    35050 -50%    35024 -50%    34915 -50%    34808 -50%      34853 -50%
+clip       61017    40487 -34%    40382 -34%    39097 -36%    38316 -37%    38385 -37%      38474 -37%
+csgo     1029999   517687 -50%   516629 -50%   513872 -50%   512209 -50%   513383 -50%     513380 -50%
+ducks     353260   123495 -65%   122477 -65%   121843 -66%   121495 -66%   121269 -66%     121266 -66%
+hgame     105224    52296 -50%    51791 -51%    50999 -52%    50560 -52%    50336 -52%      50759 -52%
+hui        29848    15366 -49%    15063 -50%    14792 -50%    14622 -51%    14647 -51%      14910 -50%
+mc3       115228    75085 -35%    73950 -36%    72200 -37%    71121 -38%    71196 -38%      71197 -38%
+pan        77642    52064 -33%    51954 -33%    50896 -34%    50062 -36%    49924 -36%      49982 -36%
+sc        365003   171979 -53%   172214 -53%   173327 -53%   175798 -52%   178492 -51%     178542 -51%
+scroll     61391    42593 -31%    42371 -31%    41011 -33%    40097 -35%    40037 -35%      40065 -35%
+all      2268369  1126069 -50%  1121880 -51%  1113060 -51%  1109194 -51%  1112478 -51%    1113429 -51%

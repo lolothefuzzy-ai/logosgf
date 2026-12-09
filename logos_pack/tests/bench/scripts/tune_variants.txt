@@ -1,0 +1,30 @@
+# Tuning variants for tune_matrix.py: NAME [-DMACRO=value ...] [ENV=value ...]. The first line is the baseline.
+# Encoder-only knobs: the bitstream is the same, so every variant is decoded by the same decoder.
+# Each knob is stepped once down and once up from its shipped value (shown in the comment).
+base
+# --- multi-reference panel (size of the panel, gate) ---
+panel_off        LP_PANEL=-1
+panel_8          LP_PANEL=8
+panel_32         LP_PANEL=32
+lambda_05        -DMREF_LAMBDA=0.5          # 1.0: weight of decode time against size in the gate
+lambda_2         -DMREF_LAMBDA=2.0
+decay_075        -DMREF_DECAY=0.75          # 0.875: gate memory (~8 frames)
+decay_094        -DMREF_DECAY=0.9375
+ramp_2           -DMREF_RAMP=2              # 4
+ramp_8           -DMREF_RAMP=8
+patience_2       -DMREF_PATIENCE=2          # 4
+patience_8       -DMREF_PATIENCE=8
+wake_200         -DMREF_WAKE=200 -DMREF_DIV=200   # 333 / 333
+wake_500         -DMREF_WAKE=500 -DMREF_DIV=500
+force_live       -DMREF_FORCE=1             # analysis: gate off, panel always live
+# --- panel search ---
+top_2            -DMREF_TOP=2               # 3
+top_5            -DMREF_TOP=5
+eval_1           -DMREF_EVAL=1              # 2
+eval_3           -DMREF_EVAL=3
+bar_12           -DMREF_BAR=12              # 16 (fast presets use 12)
+# --- phase correlation, quarter-pel ---
+pcgate_3         -DPC_GATE=3                # 6
+pcgate_12        -DPC_GATE=12
+qfilt_bil        -DLP_QFILT=0               # 2 = per tile, the cheaper
+qfilt_bic        -DLP_QFILT=1

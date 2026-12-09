@@ -66,3 +66,14 @@ Benchmark on raw RGB24 frames:
     build/lp_bench clip.rgb 1920 1080
 
 License: [LICENSE](LICENSE).
+
+## Codec source (V1)
+
+The reference codec is in [`logos_pack/`](logos_pack/README.md) (C11, CMake):
+
+    cmake -S logos_pack -B build && cmake --build build && ctest --test-dir build
+
+- V1 scope and preset: ≤ 1080p; [results](logos_pack/tests/bench/RESULTS.md).
+- Why each feature exists: [AUDIT_V1.md](logos_pack/AUDIT_V1.md).
+- Format: [spec](docs/LOGOS_core_spec.md) §61–63.
+- Bitstream 10 is unreleased and can still change.

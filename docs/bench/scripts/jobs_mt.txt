@@ -1,0 +1,13 @@
+# slices x threads, and the 4-thread tier (each job gets all 4 CPUs, one job at a time)
+L S2-1T       v10dev 17 2  0 1
+L S4-1T       v10dev 17 4  0 1
+L S16-1T      v10dev 17 16 0 1
+L S1-4T       v10dev 17 1  0 4
+L S2-4T       v10dev 17 2  0 4
+L S4-4T       v10dev 17 4  0 4
+L S9-4T       v10dev 17 0  0 4
+L S16-4T      v10dev 17 16 0 4
+C x264-4T     x264   4
+C x265-4T     x265   4
+C FFV1-4T     ffv1   4
+C vp9-4T      vp9    4

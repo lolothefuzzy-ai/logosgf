@@ -1,0 +1,22 @@
+# V1 memory matrix (tune_matrix.py --variants tune_variants_mem.txt): what each memory setting buys in bytes, per
+# resolution. Answers: should the default mem_limit stay a flat 1 GiB, or scale with resolution?
+# base = shipped defaults: hist 17 (lp_mx default), panel 16, mem_limit 1 GiB (the encoder shapes panel/hist to fit).
+# dec_mib in the cells = the decoder's counted allocation; key_hist / key_panel = what the encoder actually used.
+base
+mem_2g        LP_MEM=2048
+mem_4g        LP_MEM=4096
+mem_none      LP_MEM=0
+panel_off     LP_PANEL=-1
+panel_4       LP_PANEL=4
+panel_8       LP_PANEL=8
+panel_32      LP_PANEL=32 LP_MEM=0
+hist_off      HIST=0
+hist_14       HIST=14
+hist_20       HIST=20 LP_MEM=0
+big           HIST=20 LP_PANEL=32 LP_MEM=0
+# the encoder's own panel budget (PAN_BUDGET_MB, 512 MiB of panel frames) binds before mem_limit at 4K (P <= 20) and
+# 8K (P <= 5): these lift it, so the limit alone decides
+nobud_1g      -DPAN_BUDGET_MB=65536
+nobud_2g      -DPAN_BUDGET_MB=65536 LP_MEM=2048
+nobud_none    -DPAN_BUDGET_MB=65536 LP_MEM=0
+nobud_p32     -DPAN_BUDGET_MB=65536 LP_PANEL=32 LP_MEM=0

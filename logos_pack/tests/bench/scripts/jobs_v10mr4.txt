@@ -1,0 +1,4 @@
+# v0.10 + multi-reference panel, coupled-cost gate (v10mr4): decayed-sum gate, refit decode cost model (cache-sim)
+# patience, starts asleep; against v0.10 (quarter-pel release candidate); same session, interleaved
+L v0.10+h17+S1          v10q     17 1 0 1
+L v0.10+mref+h17+S1     v10mr4   17 1 0 1

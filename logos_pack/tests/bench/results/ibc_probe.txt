@@ -1,0 +1,38 @@
+# intra block copy probe (LP_IBCPROBE, analysis only, v10sk3 source with the v10sk2 gate; 1 slice, h17, <=120 frames)
+# per coded tile (not skip/copy/hist): exact 16x16 copy (IBC16) or exact 8x8 quarters (IBC8) from the already coded part of the
+# same frame. gain vs the encoder's cost of the tile's chosen coding; side: IBC16 4 B/tile; IBC8 1 B + 3 B per exact quarter, the
+# other quarters keep their share of the tile's cost (upper bound). key cost corrected for the value-map trial encodes.
+# columns: % of the whole clip's bytes (keyframe = 1 per clip; 120 frames ~ a keyframe every 2 s at 60 fps)
+clip                         frames key share   IBC16   +IBC8 | keyframe only: IBC16   both
+text_scroll                      60     69.4%  31.97%  21.39% |                40.1%  62.7%
+desktop_idle                     60     99.9%  10.58%  24.66% |                10.6%  35.2%
+checker_dither                   30     42.7%   3.95%   2.82% |                 5.4%   9.1%
+mc3                             120      9.8%   1.62%   1.44% |                13.1%  21.9%
+portrait_ui_608x1080            120     21.1%   0.68%   2.36% |                 1.2%   5.2%
+sprites                          60     56.2%   0.10%   2.46% |                 0.2%   0.4%
+square_ui_1080x1080             120     19.6%   0.40%   1.94% |                 0.8%   4.2%
+hui_late_1920x1080              120     17.9%   0.32%   1.40% |                 0.9%   3.8%
+hui                             120     17.9%   0.30%   1.42% |                 0.9%   3.7%
+scroll                          120      9.8%   0.41%   1.25% |                 4.1%   7.5%
+pan                             120     17.6%   0.32%   1.04% |                 1.1%   4.0%
+bbb                             120      7.8%   0.15%   0.65% |                 1.7%   4.3%
+clip                            120     10.1%   0.13%   0.60% |                 1.3%   4.8%
+hgame                           120      8.4%   0.02%   0.39% |                 0.2%   0.8%
+hgame_late_1920x1080            120      5.9%   0.01%   0.38% |                 0.1%   0.7%
+portrait_game_odd_607x1080      120      3.7%   0.01%   0.25% |                 0.1%   0.6%
+ultrawide_game_1920x822         120      5.3%   0.01%   0.22% |                 0.1%   0.5%
+sc                              120      1.9%   0.00%   0.04% |                 0.0%   0.1%
+static                           60    100.0%   0.00%   0.01% |                 0.0%   0.0%
+in_to_tree_1280x720             120      1.1%   0.00%   0.00% |                 0.0%   0.0%
+old_town_cross_1280x720         120      1.0%   0.00%   0.00% |                 0.0%   0.0%
+park_joy_1280x720               120      1.0%   0.00%   0.00% |                 0.0%   0.0%
+odd_cam_1001x563                120      1.1%   0.00%   0.00% |                 0.0%   0.0%
+portrait_cam_404x720            120      1.0%   0.00%   0.00% |                 0.0%   0.0%
+sd43_cam_960x720                120      1.0%   0.00%   0.00% |                 0.0%   0.0%
+ultrawide_cam_1280x548          120      1.0%   0.00%   0.00% |                 0.0%   0.0%
+csgo                            120      1.3%   0.00%   0.00% |                 0.0%   0.0%
+ducks                           120      1.0%   0.00%   0.00% |                 0.0%   0.0%
+## reading: in-frame repeats exist only in screen / UI content; camera and game footage 0..0.4%. IBC16 alone pays on text and
+## desktops (text_scroll 32%, desktop_idle 10.6%, mc3 1.6%); exact 8x8 quarters add 1.4-2.4% on UI form factors and hui, i.e. the
+## bigger part needs the 8x8 split. Keyframes carry most of it (mc3 keyframe: 13.1% IBC16, 21.9% with quarters), so the gain
+## grows with a keyframe interval. P-frame repeats outside keyframes: text_scroll 13.5% of P bytes (new lines of text).

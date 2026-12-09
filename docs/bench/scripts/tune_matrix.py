@@ -9,7 +9,8 @@ usage: python3 tune_matrix.py [--src FILE] [--variants FILE] [--bin DIR] [--out 
             from the file name (name_1920x1080.rgb or name_1920x1080_60.rgb), else the built-in table of the 10 tuning
             clips. Frames: the whole file (or the manifest), capped by --frames (default 120; 0 = no cap).
   variants  one per line: NAME [-DMACRO=value ...] [ENV=value ...]; the first line is the baseline.
-            -D flags build a separate lp_mx binary from --src; ENV tokens (e.g. LP_PANEL=-1) are passed to lp_mx.
+            -D flags build a separate lp_mx binary from --src; ENV tokens (e.g. LP_PANEL=-1, LP_MEM=2048) are passed to
+            lp_mx; HIST=n sets the history-store size argument (default 17).
   group     "tuned" = the 10 clips every constant was chosen on (and their _cm variants); everything else "held-out".
 Writes OUT/tune_cells.csv (one row per variant x clip) and OUT/tune_summary.csv (geometric-mean size ratio per variant
 and group), and prints the summary. A variant that wins on "tuned" but loses on "held-out" is flagged OVERFIT."""
@@ -79,7 +80,7 @@ for name, defs, _ in variants:
     if key in built:
         continue
     exe = os.path.join(a.bin, "lp_mx_" + re.sub(r"[^A-Za-z0-9]+", "_", key or "base"))
-    want = f"{a.cflags} {key} {os.path.getmtime(a.src)}"
+    want = f"{a.cflags} {key} {os.path.getmtime(a.src)} {os.path.getmtime(os.path.join(HERE, 'lp_mx.c'))}"
     built[key] = exe
     if not (os.path.exists(exe) and os.path.exists(exe + ".src") and open(exe + ".src").read() == want):
         todo.append((exe, defs, want))
@@ -104,11 +105,15 @@ jobs.sort(key=lambda j: -j[1][2] * j[1][3] * j[1][4])
 def run(j):
     (vn, defs, env), (cn, path, W, H, N, grp) = j
     e = dict(os.environ, **env)
-    r = subprocess.run([built[" ".join(sorted(defs))], path, str(W), str(H), str(N), "17", a.slices, "1", "0"],
+    hist = e.pop("HIST", "17")
+    r = subprocess.run([built[" ".join(sorted(defs))], path, str(W), str(H), str(N), hist, a.slices, "1", "0"],
                        stdin=subprocess.DEVNULL, capture_output=True, text=True, env=e)
     f = r.stdout.split()
     row = dict(variant=vn, clip=cn, group=grp, W=W, H=H, frames=N, bytes=f[0] if f else "", raw=f[1] if f else "",
-               enc_s=f[2] if f else "", status=f[4] if len(f) > 4 else "ERROR " + r.stderr.strip()[:80])
+               enc_s=f[2] if f else "", dec_s=f[3] if len(f) > 3 else "",
+               status=f[4] if len(f) > 4 else (f"KILLED{-r.returncode}" if r.returncode < 0 else "ERROR ") + r.stderr.strip()[:80],
+               enc_rss_mb=f[5] if len(f) > 5 else "", dec_rss_mb=f[6] if len(f) > 6 else "",
+               dec_mib=f[7] if len(f) > 7 else "", key_hist=f[8] if len(f) > 8 else "", key_panel=f[9] if len(f) > 9 else "")
     print(f"{vn:16s} {cn:18s} {row['bytes']:>12s} {row['status']}", flush=True)
     return row
 

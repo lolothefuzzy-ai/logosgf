@@ -20,6 +20,33 @@ Reliability; hover for values, table view, light/dark). Chart panel, one questio
 | Does it scale with threads? | `charts/q7_threads` |
 | Where does extra effort stop paying? | `charts/q8_sweeps` |
 | Is every codec actually lossless? | `charts/q9_lossless_status` |
+| V1: what does decoder memory buy? | `charts/q11_mem_frontier` |
+| V1: ratio per unseen clip | `charts/q12_v1_ratio` |
+| V1: did header coding hold on unseen data? | `charts/q13_v1_version` |
+| V1: what do presets / value-map modes cost? | `charts/q14_v1_modes` |
+| V1: speed and memory vs resolution | `charts/q15_speed_res`, `q16_mem_res` |
+
+## V1 held-out set, 1080p preset (Dec 2026; spec §63)
+
+15 AOM CTC 4:4:4 sources no constant was tuned on (`scripts/make_v1set.sh`). V1 ships at ≤ 1080p; 4K/8K tuning is
+deferred. 11 clips in scope (360p–1080p, tall 2048×2732 / 1920×2560 screens, 10-bit camera, game, CG), 60 frames,
+auto slices. 209 cells, all lossless. Data: `results/v1/`; charts `q11`–`q16`.
+
+| question | answer | chart |
+|---|---|---|
+| Does more decoder memory pay? | No. panel 32 + history 2^20 (5× memory): −0.009%. panel 8: +0.021%, panel 4: +0.088%, panel off: +0.885% (starcraft +3.4%, smithy +2.9%); history off +0.033% | `q11_mem_frontier` |
+| Default mem_limit? | **Flat 1 GiB stays.** Defaults need 112–406 MiB counted (1080p 214 MiB). At 8K the panel budget already holds it under 1 GiB (872 MiB) | `q11`, `q16_mem_res` |
+| Header coding on unseen data (v10split → current)? | **−1.27% geomean, every clip smaller**: nocturne −2.82%, appbrowsing −2.59%, carmixed −1.56%, maps −1.53%, cosmos −1.28%, starcraft −1.22%, photobrowsing −1.03%, sparkselevator −0.85%, motorcycle −0.47%, smithy −0.44%, neon −0.16% | `q13_v1_version` |
+| fast presets? | fast1 +0.82% size for about −33% encode time (lanes, contended); fast2 +2.56% for about −45%, but photobrowsing +12.8%, maps +4.8% | `q14_v1_modes` |
+| Value map trial? | Never loses: always-on +0.000…+0.014%, off = trial on all 11 | `q14_v1_modes` |
+| Speed at 1080p (1 / 4 threads)? | encode 2.1–3.1 / 6.2–7.9 fps; decode 14–20 / 38–55 fps; 720p encode 3.4 / 8.4–9.9, decode 27–40 / 72–101 | `q15_speed_res` |
+| Memory touched vs counted? | 1080p: 164–212 MiB RSS growth vs 214 MiB counted | `q16_mem_res` |
+| Compression ratio | screens 23–250:1, camera 2.6–6.8:1, game / CG 3.6–6.1:1 | `q12_v1_ratio` |
+
+**Presets dialed for V1 (1080p):**
+- **default**: hist 17, panel 16, vmap 0 (trial), mem_limit 1 GiB, auto slices, fast 0.
+- **fast**: `fast = 1` (+0.8% size, about a third less encode time).
+- **fast = 2 is not recommended** (up to +12.8% on screen content).
 
 ## Since v0.10: current source v10sk (bitstream 10, unreleased; spec §49–55)
 

@@ -1,0 +1,38 @@
+Decoder memory cap, built Dec 2026
+==================================
+Probe: memprobe (scratch tool): encode mc3 1080p 30 frames to a file, decode in a fresh process; "alloc" = glibc
+allocated bytes (mallinfo2) after creating / at the peak between calls, RSS = touched pages. Batch RSS includes the
+probe's own 32 output frames (~190 MiB), not codec memory.
+
+1. Before (v10hdr): every context allocated encoder and decoder buffers; batch calls one full context per frame in
+   flight (threads + 4); the history store (2^8..2^20 tiles x 788 B) and panel (<= 32 frames) as a keyframe declares,
+   unchecked.
+                                   create     peak alloc    peak RSS
+     serial, no hist/panel         68.7 MiB     68.7 MiB     23.6 MiB
+     batch, 8 threads              68.7         892.5        294.5 (incl. ~190 probe)
+     hist 17 + panel 16            68.7         263.0        145.1
+     hist 20 + panel 32            68.7        1048.2        131.9
+   About 70% of a decode context was encoder scratch (symbol buffer 26.6 MB, rANS output 13.3 MB, LSB 6.3 MB,
+   header scratch) -- and batch decoding multiplied it by 13.
+
+2. After: one allocator with a counted total (cfg.mem_limit, default 1 GiB, SIZE_MAX = none). Encoder scratch is
+   allocated on the first encode and not counted; decoder buffers on the first decode. History store / panel /
+   batch slots are checked against the limit before allocating: a keyframe that would pass it is refused
+   (lp_error = LP_E_MEMLIMIT); batch calls create only the slots that fit (fewer than 2: serial path). The encoder
+   reduces panel / history (the larger first) so a serial decoder of its stream fits its limit.
+                                   create     peak alloc    peak RSS
+     serial, no hist/panel         13.2 MiB     19.6 MiB     23.4 MiB
+     batch, 8 threads              13.2         254.4        291.2 (incl. ~190 probe)
+     hist 17 + panel 16            13.2         213.9        144.9
+     hist 20 + panel 32            13.2         999.1        131.6     (largest declaration: fits 1 GiB at 1080p)
+   lp_decode_mem(w, h, hist, panel) = the serial decoder's count exactly (test_memcap checks equality);
+   lp_frame_info reads key / size / hist / panel and that need from a frame header before anything is allocated.
+   Bytes of encoded streams unchanged (mc3, text_scroll, desktop_idle, csgo 4 threads).
+
+3. Batch calls run in internal chunks of LP_BATCH_MAX = 64 frames (output identical to the serial calls; tests pass
+   with chunks of 5), so per-call bookkeeping (~22 KB per frame: carried counts, skip maps) is bounded (~1.4 MB)
+   whatever n the caller passes.
+4. Not counted: thread stacks (pool), the caller's buffers, the chunk bookkeeping above, encoder-side analysis tables
+   (phase correlation, IBC index).
+5. Checks: test_pack (new test_memcap: exact count, refusal, shaped encoder, batch under 1-3 context budgets) with
+   ASan/UBSan and TSan, CRC-valid mutation fuzz (text_scroll, sprites) clean; encoded bytes unchanged.

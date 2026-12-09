@@ -1,0 +1,6 @@
+# V1 encoder-mode matrix: presets and map trial on unseen data (bitstream-compatible encoder choices).
+base
+fast1        -DLP_MX_FAST=1
+fast2        -DLP_MX_FAST=2
+vmap_on      LP_VMAP=1
+vmap_off     LP_VMAP=-1

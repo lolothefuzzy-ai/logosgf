@@ -1,0 +1,33 @@
+# code accounting audit (v10mr4 -> v10mr5). Pre-audit source archived: tests/bench/versions/logos_pack_v10mr4_preaudit.c
+## runtime coverage (gcov, -O1 --coverage, LP_THREADS): test_pack + 10 clips (default 12f, h17 40f) + sc/mc3/hui x
+## {fast, fast2, 4 slices x 4 threads, batch 4 (panel on/off, damage), panel 4/off, vmap on/off, no_pcorr, damage, lp_multi}
+## + all 24 stress clips (default, h17+vmap)
+lines 99.32% of 1912, branches executed 99.12%, taken 88.30%, calls 93.40%
+first pass (batch with default panel only): 87.13% -> the whole frame-parallel batch path (16 functions, ~250 lines:
+  batch_new/end/free, chain_*, slots_*, dec_worker, dec_entropy_task, dec_recon, enc_batch_job, slice_entropy) never runs
+  with the panel on (default): batch encode requires !pan_P, decode with a live panel is serial. Reachable with panel=-1.
+  KEPT (throughput path for panel-off streams), now tested by test_integrity(panel=-1).
+never-executed lines left (13): 4 condition-variable waits (timing), 2 allocation-failure returns, 6 batch-decode
+  corrupt-frame lines (now covered by test_integrity panel=-1), 1 encoder 0xD0 long-distance prefix (now covered by
+  test_far_ref; it exposed the gate bug below)
+## compile-time switches
+removed (never ran, superseded; measurements kept in results/):
+  LP_R16=0 path (32 lines)      16-bit refill wins decode 1.15-1.51x (decode_ab_lut_r16.txt)
+  LP_SYMLUT=0 path (14 lines)   symbol LUT, same file
+  PC_EXH=0 path (24 lines)      phase-correlation hill climb, replaced by exhaustive window (README q-notes, v10hc)
+  LP_CURPF (3 lines)            off since written, no measured gain
+  LP_PPROBE (61 lines)          old partition probe, superseded by LP_PTPROBE (same numbers: partition_probe.txt)
+  LP_MRPROBE (265 lines)        multi-ref study done (multiref_probe.txt); code in versions/logos_pack_v10mrprobe.c
+removed (ran, no reason):
+  LP_PANPF + pan_prefetch (18 lines): decode A/B, 60f x 9 reps x 6 interleaved, median fps prefetch off/on:
+    sc 43.30/42.85  csgo 15.73/15.37  clip 199.67/194.22 (off >= on everywhere, within noise)
+kept: LP_PTPROBE (partition work next), LP_DUMP (entropy-context work), MREF_FORCE (gate calibration), LP_SUBPEL /
+  LP_QFILT / LP_MREF (encoder ablation switches, all default paths run)
+source 3362 -> 2989 lines (-11%). Bit-identity vs pre-audit: 10 clips x 30f (h17) + 24 stress clips (4 slices/4 threads):
+  identical bytes, all PASS. -Werror build clean, test_pack passes.
+## bug found by the new test (test_far_ref: content repeating every 20 frames, panel 32)
+gate woke the panel from a dry run that found t-20, but a live panel fills one slot per live frame: it was judged after
+  4 frames and slept after 4 more, before t-20 was reachable -> wake/sleep loop, long-distance gains never usable.
+fix: the dry run records the deepest winning distance (mdeep); live is judged only once pan_sn >= mdeep-1 (min RAMP).
+effect (120 frames, h17 S1, size vs v10mr4): scroll -1.117%, mc3 -0.381%, bbb -0.020%, others 0.000%, all PASS.
+decode cost (callgrind cache-sim est. cycles Ir+10*D1+100*LL, 120f): scroll 0.998x, mc3 1.005x -> kept (size gain, decode flat).

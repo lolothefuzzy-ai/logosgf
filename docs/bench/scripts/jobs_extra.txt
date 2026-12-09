@@ -1,0 +1,6 @@
+# real clips, bytes only (slow or dominated codecs; their throughput is timed alone on mc3 and pan: jobs_slow.txt)
+C aom-lossless-c6    aom6   1
+C jxl-e7             jxl    1
+C webp-lossless      webp   1
+C png                png    1
+C lcl-zlib9          lcl    1

@@ -28,6 +28,10 @@ tests/bench/
     plot.py             results/*.csv -> charts/ (heatmaps, stress)
     panel.py            results/*.csv -> charts/q*_* (RAW=<raw dir> adds the per-repeat view)
     dashboard.py        results/*.csv -> dashboard.html
+    make_v1set.sh       V1 held-out set: 15 AOM CTC 4:4:4 sources (4K, tall phone/tablet screens, 10-bit, HDR, 360p-1080p)
+                        fetched by byte range, plus an 8K mosaic (y4m2rgb.py: 10-bit -> top 8 bits, U,Y,V order)
+    run_v1.sh           V1 campaign: memory matrix (tune_variants_mem.txt), encoder modes (tune_variants_modes.txt),
+                        v10split vs current, speed_vs_res.py (clean speed/memory per resolution); plot_v1.py -> q11-q16
     tune_matrix.py      tuning matrix: every encoder knob variant (tune_variants.txt) vs the shipped settings on any clip
                         dirs, split into tuned clips and held-out clips (new data, stress set); flags OVERFIT
 ```

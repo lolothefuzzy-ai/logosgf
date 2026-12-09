@@ -1,0 +1,4 @@
+# v0.10 + multi-reference panel (16 frames, per-tile selection: quick SAD top 3 + neighbours' frames +-1, two-phase search),
+# timed against v0.10 (quarter-pel release candidate) in the same session, interleaved
+L v0.10+h17+S1        v10q  17 1 0 1
+L v0.10+mref+h17+S1   v10mr 17 1 0 1

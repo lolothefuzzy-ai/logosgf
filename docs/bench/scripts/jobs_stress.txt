@@ -1,0 +1,21 @@
+# stress suite: synthetic clips that each isolate one mechanism (gen_stress.py, manifest.csv); 1 thread
+L v0.6               v06    0  0 0 1
+L v0.9               v09    0  0 0 1
+L v0.10-dev+noPC     v10dev 17 0 1 1
+L v0.10-dev+h17+hc   v10hc  17 0 0 1
+L v0.10-dev          v10dev 0  0 0 1
+L v0.10-dev+hist17   v10dev 17 0 0 1
+L v0.10-dev+h17+S1   v10dev 17 1 0 1
+C x264-veryslow      x264   1
+C x265-slow          x265   1
+C vp9-lossless       vp9    1
+C aom-lossless-c6    aom6   1
+C zmbv               zmbv   1
+C qtrle              qtrle  1
+C FFV1-L3            ffv1   1
+C jxl-e7             jxl    1
+C webp-lossless      webp   1
+C png                png    1
+C qoi                qoi    1
+C utvideo            utvideo 1
+C jpegls             jpegls 1

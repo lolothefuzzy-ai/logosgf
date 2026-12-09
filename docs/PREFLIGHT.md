@@ -1,5 +1,10 @@
 # Pre-flight synthesis (before polish, hardcore testing and push)
 
+> **Update Dec 2026 (V1):** the codec source is now in the logosgf repository (`logos_pack/`). Spec through §63.
+> Held-out data exists: 15 AOM CTC clips (`make_v1set.sh`) plus 14 held-out/form-factor clips and 24 stress clips.
+> The memory cap is built (§62). V1 ships at ≤ 1080p with the preset in RESULTS.md § V1. 4K/8K tuning, keyframe
+> interval, seek index and the batch-path decision (AUDIT_V1.md 5.3) are next. Sections below are the earlier state.
+
 Scope: everything measured from v0.6 through v10sk (spec §1–48 in `LOGOS_core_spec_from_notes.md`, `tests/bench/RESULTS.md`,
 `tests/bench/results/*`). State of the source: `tests/bench/versions/logos_pack_v10sk.c` (bitstream 10, unreleased).
 

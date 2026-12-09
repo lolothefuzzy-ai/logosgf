@@ -1,0 +1,41 @@
+Intra block copy (v10ibc), Dec 2026. Spec §59.
+Header 0xB_ (4 B): exact 16x16 copy from the already reconstructed part of the same frame (source fully above the
+tile row, any slice, or fully left of the tile). Encoder: 32-bit 2D rolling hash of every 16x16 position, chains in
+raster order, verified by memcmp; previous vector of the slice tried first (REPEAT runs).
+
+1. Matrix, production slicing (tune_matrix.py --slices 0, 120 frames, 52 clips, all round trips exact):
+   ibc_cells.csv / ibc_summary.csv
+     geomean   tuned -0.205%   held-out -0.791%   all -0.634%
+     text_scroll -13.95  checker_dither -7.71  desktop_idle -6.51  mc3 -1.22  two_fast_layers -0.18  scroll -0.17
+     hui -0.17  portrait_ui -0.12  sprites -0.09  bbb -0.07 ... worst: clip +0.008, parallax3 +0.077
+     camera clips (ducks, park_joy, old_town_cross, in_to_tree, all *_cam form factors), csgo, sc: 0.000
+   Earlier run, 1 slice, sources inside the slice only, gate = any hit: ibc_cells_s1.csv (all -0.696%, text_scroll
+   -15.63, checker_dither -7.78, desktop_idle -7.17, mc3 -1.32; worst parallax3 +0.034)
+
+2. Slices: sources restricted to the tile's own slice vs any slice above (auto slices, 1 thread, 60 frames):
+     text_scroll  off 133618  in-slice 119229 (-10.8%)  cross-slice 114571 (-14.3%)   [1 slice: 101061]
+     desktop_idle off 146965  in-slice 141899 (-3.4%)   cross-slice 137397 (-6.5%)
+     mc3 (40 fr)  off 5479848 in-slice 5405325 (-1.4%)  cross-slice 5328896 (-2.8%)
+   -> cross-slice adopted; the threaded slice decoder waits for the source rows (per-row done flags + condvar;
+      slices are taken in order, so a waited-on slice is running or done).
+
+3. Gate (when the encoder builds the table). Table cost ~28M instructions per 1080p frame.
+   Hits per frame / coded tiles: games ~0.1% (hgame 0-6 of 2000-4000), real scroll ~0.3%, text 0.3-4%,
+   mc3 bursts 0.4-0.9%, keyframes 9-77%.
+   Shipped: keyframes always; P frames while the last frame had >= 2 copies and >= 1/512 of its coded tiles
+   (fast preset: 1/64), 2 frames of tail, otherwise a probe every 8th frame.
+   Bytes, 60 frames, auto slices (off / 8-frame tail on any 8 hits / shipped):
+     text_scroll 133618 / 114571 / 114981   mc3 7574649 / 7414566 / 7414580   checker 1803898 / 1664721 / 1664912
+     hui 4488621 / 4478932 / 4479217   scroll 3181811 / 3171924 / 3171883   clip 3061269 / 3061722 / 3061722
+   Encoder instructions, 16 frames incl. keyframe (callgrind, lp_encode inclusive), vs off:
+     gate "any hit, 8-frame tail": hgame +10.4%  clip +20.4%  scroll +19.4%  park_joy +0.5%  text_scroll +1.5%
+     gate "8 hits, 8-frame tail":  hgame +6.4%   clip +11.0%  scroll +10.4%
+     shipped:                      hgame +2.9%   clip +4.5%   scroll +12.8% (stays on: -0.3% bytes)
+   An exact copy ends the tile's motion search (IBC_NOSEARCH=0 gives the same bytes within 0.002%).
+
+4. Decoder instructions (callgrind, lp_decode inclusive, 3 decode passes): text_scroll (30 fr) 1.168e9 -> 0.680e9
+   (-42%), mc3 (16 fr) 5.393e9 -> 5.000e9 (-7.3%). A copy is a memcpy; it replaces entropy decoding + prediction.
+
+5. Verification: test_pack (new test_ibc: period-40 textures, key + P frames must use IBC; serial, 3 slices x 4
+   threads, batch, damage decode, fuzz) passes; ASan+UBSan clean; TSan clean; CRC-valid mutation fuzz 2 x 3000
+   frames on text_scroll crops clean; -Werror build clean.

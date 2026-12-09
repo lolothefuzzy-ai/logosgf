@@ -14,14 +14,17 @@ Bitstream 10 is unreleased, so versions after v0.10 changed the format without a
 
 | tag | status | what |
 |---|---|---|
-| `src/logos_pack.c` | **IN USE** | = v10split |
-| v10split | **IN USE** (last snapshot) | split tile (header 0x9_): four 8×8 quarters, each from t-1, a panel frame or the current frame (IBC), one 16×16 residual. Spec §60 |
+| `src/logos_pack.c` | **IN USE** | = v10v1 |
+| v10v1 | **IN USE** (V1 snapshot) | v10mem + `PAN_BUDGET_MB` compile knob (encoder panel budget, default 512 MiB; bytes identical). V1 preset: RESULTS.md § V1 |
+| v10mem | **IN USE** (last snapshot) | decoder memory cap: counted allocator, `mem_limit` (1 GiB default), lazy encoder/decoder buffers, LP_E_MEMLIMIT, `lp_decode_mem` / `lp_frame_info`. Spec §62 |
 
 ## Main line (newest first)
 
 | tag | bitstream | status | what it added | spec |
 |---|---|---|---|---|
-| v10split | 10 | IN USE | see above | §60 |
+| v10mem | 10 | IN USE | see above | §62 |
+| v10hdr | 10 | LINEAGE | tile headers: per-slice MTF vector index + near codes (LP_VIDX), header nibbles entropy-coded in 66 carried contexts (LP_HAC) | §61 |
+| v10split | 10 | LINEAGE | split tile (0x9_): four 8×8 quarters, each from t-1, a panel frame or IBC, one 16×16 residual | §60 |
 | v10ibc | 10 | LINEAGE | intra block copy (header 0xB_), sources in any slice above, gated table build | §59 |
 | v10sk3 | 10 | LINEAGE | panel gate starts live after a keyframe, no probe backoff for that start, probes every 4th frame | §57 |
 | v10sk2 | 10 | LINEAGE | panel slots not zeroed at allocation, value-map remap only of readable buffers (memcheck clean) | §56 |

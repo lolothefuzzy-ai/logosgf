@@ -1,0 +1,19 @@
+# preset sweep (after the campaign): which encoder switches are worth their time. Binaries from the v10gate source:
+#   v10g    defaults (PC gate 3, vmap trial, CRC)          v10ng   -DPC_GATE=0 (PC every frame)
+#   v10gf1  -DLP_MX_FAST=1   v10gf2  -DLP_MX_FAST=2         v10gnv  -DLP_MX_VMAP=-1 (value map off)
+# L label                 ver     hist slices nopc threads
+L v0.10g+h17              v10g    17 1 0 1
+L v0.10g-nogate+h17       v10ng   17 1 0 1
+L v0.10g+h17+fast1        v10gf1  17 1 0 1
+L v0.10g+h17+fast2        v10gf2  17 1 0 1
+L v0.10g+h17+noPC         v10g    17 1 1 1
+L v0.10g+h17-vmap         v10gnv  17 1 0 1
+L v0.10g                  v10g    0  1 0 1
+L v0.10g+fast2+noPC       v10gf2  0  1 1 1
+L v0.10g+h17-4T           v10g    17 0 0 4
+L v0.10g+fast2+noPC-4T    v10gf2  0  0 1 4
+# added 12-07: fill the gap right of the cliff (fast + smaller/no history, PC off)
+L v0.10g+h17+fast2+noPC   v10gf2  17 1 1 1
+L v0.10g+h14+fast2+noPC   v10gf2  14 1 1 1
+L v0.10g+h14              v10g    14 1 0 1
+L v0.10g+fast1            v10gf1  0  1 0 1

@@ -1,0 +1,27 @@
+# quarter-pel A/B (bilinear, explicit-vector tiles + candidate refinement), 1T S1 h17, 4 lanes (times indicative). clip size_change enc_time_ratio dec_time_ratio exact
+bbb 19276332 18003294 -6.60% 1.13 0.95 PASS
+clip 5738392 5736911 -0.03% 1.05 1.01 PASS
+csgo 283372582 271600470 -4.15% 1.18 1.03 PASS
+ducks 180859154 178442796 -1.34% 1.10 0.92 PASS
+hgame 13322842 13303395 -0.15% 1.26 1.06 PASS
+hui 5590265 5589353 -0.02% 0.94 1.09 PASS
+mc3 13494001 13261156 -1.73% 0.99 1.05 PASS
+pan 1853973 1852613 -0.07% 1.36 1.00 PASS
+sc 53860379 52526801 -2.48% 1.13 0.97 PASS
+scroll 5942902 5941244 -0.03% 1.02 1.21 PASS
+# synthetic sub-pixel pans of hgame (30 frames 1280x720): ratio integer-only -> quarter-pel
+bilinear 0.5px/frame 7.97 -> 9.68 (+21%)
+bicubic 0.5px/frame 6.71 -> 7.69 (+15%)
+bicubic (0.25,0.75)px/frame 6.32 -> 6.73 (+6%)
+
+# quarter-pel filter (size vs integer-only; 4 lanes, times indicative). clip bilinear bicubic per-tile per-tile+dual-search enc_vs_bilinear dec_vs_bilinear
+bbb -6.60% -5.20% -6.72% -6.78% 1.51x 1.03x PASS
+clip -0.03% -0.04% -0.04% -0.04% 1.17x 0.97x PASS
+csgo -4.15% -4.05% -4.40% -4.48% 1.35x 0.91x PASS
+ducks -1.34% -0.69% -1.34% -1.35% 1.30x 1.05x PASS
+hgame -0.15% -0.14% -0.17% -0.19% 1.19x 0.98x PASS
+hui -0.02% -0.02% -0.02% -0.02% 1.07x 1.24x PASS
+mc3 -1.73% -1.62% -1.88% -1.94% 1.18x 1.09x PASS
+pan -0.07% -0.09% -0.10% -0.10% 1.79x 1.02x PASS
+sc -2.48% -3.01% -2.95% -3.17% 1.22x 1.06x PASS
+scroll -0.03% -0.04% -0.04% -0.04% 1.16x 1.14x PASS

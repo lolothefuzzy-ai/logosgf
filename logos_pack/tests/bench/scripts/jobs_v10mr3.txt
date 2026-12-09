@@ -1,0 +1,4 @@
+# v0.10 + multi-reference panel, live-flag version (v10mr3): per-frame live flag, encoder dry-run gate with backoff and
+# patience, starts asleep; against v0.10 (quarter-pel release candidate); same session, interleaved
+L v0.10+h17+S1          v10q     17 1 0 1
+L v0.10+mref+h17+S1     v10mr3   17 1 0 1

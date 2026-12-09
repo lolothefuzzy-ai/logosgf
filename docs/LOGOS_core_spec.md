@@ -1728,3 +1728,84 @@ desktop_idle −8.8%, shake −8.8%, parallax3 −7.6%, sprites −6.6%, two_fas
 −1.4%, checker_dither −1.1%, zoom −1.0%, sprites −0.9%, csgo −0.2%, sc −0.07%; worst noise +0.001%. In total about
 −2.2%. sc gains 0.33% where §51's probe put 0.9–1.2%: the probe assumed 1–2 B per extra vector; ours are 3 B
 uncoded, so header entropy coding (task 11, vector prediction) is the next lever for sc.
+
+## 61. Tile-header coding, built (indexed vectors + entropy-coded headers)
+
+The §53 study, built. Why: after the payload and the split tile, headers were 1–4% of camera/game streams and most
+of a screen stream, and 60–74% of header bytes were split entries with raw 3-byte vectors.
+
+**Indexed form (LP_VIDX).** Each slice keeps a 16-entry move-to-front list of recent references (vector + reference +
+fraction), plus seeds. A tile's vector is a nibble: 1..13 = list index, 14 = near entry 0, 15 = escape (raw). Split
+quarters use 0..13 / 14 near (base, ex, ey) / 15 escape. "Near" = same reference, quarter-pel offset ±7 per axis.
+The split e1 byte folds into e0 bits 2–3 when it is one of three common patterns (00, 08, 80: 43–85% of split
+tiles). The encoder prices index vs raw exactly (`hdr_vcost`). Indexing alone: mc3 −1.40%, parallax3 −1.00%, csgo
+−0.57%, sc −0.50%, text_scroll −1.30%.
+
+**Entropy coding (LP_HAC).** Header bytes are coded as nibbles with 66 contexts (kind given previous kind, argument
+given kind, repeat, ref, e1, quarter codes, near fields, fraction, dx/dy, IBC, HIST, generic, seed). Counts join the
+payload's carried model (LP_DELAY, explicit per-frame tables, key reset), so batch coding and seeking work
+unchanged. Per slice: LEB128 length, 4-byte rANS state, 16-bit words; decoding must end exactly on RANS_L at the
+stream end. The H length word: bits 0–29 length, bit 30 = HAC, bit 31 = indexed. The encoder falls back to the
+plain indexed bytes when the coded form does not fit or is larger.
+
+**Measured** (`tests/bench/results/hdr_build.txt`, 30 frames, vs v10split): mc3 −2.54%, parallax3 −1.80%, csgo −1.11%,
+hgame −1.00%, ducks −0.89%, shake −0.87%, sc −0.86%, bbb −0.66%, text_scroll −12.74%. Decoder instructions +0.5…+0.7%,
+encoder flat. Rejected: kind context from the tile above (text_scroll +0.44%), pricing near codes in the motion
+search (bbb +0.07%), an IBC near code (< 0.01%). Held-out confirmation: §63.
+
+## 62. Decoder memory cap, built
+
+Why: a stream declares its history store (2^8..2^20 tiles × 788 B) and panel (≤ 32 frames). Unchecked, one keyframe
+could make a decoder allocate 4.1 GiB at 8K; and every context carried ~70% encoder scratch, multiplied by 13 in batch
+decoding. This had to exist before keyframe intervals or seeking, where decoders open streams they did not make.
+
+**Mechanism.** One allocator with a counted total against `lp_config.mem_limit` (default `LP_MEM_DEFAULT` = 1 GiB;
+SIZE_MAX = none). Encoder-only buffers are allocated on first encode and not counted; decoder buffers on first decode
+and counted. The history store, panel and batch slots are checked before allocation; a keyframe that would pass the
+limit is refused (`lp_error` = `LP_E_MEMLIMIT`, decoder state unchanged). Batch calls create only the slots that fit
+(fewer than 2 → serial path) and run in chunks of `LP_BATCH_MAX` = 64 frames. The encoder shapes panel and history
+(the larger first) so a serial decoder of its stream fits the encoder's own limit. API: `lp_decode_mem(w, h, hist,
+panel)` (exact serial count), `lp_frame_info` (key, size, hist, panel, need, from the header alone), `lp_mem_used`,
+`lp_error` (LP_OK / LP_E_DATA / LP_E_MEMLIMIT / LP_E_NOMEM).
+
+**Measured** (`tests/bench/results/mem_build.txt`, mc3 1080p): serial decoder 68.7 → 19.6 MiB, batch at 8 threads
+892 → 254 MiB, hist 17 + panel 16 263 → 214 MiB, hist 20 + panel 32 1048 → 999 MiB; bytes unchanged. Counted need
+(MiB) by resolution:
+
+| | h0 P0 | h0 P16 | h17 P0 | h17 P16 (default) | h20 P32 |
+|---|---|---|---|---|---|
+| 720p | 9.2 | 51.3 | 107.7 | 149.9 | 881.6 |
+| 1080p | 19.6 | 115.2 | 118.2 | 213.8 | 998.9 |
+| 4K | 74.8 | 454.5 | 173.8 | 553.5 | 1622.7 |
+| 8K | 296.4 | 1815.1 | 396.9 | 1915.6 | 4123.9 |
+
+The count is allocation, not touched pages: the history store is mostly untouched on short clips (720p hist 20 +
+panel 32: 881.6 MiB counted, 37 MiB RSS growth), so the cap is conservative by design (a hostile stream can touch
+all of it). Whether 1 GiB is the right default at 4K/8K: §63.
+
+## 63. V1 held-out set and the 1080p preset (Dec 2026)
+
+Why: every constant had been chosen on 10 clips at ≤ 1080p; §62 left open whether the 1 GiB default suits large
+frames. New data, none of it seen by any tuning: 15 AOM CTC "ECF" 4:4:4 sources (`tests/bench/scripts/make_v1set.sh`:
+first 30–60 frames by byte range, 10-bit truncated to the top 8 bits, U,Y,V order as §22), 360p to 4K, tall phone /
+tablet screens (2048×2732, 1920×2560), 10-bit camera, HDR (PQ), a game (StarCraft) and CG, plus an 8K 2×2 mosaic.
+
+**Scope decision (V1 ships at ≤ 1080p).** 4K/8K tuning moves to a later version. Measured so far at large sizes: 4K
+encodes at ~2.8 s/frame and 8K at ~20 s/frame on one thread; at the defaults the 8K decoder needs 872 MiB, because the
+encoder's panel budget (`PAN_BUDGET_MB`, 512 MiB of panel frames, now a compile knob) cuts the panel to 5 frames
+before `mem_limit` is reached. So the 1 GiB default does not bind with default settings at any size up to 8K.
+
+**Memory matrix, ≤ 1080p + tall screens** (11 clips, 60 frames, auto slices, 99 cells, all lossless; size vs the
+defaults hist 17 / panel 16 / 1 GiB, geomean): panel off +0.885% (starcraft +3.42%, smithy +2.87%, nocturne +1.00%,
+carmixed +0.88%, cosmos +0.87%), panel 4 +0.088%, panel 8 +0.021%, panel 32 −0.009%; history off +0.033% (nocturne
++0.17%, appbrowsing +0.12%), history 2^14 +0.008%, 2^20 −0.000%; hist 20 + panel 32 (no limit, ~5× memory) −0.009%.
+
+**Decision.** The default stays a flat 1 GiB with hist 17 / panel 16: nothing larger pays at ≤ 1080p (≤ 0.01%), the
+defaults need 150–410 MiB, and a flat limit is simpler for players. At high resolution the lever is panel depth
+(4–8 frames hold nearly all the gain), not a larger limit; to be re-measured when 4K/8K are tuned.
+
+**Header coding, held out** (v10split → current, same 11 clips): −1.27% geomean, every clip smaller (nocturne −2.82% …
+neon −0.16%). **Presets**: fast1 +0.82% size for ~−33% encode time; fast2 +2.56% (photobrowsing +12.8%), not
+recommended; value-map trial never loses (always-on up to +0.014%). **Speed** (one job at a time, 20 frames): 1080p
+encode 2.1–3.1 fps at 1 thread and 6.2–7.9 at 4, decode 14–20 and 38–55. **V1 preset**: hist 17, panel 16, vmap 0,
+mem_limit 1 GiB, auto slices; fast variant = fast 1.

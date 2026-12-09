@@ -1,0 +1,6 @@
+start,end,cores,what,affected_blocks,remedy
+2026-12-06 22:23,2026-12-06 23:58,0 (nice 10),value-map size runs (lp_mx on real + stress clips),1t_1 hgame..scroll; 1tlp_2 all clips,logos rows: best of 3 (rep 3 clean); 1T competitors on hgame hui mc3 pan sc scroll: re-run once in isolation and keep the faster
+2026-12-06 23:58,2026-12-07 00:12,0 (approx.),sanitizer test runs (start/end estimated: binaries rebuilt later),1tlp_3 bbb clip csgo,logos rows: best of 3
+2026-12-07 00:52,2026-12-07 01:19,0 (TSan: 0-1),gating + CRC builds and tests,mt_1 ducks..scroll; mtlp_2 bbb clip,4T logos rows: reps 2-3 clean; 4T competitors on ducks..scroll: re-run once in isolation
+2026-12-07 03:14,,preset bytes phase 2 lanes on cores 0-1 (nice 10),slow mc3 pan,slow-codec timing runs minutes: contention small, logged anyway
+2026-12-07 04:52,,value-map smoke matrix 2 lanes cores 0-1 (nice),decode A/B on core 2,A/B variants interleaved so contention hits all equally

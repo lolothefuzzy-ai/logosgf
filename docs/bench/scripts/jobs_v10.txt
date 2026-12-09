@@ -1,0 +1,6 @@
+# v0.10 release candidate (bitstream 10: CRC, value map with in-frame extend, PC gate 6, symbol LUT + 16-bit rANS refill,
+# quarter-pel bilinear/bicubic per tile), timed against the v0.10-dev anchor in the same session (interleaved)
+L v0.10-dev+h17+S1   v10dev 17 1 0 1
+L v0.10+h17+S1       v10q   17 1 0 1
+L v0.10+h17+S1+fast1 v10qf1 17 1 0 1
+L v0.10+h17-4T       v10q   17 0 0 4

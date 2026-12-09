@@ -1,0 +1,9 @@
+# tile-fetch microbench, 1080p, 25% of tiles from an older panel frame, ms/frame (best of 12). Server: L2 2MB/core, L3 260MB shared; cores 2-3 busy with the probe.
+prefetch0 N  1 frac 0.25  3.292 ms/frame  (6 MB panel)  0
+prefetch0 N  8 frac 0.25  6.637 ms/frame  (50 MB panel)  1
+prefetch0 N 16 frac 0.25  7.101 ms/frame  (100 MB panel)  0
+prefetch0 N 32 frac 0.25  7.753 ms/frame  (199 MB panel)  0
+prefetch4 N  1 frac 0.25  3.231 ms/frame  (6 MB panel)  0
+prefetch4 N  8 frac 0.25  4.292 ms/frame  (50 MB panel)  1
+prefetch4 N 16 frac 0.25  4.299 ms/frame  (100 MB panel)  0
+prefetch4 N 32 frac 0.25  5.872 ms/frame  (199 MB panel)  0

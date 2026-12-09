@@ -1,0 +1,6 @@
+# throughput of the slow codecs, alone on the machine, 2 clips (mc3 1080p, pan 720p)
+C aom-lossless-c6    aom6   1
+C jxl-e7             jxl    1
+C webp-lossless      webp   1
+C png                png    1
+C lcl-zlib9          lcl    1

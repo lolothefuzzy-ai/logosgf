@@ -1,0 +1,9 @@
+# thread tiers, logos_pack rows only (extra repeats)
+L S2-1T       v10dev 17 2  0 1
+L S4-1T       v10dev 17 4  0 1
+L S16-1T      v10dev 17 16 0 1
+L S1-4T       v10dev 17 1  0 4
+L S2-4T       v10dev 17 2  0 4
+L S4-4T       v10dev 17 4  0 4
+L S9-4T       v10dev 17 0  0 4
+L S16-4T      v10dev 17 16 0 4

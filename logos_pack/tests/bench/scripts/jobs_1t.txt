@@ -1,0 +1,27 @@
+# 1-thread matrix: every iteration + reference codecs (labels without spaces)
+L v0.6               v06    0  0 0 1
+L v0.7a              v07a   0  0 0 1
+L v0.7b              v07b   0  0 0 1
+L v0.7c              v07c   0  0 0 1
+L v0.8a              v08a   0  0 0 1
+L v0.8b              v08b   0  0 0 1
+L v0.8c              v08c   0  0 0 1
+L v0.9               v09    0  0 0 1
+L v0.9+hist17        v09    17 0 0 1
+L v0.10-dev+noPC     v10dev 17 0 1 1
+L v0.10-dev+h17+hc   v10hc  17 0 0 1
+L v0.10-dev          v10dev 0  0 0 1
+L v0.10-dev+hist17   v10dev 17 0 0 1
+L v0.10-dev+h17+S1   v10dev 17 1 0 1
+L v0.10-dev+h17+vmap v10dev 17 0 0 1 _cm
+C x264-veryslow      x264   1
+C x265-slow          x265   1
+C FFV1-L3            ffv1   1
+C vp9-lossless       vp9    1
+C zmbv               zmbv   1
+C qtrle              qtrle  1
+C qoi                qoi    1
+C utvideo            utvideo 1
+C magicyuv           magicyuv 1
+C ffvhuff            ffvhuff 1
+C tiff-deflate       tiff   1

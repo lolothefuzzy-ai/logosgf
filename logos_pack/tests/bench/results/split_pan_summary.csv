@@ -1,0 +1,3 @@
+variant,tuned_pct,heldout_pct,all_pct,best_clip,worst_clip,fails,flag
+base,+0.000,+0.000,+0.000,checker_dither,checker_dither,0,
+pan,-0.086,-0.360,-0.287,shake,noise,0,

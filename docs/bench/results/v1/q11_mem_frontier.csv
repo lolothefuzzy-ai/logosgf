@@ -1,0 +1,19 @@
+panel,variant,dec_mib_geomean,size_vs_base_pct,used_hist_panel,clips
+"≤ 1080p: 8 clips, 60 frames",base,164.8,+0.000,h17P16,8
+"≤ 1080p: 8 clips, 60 frames",panel_off,110.9,+1.210,h17P0,8
+"≤ 1080p: 8 clips, 60 frames",panel_4,124.9,+0.120,h17P4,8
+"≤ 1080p: 8 clips, 60 frames",panel_8,138.5,+0.029,h17P8,8
+"≤ 1080p: 8 clips, 60 frames",panel_32,215.2,-0.013,h17P32,8
+"≤ 1080p: 8 clips, 60 frames",hist_off,54.2,+0.023,h0P16,8
+"≤ 1080p: 8 clips, 60 frames",hist_14,70.9,+0.005,h14P16,8
+"≤ 1080p: 8 clips, 60 frames",hist_20,858.7,-0.000,h20P16,8
+"≤ 1080p: 8 clips, 60 frames",big,915.7,-0.013,h20P32,8
+"tall screens: 3 clips, 60 frames",base,393.2,+0.000,h17P16,3
+"tall screens: 3 clips, 60 frames",panel_off,147.6,+0.025,h17P0,3
+"tall screens: 3 clips, 60 frames",panel_4,209.0,+0.001,h17P4,3
+"tall screens: 3 clips, 60 frames",panel_8,270.4,+0.000,h17P8,3
+"tall screens: 3 clips, 60 frames",panel_32,628.5,+0.000,h17P31/h17P32,3
+"tall screens: 3 clips, 60 frames",hist_off,294.2,+0.059,h0P16,3
+"tall screens: 3 clips, 60 frames",hist_14,306.9,+0.017,h14P16,3
+"tall screens: 3 clips, 60 frames",hist_20,1083.0,-0.000,h20P16,3
+"tall screens: 3 clips, 60 frames",big,1318.2,-0.000,h20P31/h20P32,3

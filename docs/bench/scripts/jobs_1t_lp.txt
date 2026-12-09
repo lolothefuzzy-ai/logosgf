@@ -1,0 +1,16 @@
+# 1-thread matrix, logos_pack rows only (repeats 2..n; repeat 1 runs jobs_1t.txt with the reference codecs interleaved)
+L v0.6               v06    0  0 0 1
+L v0.7a              v07a   0  0 0 1
+L v0.7b              v07b   0  0 0 1
+L v0.7c              v07c   0  0 0 1
+L v0.8a              v08a   0  0 0 1
+L v0.8b              v08b   0  0 0 1
+L v0.8c              v08c   0  0 0 1
+L v0.9               v09    0  0 0 1
+L v0.9+hist17        v09    17 0 0 1
+L v0.10-dev+noPC     v10dev 17 0 1 1
+L v0.10-dev+h17+hc   v10hc  17 0 0 1
+L v0.10-dev          v10dev 0  0 0 1
+L v0.10-dev+hist17   v10dev 17 0 0 1
+L v0.10-dev+h17+S1   v10dev 17 1 0 1
+L v0.10-dev+h17+vmap v10dev 17 0 0 1 _cm

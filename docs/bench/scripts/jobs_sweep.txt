@@ -1,0 +1,16 @@
+# sizing sweeps, 1 thread (hist0 = v0.10-dev and hist17 = v0.10-dev+hist17 come from jobs_1t)
+L hist10    v10dev  10 0 0 1
+L hist12    v10dev  12 0 0 1
+L hist14    v10dev  14 0 0 1
+L hist16    v10dev  16 0 0 1
+L hist18    v10dev  18 0 0 1
+L hist20    v10dev  20 0 0 1
+L pcside128 pc128   17 0 0 1
+L pcside256 pc256   17 0 0 1
+L pcpeaks1  pk1     17 0 0 1
+L pcpeaks2  pk2     17 0 0 1
+L pcpeaks8  pk8     17 0 0 1
+L pcsmp128  smp128  17 0 0 1
+L pcsmp1024 smp1024 17 0 0 1
+L pcwin32   pcw32   17 0 0 1
+L pcwin384  pcw384  17 0 0 1

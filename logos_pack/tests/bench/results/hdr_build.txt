@@ -1,0 +1,54 @@
+Header coding: indexed vectors + entropy-coded header streams, built Dec 2026 -- measurements (spec section 61, pending)
+=====================================================================================================================
+Build: gcc -O3 -march=x86-64-v3 -DLP_THREADS=1. Bytes from lp_mx (30 frames, hist 17, auto slices, 1 thread), all
+round trips PASS. Base = the split build (v10split) with LP_VIDX=0. Instruction counts: callgrind (decoder = dec_frame
+inclusive in the forked child, 8 frames). Full 52-clip matrix not run yet (next testing round).
+
+1. Where header bytes were (before indexing): split entries 60-74% of header bytes (avg 6-10 B per split tile),
+   whole-tile vectors, HIST 14% (mc3), IBC (text_scroll: all raw escapes, 4 B each).
+
+2. Indexed vectors (per-slice 16-entry MTF list, seeds, nibble codes), steps vs base:
+                index+costs   +near(3B any)  +near(2B entry 0)  +e1 folded in e0
+     mc3          -0.69          -1.22           -1.26              -1.40
+     parallax3    -0.81          -0.89           -0.88              -1.00
+     ducks        -0.33          -0.50           -0.51              -0.59
+     csgo         -0.02          -0.41           -0.44              -0.57
+     sc           -0.37          -0.43           -0.43              -0.50
+     shake        -0.30          -0.39           -0.39              -0.46
+     bbb          -0.05          -0.17           -0.18              -0.27
+     hgame        +0.01          -0.11           -0.10              -0.13
+     text_scroll  -1.30          -1.30            .                 -1.30
+   Pricing the tile near code in mv_off: bbb +0.07, others within 0.02 -> not kept.
+   e1 patterns (share of split tiles): 00/08/80 cover csgo 85%, sc 73%, mc3 43%.
+
+3. Header share of the stream after indexing (30 frames): mc3 3.68%, parallax3 2.32%, shake 1.76%, csgo 1.35%,
+   bbb 1.16%, sc 0.91%, ducks 0.78%, text_scroll 78.3% (a 56 KB stream).
+   IBC near code (+-63): would save < 0.01% -> not built.
+
+4. Entropy model choice (simulated on the indexed bytes, bitwise adaptive model, context kind x byte position):
+                  reset per slice   trained prior (mc3)   carried across frames
+     sc               73.8%              68.5%                61.8%           (coded / indexed bytes)
+     ducks            78.7%              73.2%                68.5%
+     parallax3        80.3%              80.4%                57.7%
+     csgo             72.6%              70.0%                64.0%
+   -> carried counts: header nibble contexts join the payload model (carried counts with LP_DELAY, explicit
+      per-frame tables, key reset), so batch encode/decode and seeking keep working unchanged.
+
+5. Entropy-coded headers (LP_HAC: 66 nibble contexts, one rANS state per slice), vs step 2's last column:
+     text_scroll -11.59   mc3 -1.16   hgame -0.87   parallax3 -0.81   csgo -0.54   shake -0.42   bbb -0.39
+     sc -0.37   ducks -0.30;  desktop_idle -2.8 (vs v9 30-frame run)
+   Total vs base: mc3 -2.54  parallax3 -1.80  csgo -1.11  hgame -1.00  ducks -0.89  shake -0.87  sc -0.86
+     bbb -0.66  text_scroll -12.74
+   Decoder instructions: csgo +0.51%, mc3 +0.70%; encoder flat (-0.1..+0.0%).
+   Coded bits by field (csgo): near fraction 22%, near offset 14%, quarter code 13%, kind 12.5%, arg 11%,
+     vector bytes 20%. Near re-defined as a quarter-pel offset per axis (+-7, a superset): -0.04% best, kept
+     (same size, simpler).
+   Split header cost estimate scaled x0.75 / x0.5: within +-0.1% -> model-priced header costs not worth it now.
+
+6. Checks so far: test_pack (ASan/UBSan, TSan) clean, -Werror clean, CRC-valid mutation fuzz (text_scroll,
+   parallax3, sprites; 1500 x 2 panel settings each) clean, 4-thread bytes identical to 1 thread.
+
+7. Kind context from the tile above (walker tracks tile positions through the skip map), vs previous kind only:
+     above only: text_scroll +0.39, shake +0.03, hgame +0.03, parallax3 -0.01, others +0.00..+0.02
+     above if coded, else previous kind (32 contexts): text_scroll +0.44, parallax3 -0.02, others +0.00..+0.03
+   -> previous kind kept; the tile above adds contexts (table flags, slower learning) without information.
