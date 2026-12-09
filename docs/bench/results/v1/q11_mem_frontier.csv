@@ -17,3 +17,21 @@ panel,variant,dec_mib_geomean,size_vs_base_pct,used_hist_panel,clips
 "tall screens: 3 clips, 60 frames",hist_14,306.9,+0.017,h14P16,3
 "tall screens: 3 clips, 60 frames",hist_20,1083.0,-0.000,h20P16,3
 "tall screens: 3 clips, 60 frames",big,1318.2,-0.000,h20P31/h20P32,3
+"4K camera: 4 clips, 30 frames",base,560.9,+0.000,h17P16,4
+"4K camera: 4 clips, 30 frames",panel_off,175.0,+0.010,h17P0,4
+"4K camera: 4 clips, 30 frames",panel_4,271.5,+0.000,h17P4,4
+"4K camera: 4 clips, 30 frames",panel_8,367.9,+0.000,h17P8,4
+"4K camera: 4 clips, 30 frames",nobud_p16,560.9,+0.000,h17P16,4
+"4K camera: 4 clips, 30 frames",hist_off,461.9,+0.000,h0P16,4
+"4K camera: 4 clips, 30 frames",hist_20,1250.5,-0.000,h20P16,4
+4K screen mosaic: 60 frames,base,553.5,+0.000,h17P16,1
+4K screen mosaic: 60 frames,panel_off,173.8,+0.038,h17P0,1
+4K screen mosaic: 60 frames,panel_4,268.7,-0.001,h17P4,1
+4K screen mosaic: 60 frames,panel_8,363.6,+0.000,h17P8,1
+4K screen mosaic: 60 frames,nobud_p16,553.5,+0.000,h17P16,1
+4K screen mosaic: 60 frames,hist_off,454.5,+0.017,h0P16,1
+4K screen mosaic: 60 frames,hist_20,1243.0,-0.002,h20P16,1
+"8K mosaic: 1 clip, 10 frames",base,871.5,+0.000,h17P5,1
+"8K mosaic: 1 clip, 10 frames",panel_off,396.9,+0.053,h17P0,1
+"8K mosaic: 1 clip, 10 frames",panel_4,776.6,+0.001,h17P4,1
+"8K mosaic: 1 clip, 10 frames",nobud_p16,1915.6,-0.000,h17P16,1

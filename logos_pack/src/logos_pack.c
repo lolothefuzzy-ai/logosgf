@@ -1269,21 +1269,6 @@ static int rd_init(rd_t *d, const uint8_t *p, const uint8_t *end) {
     d->p = p; d->end = end;
     return 1;
 }
-static inline int find_sym(const uint16_t *cu, uint32_t slot, int s0) {
-#if defined(__SSE2__)
-    /* s = number of cum[1..15] <= slot (cum[16] = PTOT > slot): two 8x16-bit compares + popcount */
-    const __m128i sl = _mm_set1_epi16((short)(slot + 1));
-    const __m128i a = _mm_loadu_si128((const __m128i *)(cu + 1)), b = _mm_loadu_si128((const __m128i *)(cu + 9));
-    const unsigned ma = (unsigned)_mm_movemask_epi8(_mm_cmpgt_epi16(sl, a));
-    const unsigned mb = (unsigned)_mm_movemask_epi8(_mm_cmpgt_epi16(sl, b)) & 0x3FFF;
-    (void)s0;
-    return (__builtin_popcount(ma) + __builtin_popcount(mb)) >> 1;
-#else
-    int s = s0;
-    while (cu[s + 1] <= slot) s++;
-    return s;
-#endif
-}
 /* one MSB symbol; 'checked' = 0 only when the caller guaranteed >= 2 readable bytes per symbol */
 #if defined(__GNUC__) || defined(__clang__)
 #define LP_INLINE static inline __attribute__((always_inline))
@@ -3145,7 +3130,7 @@ static void encode_slice(enc_job *J) {
                 if (!key && R > 0 && kind >= 0 && bestcost > 3 * 128 && (mreal || mdry)) {
                     mref_res mb = {kind, arg, mvx, mvy, bestcost, 0}; const int c1 = bestcost;
                     uint8_t dres[3][TP];
-                    mref_search(c, mreal ? c->pan_sn : c->pan_n, x0, y0, t, tx, ty > J->r0, cx, cy, try_cc0, try_cc1, sticky, &mb, mreal ? best_res : dres, mreal && SPLIT_PAN ? &span : NULL, &J->evl);
+                    mref_search(c, mreal ? c->pan_sn : c->pan_n, x0, y0, t, tx, ty > J->r0, cx, cy, try_cc0, try_cc1, sticky, &mb, mreal ? best_res : dres, (SPLIT_PAN ? mreal : 0) ? &span : NULL, &J->evl);
                     if (mb.ref) {
                         J->nmref++; J->msave += (uint64_t)(c1 - mb.cost); if (mb.ref > J->mdeep) J->mdeep = mb.ref;
                         if (mreal) { kind = mb.kind; arg = mb.arg; mvx = mb.mvx; mvy = mb.mvy; bestcost = mb.cost; mr = mb.ref; }
@@ -3384,7 +3369,7 @@ static size_t enc_frame(lp_ctx *c, const uint8_t *rgb, const uint8_t *prev, uint
        offered, PC sleeps and only probes every 8th frame (its cost is fixed per frame: pan 0.8 -> 1.6 s encode with
        an identical ratio, while mc3 gains 11%) */
     int run_pc = !key && c->cfg.global_range > 0 && !c->cfg.no_pcorr;
-    if (run_pc && PC_GATE && c->pc_quiet >= PC_GATE && (c->frame_no & PC_PROBE)) run_pc = 0;
+    if (run_pc && PC_GATE > 0 && c->pc_quiet >= PC_GATE && (c->frame_no & PC_PROBE)) run_pc = 0;
     c->npcv = 0;
     if (run_pc) {
         const int g0[4] = {g[0], g[1], g[2], g[3]};

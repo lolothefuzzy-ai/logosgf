@@ -1,0 +1,13 @@
+Validation of v10hr (Dec 2026), current source
+- test_pack: gcc -O2 -Werror, ASan+UBSan, TSan, scalar (no -march), clang -O3 -Wall -Wextra -Werror: all pass.
+- clang -Werror found 3 issues gcc did not; all fixed, bytes identical:
+  - 2 logical-&& with a constant macro (SPLIT_PAN, PC_GATE);
+  - 1 dead function (find_sym, the pre-LUT symbol search, 15 lines removed).
+- Encoded bytes identical across gcc and clang and vs the pre-fix build (starcraft 720p, appbrowsing 2048x2732,
+  smithy 1080p; 8 frames each, all round trips exact).
+- Thread determinism, 1 vs 4 threads, identical bytes and exact round trips: starcraft 720p, appbrowsing 2048x2732,
+  crowdrun 4K.
+- CRC-valid mutation fuzz (fz3: 256x144 crops, 40 frames, 1500 mutations, panel 16 and off, 4 threads, ASan+UBSan):
+  starcraft and sparkselevator (unseen V1 clips). No errors. The only report is the harness's own unfreed input
+  buffers (4,427,520 B = 40 x 256x144x3 + 1280x3).
+- V1 matrices: 209 (<= 1080p) + 32 (4K/8K) + 7 (4K screen) + 17 (budget verification) cells, all lossless.

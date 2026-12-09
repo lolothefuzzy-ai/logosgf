@@ -77,23 +77,25 @@ def cat_legend(ax, loc="lower right"):
 
 
 # ---------------- q11: memory frontier ----------------
-PANEL_LINE = ["panel_off", "panel_4", "panel_8", "base", "panel_32"]
+PANEL_LINE = ["panel_off", "panel_4", "panel_8", "base", "panel_32", "nobud_p16"]
 HIST_LINE = ["hist_off", "hist_14", "base", "hist_20"]
 SHORTV = {"panel_off": "P0", "panel_4": "P4", "panel_8": "P8", "panel_32": "P32", "hist_off": "h0", "hist_14": "h14",
           "hist_20": "h20", "base": "default", "big": "h20 P32", "mem_2g": "2 GiB", "mem_4g": "4 GiB", "mem_none": "no limit",
-          "nobud_1g": "no budget", "nobud_2g": "no budget, 2 GiB", "nobud_none": "no budget/limit", "nobud_p32": "no budget, P32"}
+          "nobud_1g": "no budget", "nobud_2g": "no budget, 2 GiB", "nobud_none": "no budget/limit", "nobud_p32": "no budget, P32", "nobud_p16": "P16"}
 
 
 def q11():
-    small = load("mem_small"); k4 = load("mem_4k"); k8 = load("mem_8k")
+    small = load("mem_small"); k4 = load("mem_4k") or load("hires_4k"); k8 = load("mem_8k") or load("hires_8k")
+    k4s = load("hires_4kscr")
     tall = {"appbrowsing", "photobrowsing", "maps"}
     panels = [("≤ 1080p: 8 clips, 60 frames", [r for r in small if base_name(r["clip"]) not in tall]),
               ("tall screens: 3 clips, 60 frames", [r for r in small if base_name(r["clip"]) in tall]),
-              ("4K: 4 clips, 30 frames", k4), ("8K mosaic: 1 clip, 10 frames", k8)]
+              ("4K camera: 4 clips, 30 frames", k4), ("4K screen mosaic: 60 frames", k4s),
+              ("8K mosaic: 1 clip, 10 frames", k8)]
     panels = [p for p in panels if p[1]]
     if not panels:
         return
-    fig, axs = plt.subplots(1, len(panels), figsize=(3.6 * len(panels), 4.4), sharey=True)
+    fig, axs = plt.subplots(1, len(panels), figsize=(3.3 * len(panels), 4.4), sharey=True)
     axs = [axs] if len(panels) == 1 else list(axs)
     out = []
     for ax, (name, rows) in zip(axs, panels):
@@ -137,7 +139,7 @@ def q11():
     axs[0].set_yticks([-0.1, -0.05, 0, 0.05, 0.1, 1, 5])
     axs[0].yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:+g}%" if v else "0"))
     axs[0].set_ylabel("size vs default, geomean (lower = smaller)\nsymlog: linear within ±0.1%")
-    axs[-1].legend(loc="upper right", fontsize=7.5)
+    axs[0].legend(loc="upper right", fontsize=7.5)
     title(fig, "Extra decoder memory buys almost nothing; turning the panel off is what costs",
           "Each point is one setting: x = counted decoder allocation (geomean over clips), y = size change vs the shipped "
           "defaults (hist 17, panel 16, 1 GiB)")
