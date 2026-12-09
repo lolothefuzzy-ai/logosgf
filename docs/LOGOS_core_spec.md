@@ -1809,3 +1809,20 @@ neon −0.16%). **Presets**: fast1 +0.82% size for ~−33% encode time; fast2 +2
 recommended; value-map trial never loses (always-on up to +0.014%). **Speed** (one job at a time, 20 frames): 1080p
 encode 2.1–3.1 fps at 1 thread and 6.2–7.9 at 4, decode 14–20 and 38–55. **V1 preset**: hist 17, panel 16, vmap 0,
 mem_limit 1 GiB, auto slices; fast variant = fast 1.
+
+## 64. High-resolution panel budget (4K / 8K)
+
+Why: §63 showed panel 4–8 holds nearly all the panel's gain at ≤ 1080p; at 4K the default 16 frames cost 398 MiB of
+decoder memory. Data (`tests/bench/results/v1/hires_*`, all lossless): 4K camera (4 clips, 30 frames): panel off
++0.010%, P4 / P8 / P16 (budget lifted) 0.000%, history off 0.000%, 2^20 −0.000%. 4K screen (2×2 mosaic of the tall
+screen recordings, 60 frames): panel off +0.038%, P4 −0.001%, history off +0.017%. 8K mosaic (10 frames): panel off
++0.053%, P4 +0.001%, P16 (1.9 GiB, budget lifted) −0.000% vs P5.
+
+**Change (encoder only, bitstream unchanged):** `PAN_BUDGET_MB` 512 → 128 with a floor `PAN_MIN` = 4 frames. Panel
+depth by size: ≤ 1080p 16 (unchanged), 2048×2732 7, 1920×2560 9, 4K 5, 8K 4. Verified on all 17 V1 clips: bytes
+identical except 8K +0.001%; decoder memory 4K 553 → 293 MiB, tall 406 → 262 MiB, 8K 872 → 777 MiB, ≤ 1080p
+unchanged. The flat 1 GiB `mem_limit` stays: with this budget no default stream up to 8K approaches it.
+
+**Next high-res lever, encode speed** (`results/v1/hires_profile.txt`): 4K ~2.8 s/frame at 1 thread; 41% of encoder
+instructions are exact residual costing of candidates (`chan_cost`), 18% sub-pel interpolation. A calibrated
+pre-screen before exact costing is the next experiment.

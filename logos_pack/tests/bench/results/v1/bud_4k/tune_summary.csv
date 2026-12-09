@@ -1,0 +1,2 @@
+variant,tuned_pct,heldout_pct,all_pct,best_clip,worst_clip,fails,flag
+base,+nan,+0.000,+0.000,crowdrun_3840x2160,crowdrun_3840x2160,0,

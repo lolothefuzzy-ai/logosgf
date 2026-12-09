@@ -14,8 +14,9 @@ Bitstream 10 is unreleased, so versions after v0.10 changed the format without a
 
 | tag | status | what |
 |---|---|---|
-| `src/logos_pack.c` | **IN USE** | = v10v1 |
-| v10v1 | **IN USE** (V1 snapshot) | v10mem + `PAN_BUDGET_MB` compile knob (encoder panel budget, default 512 MiB; bytes identical). V1 preset: RESULTS.md § V1 |
+| `src/logos_pack.c` | **IN USE** | = v10hr |
+| v10hr | **IN USE** (last snapshot) | encoder panel budget 128 MiB with a 4-frame floor (4K P5, 8K P4): 4K decoder memory −47%, bytes identical up to 1080p. Spec §64 |
+| v10v1 | LINEAGE (V1 snapshot) | v10mem + `PAN_BUDGET_MB` compile knob (encoder panel budget, default 512 MiB; bytes identical). V1 preset: RESULTS.md § V1 |
 | v10mem | **IN USE** (last snapshot) | decoder memory cap: counted allocator, `mem_limit` (1 GiB default), lazy encoder/decoder buffers, LP_E_MEMLIMIT, `lp_decode_mem` / `lp_frame_info`. Spec §62 |
 
 ## Main line (newest first)

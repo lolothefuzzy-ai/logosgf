@@ -1,0 +1,9 @@
+# High-resolution panel / history matrix (4K, 8K). base = shipped defaults; nobud lifts the 512 MiB panel budget so
+# panel depth is decided by mem_limit alone.
+base
+panel_off     LP_PANEL=-1
+panel_4       LP_PANEL=4
+panel_8       LP_PANEL=8
+nobud_p16     -DPAN_BUDGET_MB=65536 LP_MEM=0
+hist_off      HIST=0
+hist_20       HIST=20 LP_MEM=0

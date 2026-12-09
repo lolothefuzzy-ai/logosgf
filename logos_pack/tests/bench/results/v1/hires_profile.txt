@@ -1,0 +1,7 @@
+4K encode profile (callgrind, -O3 -march=x86-64-v3, crowdrun 3840x2160, 3 frames, defaults): 70.8 G instructions (~23.6 G/frame)
+  chan_cost 29.7% + 11.3% (exact residual cost of each candidate), eval_bounded 22.8% (incl.), subpel_search 17.8%
+  (fetch_sub 17.7%), enc_frame recursion 16.3%, code_group 9.8%, q_mv 8.8% (split quarters), mref_search 7.4%,
+  rans_slice_job 5.1%, split_eval 4.7%.
+Lever for a later version: every candidate (up to 7 intra operator x cross-channel, 8 MC, 6 explicit / sub-pel, panel,
+split) pays the exact G-channel cost before branch-and-bound can stop it; a calibrated cheap pre-screen is the
+encode-speed experiment (applies at every resolution).

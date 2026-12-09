@@ -43,6 +43,11 @@ auto slices. 209 cells, all lossless. Data: `results/v1/`; charts `q11`–`q16`.
 | Memory touched vs counted? | 1080p: 164–212 MiB RSS growth vs 214 MiB counted | `q16_mem_res` |
 | Compression ratio | screens 23–250:1, camera 2.6–6.8:1, game / CG 3.6–6.1:1 | `q12_v1_ratio` |
 
+**High resolution (spec §64):**
+- At 4K/8K (camera and a 4K screen mosaic), panel depth 4–5 equals 16 to within 0.001%, and history off costs ≤ 0.02%.
+- The encoder panel budget is now 128 MiB with a floor of 4 frames.
+- Effect: decoder memory 4K 553 → 293 MiB, 8K 872 → 777 MiB. Bytes are identical on all 17 V1 clips except 8K (+0.001%).
+
 **Presets dialed for V1 (1080p):**
 - **default**: hist 17, panel 16, vmap 0 (trial), mem_limit 1 GiB, auto slices, fast 0.
 - **fast**: `fast = 1` (+0.8% size, about a third less encode time).

@@ -38,7 +38,12 @@
 #define MAXT 16              /* max decoder threads */
 #define PAN_MAX 32           /* multi-reference panel: max extra reference frames (t-2 .. t-33) */
 #ifndef PAN_BUDGET_MB
-#define PAN_BUDGET_MB 512.0 /* encoder: panel frames x frame size stays under this (4K: 20 frames, 8K: 5); mem_limit applies after */
+#define PAN_BUDGET_MB 128.0 /* encoder: panel frames x frame size stays under this, but not below PAN_MIN frames
+                               (1080p: 16, 2048x2732: 7, 4K: 5, 8K: 4); mem_limit applies after. V1 held-out data: at 4K/8K
+                               4-5 frames match 16 (<= 0.001%) at half the decoder memory */
+#endif
+#ifndef PAN_MIN
+#define PAN_MIN 4
 #endif
 #ifndef LP_BATCH_MAX
 #define LP_BATCH_MAX 64      /* frames per internal batch: per-call bookkeeping (~22 KB a frame) stays bounded */
@@ -547,7 +552,7 @@ lp_ctx *lp_create_cfg(int width, int height, const lp_config *cfg) {
     if (c->cfg.global_range > 512) c->cfg.global_range = 512;
     { int P = c->cfg.panel == 0 ? 16 : c->cfg.panel < 0 ? 0 : c->cfg.panel;
       if (P > PAN_MAX) P = PAN_MAX;
-      while (P > 0 && (double)P * (double)(n + 32) > PAN_BUDGET_MB * 1048576.0) P--; /* encoder panel budget */
+      while (P > PAN_MIN && (double)P * (double)(n + 32) > PAN_BUDGET_MB * 1048576.0) P--; /* encoder panel budget */
       /* the stream's decoder must fit the limit: drop the larger of panel / history store first */
       int lg = c->cfg.hist; const msz_t m = msz_of(width, height);
       while ((P || lg) && mem_shared(m) + mem_dec(m) + mem_hist(m, lg) + mem_pan(m, P) > c->mlimit) {

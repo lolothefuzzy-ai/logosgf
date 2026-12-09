@@ -1,0 +1,2 @@
+variant,clip,group,W,H,frames,bytes,raw,enc_s,dec_s,status,enc_rss_mb,dec_rss_mb,dec_mib,key_hist,key_panel,vs_base_pct
+base,mosaic8k_7680x4320,held-out,7680,4320,10,374110947,995328000,164.7254,14.1700,PASS,1981.7,764.9,776.6,17,4,+0.000

@@ -1,0 +1,8 @@
+variant,tuned_pct,heldout_pct,all_pct,best_clip,worst_clip,fails,flag
+base,+nan,+0.000,+0.000,screen4k_3840x2160,screen4k_3840x2160,0,
+panel_off,+nan,+0.038,+0.038,screen4k_3840x2160,screen4k_3840x2160,0,
+panel_4,+nan,-0.001,-0.001,screen4k_3840x2160,screen4k_3840x2160,0,
+panel_8,+nan,+0.000,+0.000,screen4k_3840x2160,screen4k_3840x2160,0,
+nobud_p16,+nan,+0.000,+0.000,screen4k_3840x2160,screen4k_3840x2160,0,
+hist_off,+nan,+0.017,+0.017,screen4k_3840x2160,screen4k_3840x2160,0,
+hist_20,+nan,-0.002,-0.002,screen4k_3840x2160,screen4k_3840x2160,0,
