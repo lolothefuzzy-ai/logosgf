@@ -60,7 +60,7 @@ auto slices. 209 cells, all lossless. Data: `results/v1/`; charts `q11`–`q16`.
 - **fast**: `fast = 1` (+0.8% size, about a third less encode time).
 - **fast = 2 is not recommended** (up to +12.8% on screen content).
 
-## Since v0.10: current source v10sk (bitstream 10, unreleased; spec §49–55)
+## Main-line steps since v0.10 (bitstream 10; spec §49–61)
 
 Field and stress tables further down are still v0.10 / v0.10-dev numbers; re-run once the format is frozen.
 
@@ -75,8 +75,7 @@ Field and stress tables further down are still v0.10 / v0.10-dev numbers; re-run
 | v10ibc | intra block copy (0xB_, 4 B): exact 16×16 copy from the reconstructed part of the frame, any slice above; table gated by copies per coded tile | auto slices, 52 clips: −0.63% (held-out −0.79%); text_scroll −13.95%, checker_dither −7.71%, desktop_idle −6.51%, mc3 −1.22%; camera 0; worst parallax3 +0.077%. Encode +0.5…+4.5% (scroll +12.8%), decode instructions −7…−42% where used | `ibc_build.txt` |
 | v10split | split tile (0x9_): four 8×8 quarters, each from t-1, a panel frame (ref in the quarter's nibble) or the current frame, one 16×16 residual; both composites (t-1 only, panel allowed) costed exactly | auto slices, 52 clips: t-1 quarters −1.96% (held-out −2.30%), panel quarters a further −0.29%: text_scroll −26.1%, shake −8.8% / −4.4%, fence_pan −9.5% / −2.4%, parallax3 −7.6% / −1.9%, sprites −6.6%, mc3 −2.4%, hgame −2.0%, csgo −1.1%, bbb −0.8%, sc −0.3%, camera −0.15…−0.3%; worst +0.004%. Encode +14…+18% (SSE2 quarter SAD), fast preset +1…+5%; decode instructions flat to −32% | `split_build.txt` |
 
-Studies (not built): sc gap to x264 decomposed (`sc_gap.txt`: 8×8 partitions with own reference 2.4% of x264's
-2.36% lead); tile-header entropy coding (`header_entropy.txt`: headers −50% with no lookahead, ~0.4–1.5% of file).
+Studies: sc gap to x264 decomposed (`sc_gap.txt`); tile-header entropy coding (`header_entropy.txt`), later built (§61).
 
 Robustness this round: new tests `test_far_ref` (long-distance reference, exposed the gate bug), `test_batch` and
 `test_integrity` with panel −1; a CRC-valid mutation fuzz (3000 frames, panel on/off, ASan + UBSan) found nothing.
@@ -114,17 +113,15 @@ Robustness this round: new tests `test_far_ref` (long-distance reference, expose
 | qfilt_bic | +0.428% | +0.126% | +0.237% |
 
 Findings:
-- **The gate loses big on short motion clips.** Panel forced live: subpel_pan −73.1%, shake −21.2%, fence_pan −7.4%
+- **The gate woke too late on short motion clips** (fixed in v10sk3). Panel forced live: subpel_pan −73.1%, shake −21.2%, fence_pan −7.4%
   (30–60 frames). The panel starts asleep and the dry-run probe runs every 8th frame, so on short clips it wakes late or
   not at all. Panel off: subpel_pan +183%, fence_pan +31.5%: the panel itself is the mechanism; the gate is the gap.
-  Next: wake on the first dry-run win from frame 1, or probe densely while the panel is young (decode cost to be
-  re-checked with the cache-sim model).
 - No OVERFIT flags: no knob step helps the tuning clips while hurting held-out ones.
 - Small consistent wins: MREF_LAMBDA 0.5 (−0.16% / −0.07%; weighs decode cost less: needs a decode-cost check),
   MREF_TOP 5, MREF_EVAL 3, PC_GATE 12 (−0.03…−0.11%, encode cost not measured here).
 - Shipped settings confirmed: panel 16 (8: ±0.04%, 32: +0.1%), both quarter-pel filters (+0.2…+0.5% for one),
   MREF_BAR 16 (12: +0.3%), MREF_RAMP / MREF_WAKE flat.
-- Held-out is synthetic only; real held-out clips are still needed.
+- Real held-out clips: see § V1.
 
 
 <!-- MATRIX -->

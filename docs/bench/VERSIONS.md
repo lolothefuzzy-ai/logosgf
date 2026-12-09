@@ -18,13 +18,16 @@ Bitstream 10 is unreleased, so versions after v0.10 changed the format without a
 | v10gc | **IN USE** (last snapshot) | G-channel cost cache in the encoder: −5.2…−5.5% encoder instructions, bytes identical. clang -Werror clean (dead find_sym removed). `results/v1/encoder_speed.txt` |
 | v10hr | LINEAGE | encoder panel budget 128 MiB with a 4-frame floor (4K P5, 8K P4): 4K decoder memory −47%, bytes identical up to 1080p. Spec §64 |
 | v10v1 | LINEAGE (V1 snapshot) | v10mem + `PAN_BUDGET_MB` compile knob (encoder panel budget, default 512 MiB; bytes identical). V1 preset: RESULTS.md § V1 |
-| v10mem | **IN USE** (last snapshot) | decoder memory cap: counted allocator, `mem_limit` (1 GiB default), lazy encoder/decoder buffers, LP_E_MEMLIMIT, `lp_decode_mem` / `lp_frame_info`. Spec §62 |
+| v10mem | LINEAGE | decoder memory cap: counted allocator, `mem_limit` (1 GiB default), lazy encoder/decoder buffers, LP_E_MEMLIMIT, `lp_decode_mem` / `lp_frame_info`. Spec §62 |
 
 ## Main line (newest first)
 
 | tag | bitstream | status | what it added | spec |
 |---|---|---|---|---|
-| v10mem | 10 | IN USE | see above | §62 |
+| v10gc | 10 | IN USE | G-channel cost cache (encoder only, bytes identical) | — |
+| v10hr | 10 | LINEAGE | encoder panel budget 128 MiB, floor 4 | §64 |
+| v10v1 | 10 | LINEAGE | `PAN_BUDGET_MB` compile knob | §63 |
+| v10mem | 10 | LINEAGE | decoder memory cap (see above) | §62 |
 | v10hdr | 10 | LINEAGE | tile headers: per-slice MTF vector index + near codes (LP_VIDX), header nibbles entropy-coded in 66 carried contexts (LP_HAC) | §61 |
 | v10split | 10 | LINEAGE | split tile (0x9_): four 8×8 quarters, each from t-1, a panel frame or IBC, one 16×16 residual | §60 |
 | v10ibc | 10 | LINEAGE | intra block copy (header 0xB_), sources in any slice above, gated table build | §59 |

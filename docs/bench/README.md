@@ -61,6 +61,9 @@ rotation, fade, parallax, long-range repeats, grain, noise, static, idle desktop
 dither, hue shift, odd size, tiny, sprites, water, monochrome, fence (disocclusion), camera shake, fast grainy pan,
 and two fast layers.
 
+V1 held-out set: 15 AOM CTC 4:4:4 clips (360p to 8K, tall screens, 10-bit, HDR), fetched and converted by
+`scripts/make_v1set.sh`; run with `scripts/run_v1.sh`. Results: `results/v1/`.
+
 ## New test data
 
 Drop raw rgb24 clips into a directory, with either a `manifest.csv` (`name,W,H,frames`) or names like

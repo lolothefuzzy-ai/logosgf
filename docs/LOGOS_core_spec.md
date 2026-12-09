@@ -1580,7 +1580,7 @@ This is the first use of "an address expands to a table": the stream sends 6 bit
 hgame −0.51%, sc −0.10%, csgo −0.05%, ducks −0.03%. Stress: text_scroll −15.6%, desktop_idle −15.6%, static −2.0%,
 none larger. Decode +0.6% by cache-sim, −0.9% by wall clock (noise).
 
-## 53. Tile-header entropy coding study (designed, not built)
+## 53. Tile-header entropy coding study (built in §61)
 
 Header bytes are 1.5% of sc and up to ~3% on small-stream clips. Tested on header dumps:
 - per-frame tables: −26…−65% of header bytes; "carry the last table or resend" (the residual coder's rule) does as well;
