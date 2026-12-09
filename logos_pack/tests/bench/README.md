@@ -27,7 +27,7 @@ tests/bench/
     collect.py          raw logs -> results/*.csv
     plot.py             results/*.csv -> charts/ (heatmaps, stress)
     panel.py            results/*.csv -> charts/q*_* (RAW=<raw dir> adds the per-repeat view)
-    dashboard.py        results/*.csv -> dashboard.html
+    dashboard.py        results/*.csv + results/v1/ -> dashboard.html
     make_v1set.sh       V1 held-out set: 15 AOM CTC 4:4:4 sources (4K, tall phone/tablet screens, 10-bit, HDR, 360p-1080p)
                         fetched by byte range, plus an 8K mosaic (y4m2rgb.py: 10-bit -> top 8 bits, U,Y,V order)
     run_v1.sh           V1 campaign: memory matrix (tune_variants_mem.txt), encoder modes (tune_variants_modes.txt),

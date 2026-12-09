@@ -1,6 +1,7 @@
 """Interactive results dashboard: tests/bench/results/*.csv -> tests/bench/dashboard.html (one offline file, no
 network, data embedded). Views: Overview (quadrant vs a chosen rival), Compare (any two configurations, per clip),
-Frontier (speed vs size per clip), Versions, Stress, Reliability. Every view has a table toggle; hover gives values.
+Frontier (speed vs size per clip), Versions, V1 tuning heat map (variant x clip, size/time/memory), V1 memory
+frontier, speed vs resolution, V1 step (header coding, encoder speed), Stress, Reliability. Every view has a table toggle; hover gives values.
 Palette: the validated reference palette (light and dark steps), status colours with glyphs, text in text inks.
 usage: python3 dashboard.py"""
 import csv, json, os
@@ -25,13 +26,32 @@ def num(r):
 
 data = {n: [num(r) for r in load(n + ".csv")] for n in
         ("matrix", "extra", "stress", "threads", "sweep", "canary", "interference_blocks", "interference")}
+# V1 data (results/v1/*): tuning heat maps, memory frontier, speed vs resolution, version step.
+for n in ("speed_res", "q11_mem_frontier", "q13_v1_version"):
+    data[n] = [num(r) for r in load(os.path.join("v1", n + ".csv"))]
+HEAT = [("tune", "tune_cells.csv", "Tuning matrix (v10sk, 38 clips, 1 thread)"),
+        ("mem_small", "v1/mem_small/tune_cells.csv", "V1 memory: panel and history, ≤ 1080p + tall"),
+        ("modes_small", "v1/modes_small/tune_cells.csv", "V1 modes: fast presets and value map"),
+        ("hires_4k", "v1/hires_4k/tune_cells.csv", "High-res: 4K camera"),
+        ("hires_4kscr", "v1/hires_4kscr/tune_cells.csv", "High-res: 4K screen mosaic"),
+        ("hires_8k", "v1/hires_8k/tune_cells.csv", "High-res: 8K mosaic")]
+data["heat"] = []
+for key, f, label in HEAT:
+    last = {}
+    for r in load(f):
+        if r.get("variant") in (None, "variant"): continue
+        last[(r["variant"], r["clip"])] = r           # later runs of a cell replace earlier ones
+    if last:
+        data["heat"].append({"key": key, "label": label, "rows": [num(r) for r in last.values()]})
+data["notes"] = {"encoder_speed": open(os.path.join(RES, "v1", "encoder_speed.txt")).read()
+                 if os.path.exists(os.path.join(RES, "v1", "encoder_speed.txt")) else ""}
 
 HTML = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>logos_pack benchmark dashboard</title>
 <style>
 .viz-root{--surface-0:#f7f7f7;--surface-1:#ffffff;--text-primary:#191919;--text-secondary:#666666;--grid:#e7e7e7;--base:#c2c2c2;
- --s1:#257de0;--s2:#f47230;--s3:#00b894;--muted:#cfcfcf;--better:#257de0;--worse:#ec4647;--mid:#efefef;--good:#0aac23;--crit:#dc3c3d;--shade:#fde3cf}
+ --s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--muted:#cfcfcf;--better:#257de0;--worse:#ec4647;--mid:#efefef;--good:#0aac23;--crit:#dc3c3d;--shade:#fde3cf}
 @media (prefers-color-scheme: dark){:where(.viz-root):not([data-theme=light]){--surface-0:#111111;--surface-1:#191919;--text-primary:#efefef;
  --text-secondary:#9c9c9c;--grid:#2c2c2c;--base:#4a4a4a;--s1:#338ced;--s2:#e76624;--s3:#00a888;--muted:#4a4a4a;--better:#338ced;--worse:#eb6263;--mid:#383838;--shade:#4a3222}}
 .viz-root[data-theme=dark]{--surface-0:#111111;--surface-1:#191919;--text-primary:#efefef;--text-secondary:#9c9c9c;--grid:#2c2c2c;--base:#4a4a4a;
@@ -229,6 +249,122 @@ const VIEWS = {
    $("chart").replaceChildren(svg); legend([["geometric mean of clips", "var(--s1)"], ["each clip", "var(--muted)"]]);
    $("note").textContent = "";
    table(["version"].concat(lines.map(l => l.k), ["geo. mean"]), chain.map((c, i) => [short(c)].concat(lines.map(l => l.v[i]), [g[i]])));
+  } },
+ heat: { name: "Tuning heat map", init() { ctl(`<label>run <select id="h_s">${D.heat.map(h => `<option value="${h.key}">${h.label}</option>`).join("")}</select></label>
+   <label>measure <select id="h_m"><option value="bytes">size</option><option value="enc_s">encode time</option><option value="dec_s">decode time</option><option value="dec_mib">decoder memory (counted)</option></select></label>
+   <label>clips <select id="h_o"><option value="res">by group, then resolution</option><option value="name">by name</option></select></label>`); },
+  draw() {
+   const H0 = D.heat.find(h => h.key == val("h_s")), key = val("h_m");
+   const LIM = {bytes: 5, enc_s: 60, dec_s: 60, dec_mib: 100}[key], LIN = LIM / 50;
+   $("title").textContent = H0.label + " — " + {bytes: "size", enc_s: "encode time", dec_s: "decode time", dec_mib: "decoder memory"}[key] + " vs defaults";
+   $("q").textContent = "Each cell is one variant on one clip, relative to the default build on that clip. Blue = smaller/faster, orange = larger/slower, gray = no change. Colour is symmetric-log, saturating at ±" + LIM + "%. ✕ = not lossless or killed.";
+   const rows = H0.rows, base = new Map(rows.filter(r => r.variant == "base").map(r => [r.clip, r]));
+   const has = rows.some(r => r[key] != null);
+   let clips = [...base.keys()];
+   const meta = new Map(rows.map(r => [r.clip, r]));
+   clips.sort(val("h_o") == "name" ? (a, b) => a.localeCompare(b) : (a, b) => String(meta.get(a).group).localeCompare(String(meta.get(b).group)) || meta.get(a).W * meta.get(a).H - meta.get(b).W * meta.get(b).H || a.localeCompare(b));
+   const R = new Map(rows.map(r => [r.variant + "|" + r.clip, r]));
+   const rel = (v, k) => { const r = R.get(v + "|" + k), b = base.get(k); if (!r || r.status != "PASS" || !b || !r[key] || !b[key]) return r ? (r.status != "PASS" ? "fail" : null) : undefined; return (r[key] / b[key] - 1) * 100; };
+   const vars = [...new Set(rows.map(r => r.variant))].filter(v => v != "base").map(v => {
+     const xs = clips.map(k => rel(v, k)).filter(x => typeof x == "number"); return {v, g: xs.length ? (gm(xs.map(x => 1 + x / 100)) - 1) * 100 : NaN}; }).sort((a, b) => a.g - b.g);
+   const cw = Math.max(18, Math.min(64, 640 / clips.length)), rh = 24, L = 120, T = 130, W = L + cw * clips.length + 90, Hh = T + rh * vars.length + 12;
+   const svg = el("svg", {viewBox: `0 0 ${W} ${Hh}`, width: W, style: "max-width:100%;height:auto"});
+   const sl = v => Math.sign(v) * Math.min(1, Math.log1p(Math.abs(v) / LIN) / Math.log1p(LIM / LIN));
+   const col = v => { const t = sl(v), p = Math.round(Math.abs(t) * 100); return Math.abs(v) < 1e-9 ? "var(--mid)" : `color-mix(in oklab, var(${t < 0 ? "--s1" : "--s2"}) ${p}%, var(--mid))`; };
+   const short2 = k => k.replace(/_(\d+)x(\d+)$/, "");
+   clips.forEach((k, j) => { const x = L + j * cw + cw / 2; el("text", {x, y: T - 6, transform: `rotate(-55 ${x} ${T - 6})`}, svg, short2(k)); });
+   el("text", {x: L + cw * clips.length + 8, y: T - 6, class: "ink"}, svg, "geo. mean");
+   vars.forEach(({v, g}, i) => { const y = T + i * rh;
+     el("text", {x: L - 8, y: y + 16, "text-anchor": "end", class: "ink"}, svg, v);
+     clips.forEach((k, j) => { const x = L + j * cw, d = rel(v, k), e = el("g", {}, svg), r = R.get(v + "|" + k), b = base.get(k);
+       if (d === undefined) { el("text", {x: x + cw / 2, y: y + 16, "text-anchor": "middle"}, e, "·"); return; }
+       if (d === "fail") { el("rect", {x: x + 1, y: y + 1, width: cw - 2, height: rh - 2, rx: 2, fill: "var(--crit)"}, e); el("text", {x: x + cw / 2, y: y + 16, "text-anchor": "middle", style: "fill:#fff;font-weight:700"}, e, "✕"); }
+       else if (d === null) { el("rect", {x: x + 1, y: y + 1, width: cw - 2, height: rh - 2, rx: 2, fill: "none", stroke: "var(--grid)"}, e); }
+       else el("rect", {x: x + 1, y: y + 1, width: cw - 2, height: rh - 2, rx: 2, fill: col(d)}, e);
+       hover(e, `<b>${v}</b> on ${k}${r ? ` (${r.W}×${r.H}, ${r.frames} frames, ${r.group})` : ""}<br>` + (d === "fail" ? `status ${r.status}` : d == null ? "not measured" :
+         `${(d >= 0 ? "+" : "") + d.toFixed(3)}% vs defaults<br>size ${fmt(r.bytes / 1e6, 3)} MB vs ${fmt(b.bytes / 1e6, 3)} MB<br>encode ${fmt(r.enc_s)} s vs ${fmt(b.enc_s)} s` +
+         (r.dec_mib != null ? `<br>decoder ${fmt(r.dec_mib, 0)} MiB vs ${fmt(b.dec_mib, 0)} MiB (hist ${r.key_hist}, panel ${r.key_panel})` : ""))); });
+     el("text", {x: L + cw * clips.length + 8, y: y + 16, class: "lbl"}, svg, isNaN(g) ? "–" : (g >= 0 ? "+" : "") + g.toFixed(g == 0 || Math.abs(g) >= 1 ? 2 : 3) + "%"); });
+   $("chart").replaceChildren(svg);
+   legend([[`−${LIM}% or better`, "var(--s1)"], ["no change", "var(--mid)"], [`+${LIM}% or worse`, "var(--s2)"], ["not lossless / killed ✕", "var(--crit)"]]);
+   $("note").textContent = has ? `Rows sorted by geometric mean over the clips measured (best first). ${clips.length} clips, ${vars.length} variants. Timings come from parallel lanes and are noisier than sizes.` : "This run did not record this measure.";
+   table(["variant"].concat(clips.map(short2), ["geo. mean %"]), vars.map(({v, g}) => [v].concat(clips.map(k => { const d = rel(v, k); return d === undefined || d === null ? "–" : d === "fail" ? "FAIL" : +d.toFixed(3); }), [g])));
+  } },
+ memory: { name: "Memory frontier", init() { const P = [...new Set(D.q11_mem_frontier.map(r => r.panel))];
+   ctl(`<label>resolution class <select id="m_p">${P.map(p => `<option value="${p}">${p}</option>`).join("")}</select></label>`); },
+  draw() {
+   const P = val("m_p"), pts = D.q11_mem_frontier.filter(r => r.panel == P);
+   $("title").textContent = "Decoder memory vs size: " + P;
+   $("q").textContent = "Left = less decoder memory, down = smaller files. Panel depth and tile-history size are the two memory knobs; the lines walk each knob from off to large. Vertical scale is symmetric-log so ±0.01% and ±1% both show.";
+   const fam = v => v.startsWith("panel") ? "panel" : v.startsWith("hist") ? "hist" : v == "base" ? "base" : "other";
+   const FC = {panel: "var(--s1)", hist: "var(--s2)", base: "var(--text-primary)", other: "var(--s3)"};
+   const W = 860, H = 440, m = {l: 70, r: 120, t: 20, b: 46}, svg = el("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%"});
+   const L0 = 0.01, f = v => Math.sign(v) * Math.log10(1 + Math.abs(v) / L0);
+   const yv = pts.map(p => p.size_vs_base_pct), ylo = Math.min(-0.01, ...yv), yhi = Math.max(0.1, ...yv);
+   const xv = pts.map(p => p.dec_mib_geomean), xs = [Math.min(...xv) / 1.3, Math.max(...xv) * 1.3];
+   const [sx, sy0] = axes(W, H, m, xs, [f(ylo) - 0.15, f(yhi) + 0.15], true, false), sy = v => sy0(f(v));
+   const yt = [-1, -0.1, -0.01, 0, 0.01, 0.1, 1, 10].filter(v => v >= ylo * 1.01 - 1e-9 && v <= yhi * 1.4);
+   grid(svg, W, H, m, sx, sy, ticks(...xs, true), yt, "decoder memory, counted (MiB, geometric mean over clips, log)", "size vs defaults (%)", nice, v => (v > 0 ? "+" : "") + v + "%");
+   el("line", {x1: m.l, x2: W - m.r, y1: sy(0), y2: sy(0), stroke: "var(--text-secondary)"}, svg);
+   for (const F of ["panel", "hist"]) { const s = pts.filter(p => fam(p.variant) == F || p.variant == "base").sort((a, b) => a.dec_mib_geomean - b.dec_mib_geomean);
+     if (s.length > 1) el("polyline", {points: s.map(p => sx(p.dec_mib_geomean) + "," + sy(p.size_vs_base_pct)).join(" "), fill: "none", stroke: FC[F], "stroke-width": 2}, svg); }
+   for (const p of pts) { const g = el("g", {}, svg), x = sx(p.dec_mib_geomean), y = sy(p.size_vs_base_pct);
+     el("circle", {cx: x, cy: y, r: 13, fill: "transparent"}, g);
+     el("circle", {cx: x, cy: y, r: p.variant == "base" ? 6.5 : 5, fill: FC[fam(p.variant)], stroke: "var(--surface-1)", "stroke-width": 2}, g);
+     el("text", {x: x + 9, y: y - 8, class: "lbl"}, g, p.variant + " (" + p.used_hist_panel + ")");
+     hover(g, `<b>${p.variant}</b> · ${p.used_hist_panel}<br>decoder ${fmt(p.dec_mib_geomean, 1)} MiB (geo. mean of ${p.clips} clips)<br>size ${p.size_vs_base_pct >= 0 ? "+" : ""}${p.size_vs_base_pct.toFixed(3)}% vs defaults`); }
+   $("chart").replaceChildren(svg); legend([["defaults (h17, panel 16 or budgeted)", "var(--text-primary)"], ["panel depth", "var(--s1)"], ["tile history", "var(--s2)"], ["both large / no budget", "var(--s3)"]]);
+   $("note").textContent = "Shipped: panel budget 128 MiB with floor 4 cuts the default decoder to 293 MiB at 4K (from 553), 262 MiB on tall screens (from 406) and 777 MiB at 8K (from 872), with bytes identical within 0.001%. Points here are the runs before the budget; nobud_p16 is the unbudgeted panel 16.";
+   table(["variant", "hist / panel used", "decoder MiB", "size vs defaults %", "clips"], pts.map(p => [p.variant, p.used_hist_panel, p.dec_mib_geomean, +p.size_vs_base_pct.toFixed(3), p.clips]));
+  } },
+ speed: { name: "Speed vs resolution", init() { ctl(`<label>measure <select id="s_m"><option value="enc_fps">encode fps</option><option value="dec_fps">decode fps</option><option value="enc_rss_mb">encoder peak RSS (MB)</option><option value="dec_mib">decoder memory, counted (MiB)</option></select></label>`); },
+  draw() {
+   const key = val("s_m"), R = D.speed_res.filter(r => r.status == "PASS" && r[key]);
+   $("title").textContent = "How speed and memory scale with resolution";
+   $("q").textContent = "One dot per clip and thread count; lines join the geometric mean at each resolution. Defaults (h17, panel 16), 20 frames.";
+   const W = 860, H = 420, m = {l: 64, r: 110, t: 16, b: 46}, svg = el("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%"});
+   const mp = r => r.W * r.H / 1e6, xv = R.map(mp), yv = R.map(r => r[key]);
+   const xs = [Math.min(...xv) / 1.4, Math.max(...xv) * 1.4], ys = [Math.min(...yv) / 1.5, Math.max(...yv) * 1.5];
+   const [sx, sy] = axes(W, H, m, xs, ys, true, true);
+   grid(svg, W, H, m, sx, sy, ticks(...xs, true), ticks(...ys, true), "megapixels per frame (log)", {enc_fps: "encode fps", dec_fps: "decode fps", enc_rss_mb: "encoder RSS MB", dec_mib: "decoder MiB"}[key] + " (log)", nice, nice);
+   const TH = [...new Set(R.map(r => r.threads))].sort((a, b) => a - b), TC = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--s4, #f2a600)"];
+   TH.forEach((t, ti) => { const by = new Map(); R.filter(r => r.threads == t).forEach(r => { const k = mp(r); by.set(k, (by.get(k) || []).concat([r[key]])); });
+     const line = [...by.entries()].sort((a, b) => a[0] - b[0]).map(([k, v]) => [k, gm(v)]);
+     el("polyline", {points: line.map(([k, v]) => sx(k) + "," + sy(v)).join(" "), fill: "none", stroke: TC[ti], "stroke-width": 2}, svg);
+     const lst = line.at(-1); el("text", {x: sx(lst[0]) + 10, y: sy(lst[1]) + 4, class: "lbl"}, svg, t + (t == 1 ? " thread" : " threads"));
+     R.filter(r => r.threads == t).forEach(r => { const g = el("g", {}, svg), x = sx(mp(r)), y = sy(r[key]);
+       el("circle", {cx: x, cy: y, r: 11, fill: "transparent"}, g); el("circle", {cx: x, cy: y, r: 4.5, fill: TC[ti], stroke: "var(--surface-1)", "stroke-width": 2}, g);
+       hover(g, `<b>${r.clip}</b> · ${t} thread${t > 1 ? "s" : ""}<br>encode ${fmt(r.enc_fps)} fps · decode ${fmt(r.dec_fps)} fps<br>encoder RSS ${fmt(r.enc_rss_mb, 0)} MB · decoder ${fmt(r.dec_mib, 0)} MiB counted<br>hist ${r.key_hist}, panel ${r.key_panel}`); }); });
+   $("chart").replaceChildren(svg); legend(TH.map((t, i) => [t + (t == 1 ? " thread" : " threads"), TC[i]]));
+   $("note").textContent = "Decoder memory is the codec's counted allocation (what mem_limit caps); RSS includes the harness's frame buffers.";
+   table(["clip", "threads", "W", "H", "enc fps", "dec fps", "enc RSS MB", "dec MiB"], R.map(r => [r.clip, r.threads, r.W, r.H, r.enc_fps, r.dec_fps, r.enc_rss_mb, r.dec_mib]));
+  } },
+ v1step: { name: "V1 step", init() { ctl(`<label>chart <select id="v1_c"><option value="ver">header coding vs v10split (size)</option><option value="enc">encoder speed work (instructions)</option></select></label>`); },
+  draw() {
+   const c = val("v1_c"); let rows, lab, hov;
+   if (c == "ver") { rows = D.q13_v1_version.map(r => ({k: r.clip, v: r.change_pct, r})).sort((a, b) => a.v - b.v);
+     $("title").textContent = "What V1 header coding changed, per clip";
+     $("q").textContent = "Bytes of the V1 build relative to v10split (the build before header coding). Blue = smaller. 60 frames per clip, all lossless.";
+     lab = v => v.toFixed(2) + "%"; hov = x => `<b>${x.k}</b><br>${x.r.v10split_bytes.toLocaleString()} → ${x.r.current_bytes.toLocaleString()} bytes<br>${x.v.toFixed(3)}%`;
+   } else { rows = []; let sec = "";
+     for (const ln of D.notes.encoder_speed.split("\n")) { if (/^\d\./.test(ln)) sec = ln.includes("LB") ? "lower bound (rejected)" : "G-channel cost cache (shipped)";
+       const mm = ln.match(/^\s+(\w+)(?: \w+)?:?\s.*?([\d.]+) G -> ([\d.]+) G/); if (mm) rows.push({k: mm[1] + " · " + sec, v: (mm[3] / mm[2] - 1) * 100, a: +mm[2], b: +mm[3]}); }
+     $("title").textContent = "Encoder speed work: instruction counts";
+     $("q").textContent = "Encoder instructions (callgrind, 3 frames, defaults) relative to the build before each change. Blue = fewer instructions. Both keep bytes identical.";
+     lab = v => (v > 0 ? "+" : "") + v.toFixed(1) + "%"; hov = x => `<b>${x.k}</b><br>${x.a} G → ${x.b} G instructions<br>${lab(x.v)}`; }
+   const W = 860, rh = 28, L = 260, H = 40 + rh * rows.length, svg = el("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%"});
+   const ext = Math.max(...rows.map(x => Math.abs(x.v))) * 1.2, sx = v => L + (W - L - 60) / 2 + v / ext * ((W - L - 60) / 2);
+   el("line", {x1: sx(0), x2: sx(0), y1: 10, y2: H - 10, stroke: "var(--text-secondary)"}, svg);
+   rows.forEach((x, i) => { const y = 20 + i * rh, g = el("g", {}, svg), z = sx(0), e = sx(x.v);
+     el("rect", {x: L - 250, y, width: W, height: rh - 4, fill: "transparent"}, g);
+     el("text", {x: L - 10, y: y + 15, "text-anchor": "end", class: "ink"}, g, x.k);
+     el("rect", {x: Math.min(z, e), y: y + 2, width: Math.max(1, Math.abs(e - z)), height: rh - 10, rx: 3, fill: x.v <= 0 ? "var(--s1)" : "var(--s2)"}, g);
+     el("text", {x: e + (x.v >= 0 ? 6 : -6), y: y + 15, "text-anchor": x.v >= 0 ? "start" : "end", class: "lbl"}, g, lab(x.v)); hover(g, hov(x)); });
+   $("chart").replaceChildren(svg); legend([["smaller / fewer", "var(--s1)"], ["larger / more", "var(--s2)"]]);
+   const g = gm(rows.map(x => 1 + x.v / 100));
+   $("note").textContent = c == "ver" ? `Geometric mean ${((g - 1) * 100).toFixed(2)}% over ${rows.length} clips; every clip is smaller.` : "Remaining 4K encoder profile: chan_cost 41%, sub-pel interpolation 18%. Next: share sub-pel interpolation between the SAD search and the exact pass; order candidates best-first.";
+   table(c == "ver" ? ["clip", "v10split bytes", "V1 bytes", "change %"] : ["clip · change", "before G", "after G", "change %"],
+     rows.map(x => c == "ver" ? [x.k, x.r.v10split_bytes, x.r.current_bytes, +x.v.toFixed(3)] : [x.k, x.a, x.b, +x.v.toFixed(2)]));
   } },
  stress: { name: "Stress", init() { ctl(``); },
   draw() {

@@ -6,8 +6,9 @@ All numbers are measured on this machine:
 
 Method and reproduction: [README.md](README.md). Raw tables: `results/*.csv`. Charts: `charts/*.png` (and `.svg`).
 
-Interactive: `dashboard.html` (Overview, Compare any two configurations, Frontier per clip, Versions, Stress,
-Reliability; hover for values, table view, light/dark). Chart panel, one question each:
+Interactive: `dashboard.html` (Overview, Compare any two configurations, Frontier per clip, Versions, Tuning heat
+map (any tuning or V1 run; size, encode/decode time or decoder memory), Memory frontier (per resolution class), Speed vs
+resolution, V1 step (header coding, encoder speed), Stress, Reliability; hover for values, table view, light/dark). Chart panel, one question each:
 
 | question | chart |
 |---|---|
