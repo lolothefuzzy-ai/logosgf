@@ -143,6 +143,7 @@ struct lp_ctx {
     uint32_t *hnext, *hhead, *hfr; /* bucket chains (hcap buckets), per-slot frame stamp */
     uint32_t *hidx;           /* decoder: per tile, store slot of a HIST tile */
     uint64_t *hkey_t; int *htile; /* store update scratch: hashes / indices of the frame's changed tiles */
+    unsigned tgen; /* encoder: generation of the cost tables (unique across contexts; keys the G-cost cache) */
     int frame_no, cc_prev_pct; /* encoder: frames coded since key; % of payload tiles cross-channel last frame */
     /* v0.10 encoder: phase-correlation global vector candidates (G channel decimated by pcd, FFT pcn x pcm) */
     int pc_quiet, npcv, pcvx[2], pcvy[2]; /* gate: frames in a row PC's own vectors went unused; this frame's PC-only vectors */
@@ -1021,6 +1022,7 @@ static void model_tables(lp_ctx *c, int enc) { /* tables from c->cnt as it is */
         for (int s = 0; s < NS; s++) w[s] = c->cnt[ctx][s];
         norm_ctx(c, ctx, w, enc);
     }
+    if (enc) { static unsigned gen; c->tgen = __atomic_add_fetch(&gen, 1, __ATOMIC_RELAXED); }
 }
 static void model_renorm(lp_ctx *c, int enc) { renorm_counts(c->cnt); model_tables(c, enc); }
 static void model_frame_start(lp_ctx *c, int key, int enc) {
@@ -1149,6 +1151,22 @@ static int chan_cost(const lp_ctx *c, const uint8_t *v, const uint8_t *mg, const
 
 /* Branch-and-bound candidate evaluation with the real coder's cost: finish the residual and add the cost
    channel by channel (G first; R/B use G for cross-channel and for context). Abandon once off + partial >= best. */
+#ifndef LP_GCACHE
+#define LP_GCACHE 1 /* G-channel cost cache: each candidate is evaluated without and with cross-channel prediction, and G
+                       is identical in both (cc changes R and B only); the second evaluation reuses G's exact cost */
+#endif
+/* exact G cost, remembered per thread for the last G residual seen (keyed by content and cost-table generation) */
+static int g_cost(const lp_ctx *c, const uint8_t *g, uint8_t *m, uint8_t *z) {
+#if LP_GCACHE
+    static _Thread_local struct { unsigned gen; int cost; uint8_t g[TP]; mag_t m; uint8_t z[16]; } k;
+    if (k.gen == c->tgen && c->tgen && !memcmp(k.g, g, TP)) { memcpy(m, k.m, sizeof k.m); memcpy(z, k.z, 16); return k.cost; }
+    k.cost = chan_cost(c, g, NULL, NULL, m, z); k.gen = c->tgen;
+    memcpy(k.g, g, TP); memcpy(k.m, m, sizeof k.m); memcpy(k.z, z, 16);
+    return k.cost;
+#else
+    return chan_cost(c, g, NULL, NULL, m, z);
+#endif
+}
 static int eval_bounded(const lp_ctx *c, uint8_t d[3][TP], int is_xor, int cc, uint8_t out[3][TP], int off, int best) {
     static const int ord[3] = {1, 0, 2};
     mag_t m[3];
@@ -1159,7 +1177,8 @@ static int eval_bounded(const lp_ctx *c, uint8_t d[3][TP], int is_xor, int cc, u
         if (is_xor) memcpy(out[ch], d[ch], TP);
         else if (ch == 1) for (int i = 0; i < TP; i++) out[1][i] = zz8(d[1][i]);
         else for (int i = 0; i < TP; i++) out[ch][i] = zz8((uint8_t)(d[ch][i] - (cc ? d[1][i] : 0)));
-        tot += ch == 1 ? chan_cost(c, out[1], NULL, NULL, m[1], z[1]) : chan_cost(c, out[ch], m[1], z[1], m[ch], z[ch]);
+        if (ch == 1) tot += g_cost(c, out[1], m[1], z[1]);
+        else tot += chan_cost(c, out[ch], m[1], z[1], m[ch], z[ch]);
         if (tot >= best) return INT_MAX;
     }
     return tot;

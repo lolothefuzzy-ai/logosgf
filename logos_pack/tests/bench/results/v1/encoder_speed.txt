@@ -1,0 +1,26 @@
+Encoder speed, round 1 (Dec 2026). Instruction counts: callgrind, -O3 -march=x86-64-v3, 3 frames, defaults, encoder only (lp_encode inclusive).
+
+1. Lower-bound pre-check (LP_LB, rejected, code removed)
+   Per pixel, the cheapest symbol cost over every context it could use, plus the cheapest zero-block flag cost.
+   Candidates whose bound reached the best cost so far were skipped (decisions provably identical).
+   Bytes were identical, but the bound is too loose: context is most of what the model knows.
+     csgo:   chan_cost calls 411k -> 400k (-3%); encoder 16.64 G -> 18.73 G (+12.6%)
+     smithy: encoder 9.85 G -> 11.01 G (+11.8%)
+
+2. G-channel cost cache (LP_GCACHE=1, shipped, v10gc)
+   Each candidate is costed without and with cross-channel prediction, and its G residual is identical in both
+   (cc changes R and B only). The exact G cost, magnitude plane and zero flags are now reused. The cache is per
+   thread, keyed by the G residual's bytes and a global cost-table generation, so it is exact and independent of
+   thread scheduling.
+     smithy 1080p     9.836 G -> 9.293 G  (-5.5%)
+     csgo 1080p      16.630 G -> 15.773 G (-5.2%)
+     starcraft 720p   6.418 G -> 6.075 G  (-5.3%)
+   Bytes identical vs v10hr on all 10 tuning clips (12 frames, 1 and 4 threads) and on text_scroll and shake
+   (30 frames, 4 threads). test_pack clean under gcc -Werror, ASan+UBSan, TSan and clang -Werror.
+
+Remaining encoder profile (4K, results/v1/hires_profile.txt):
+- chan_cost of R/B per candidate;
+- sub-pel interpolation (fetch_sub, 18%), recomputed per filter and position;
+- intra operators x cc (up to 7 exact evaluations per coded tile).
+Next candidates: share the sub-pel interpolation between the SAD search and the exact pass; order candidates
+best-first so the bound tightens sooner.

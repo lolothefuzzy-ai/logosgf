@@ -259,3 +259,64 @@ def q15_16():
 
 if __name__ == "__main__":
     q11(); q12(); q13(); q14(); q15_16()
+
+
+# ---------------- q17 / q18: tuning-matrix heat maps ----------------
+def _heat(rows, fname, ttl, sub, group_order=None):
+    import numpy as np
+    from matplotlib.colors import LinearSegmentedColormap, SymLogNorm
+    vs = [v for v in dict.fromkeys(r["variant"] for r in rows) if v != "base"]
+    def gkey(r): return (group_order.index(r["group"]) if group_order and r["group"] in group_order else 0)
+    cl = sorted(dict.fromkeys(r["clip"] for r in rows), key=lambda k: (gkey(next(r for r in rows if r["clip"] == k)), k))
+    cell = {(r["variant"], r["clip"]): float(r["vs_base_pct"]) for r in rows if r.get("vs_base_pct") not in ("", None)}
+    M = np.array([[cell.get((v, k), np.nan) for k in cl] for v in vs])
+    cmap = LinearSegmentedColormap.from_list("div", ["#0f4a96", "#519ced", "#cce3fd", "#efefef", "#fbd3bd", "#f47230", "#a3420f"])
+    cmap.set_bad("#ffffff")
+    norm = SymLogNorm(linthresh=0.1, linscale=1.0, vmin=-5, vmax=5, base=10)
+    fig, ax = plt.subplots(figsize=(0.3 * len(cl) + 3.2, 0.3 * len(vs) + 2.2))
+    ax.grid(False)
+    im = ax.imshow(M, cmap=cmap, norm=norm, aspect="auto", interpolation="nearest")
+    for i in range(len(vs)):
+        for j in range(len(cl)):
+            v = M[i, j]
+            if not np.isnan(v) and abs(v) >= 0.5:
+                ax.text(j, i, f"{v:+.0f}" if abs(v) >= 9.5 else f"{v:+.1f}", ha="center", va="center", fontsize=5.5,
+                        color="#ffffff" if abs(v) >= 2 else INK)
+    ax.set_xticks(range(len(cl))); ax.set_xticklabels([base_name(k) for k in cl], rotation=60, ha="right", fontsize=7)
+    ax.set_yticks(range(len(vs))); ax.set_yticklabels(vs, fontsize=7.5)
+    ax.set_xticks(np.arange(-.5, len(cl), 1), minor=True); ax.set_yticks(np.arange(-.5, len(vs), 1), minor=True)
+    ax.grid(which="minor", color=SURF, linewidth=1.5); ax.tick_params(which="minor", length=0)
+    if group_order:  # separators between clip groups
+        gs = [gkey(next(r for r in rows if r["clip"] == k)) for k in cl]
+        for j in range(1, len(cl)):
+            if gs[j] != gs[j - 1]: ax.axvline(j - .5, color=INK, lw=1.2)
+    cb = fig.colorbar(im, ax=ax, fraction=0.025, pad=0.01, ticks=[-5, -1, -0.1, 0, 0.1, 1, 5])
+    cb.ax.set_yticklabels(["−5%", "−1%", "−0.1%", "0", "+0.1%", "+1%", "+5%"], fontsize=7); cb.outline.set_visible(False)
+    cb.set_label("size vs shipped settings (blue = smaller)", fontsize=8, color=INK2)
+    title(fig, ttl, sub)
+    save(fig, fname)
+
+
+def q17():
+    p = os.path.join(HERE, "..", "results", "tune_cells.csv")
+    if os.path.exists(p):
+        rows = list(csv.DictReader(open(p)))
+        _heat(rows, "q17_tune_heatmap", "Tuning matrix: every encoder knob, one step each way, on every clip",
+              "v10sk, ≤120 frames, h17, 1 slice. Left of the line: the 10 tuning clips (+ value-mapped); right: 24 synthetic "
+              "stress clips (held out). Numbers on cells with |Δ| ≥ 0.5%", ["tuned", "held-out"])
+
+
+def q18():
+    rows = []
+    for sub in ("mem_small", "modes_small", "hires_4k", "hires_4kscr", "hires_8k"):
+        for r in load(sub):
+            r = dict(r); r["group"] = sub.split("_")[0] if not sub.startswith("hires") else "hires"
+            rows.append(r)
+    if rows:
+        _heat(rows, "q18_v1_heatmap", "V1 matrix on unseen clips: memory, presets and high-resolution variants",
+              "AOM CTC 4:4:4 sources none of the constants were tuned on. Left: ≤ 1080p and tall screens (60 frames); right: "
+              "4K / 8K (10–60 frames). Empty = not run at that size", ["mem", "modes", "hires"])
+
+
+if __name__ == "__main__":
+    q17(); q18()

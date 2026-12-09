@@ -25,6 +25,8 @@ Reliability; hover for values, table view, light/dark). Chart panel, one questio
 | V1: did header coding hold on unseen data? | `charts/q13_v1_version` |
 | V1: what do presets / value-map modes cost? | `charts/q14_v1_modes` |
 | V1: speed and memory vs resolution | `charts/q15_speed_res`, `q16_mem_res` |
+| Heat map: every knob × every clip (tuning matrix) | `charts/q17_tune_heatmap` |
+| Heat map: V1 variants × unseen clips | `charts/q18_v1_heatmap` |
 
 ## V1 held-out set, 1080p preset (Dec 2026; spec §63)
 
@@ -47,6 +49,10 @@ auto slices. 209 cells, all lossless. Data: `results/v1/`; charts `q11`–`q16`.
 - At 4K/8K (camera and a 4K screen mosaic), panel depth 4–5 equals 16 to within 0.001%, and history off costs ≤ 0.02%.
 - The encoder panel budget is now 128 MiB with a floor of 4 frames.
 - Effect: decoder memory 4K 553 → 293 MiB, 8K 872 → 777 MiB. Bytes are identical on all 17 V1 clips except 8K (+0.001%).
+
+**Encoder speed (v10gc):**
+- A G-channel cost cache cuts encoder instructions by 5.2–5.5% with identical bytes.
+- A lower-bound pre-check was tried and rejected: the bound was too loose and cost +12% (`results/v1/encoder_speed.txt`).
 
 **Presets dialed for V1 (1080p):**
 - **default**: hist 17, panel 16, vmap 0 (trial), mem_limit 1 GiB, auto slices, fast 0.
