@@ -37,7 +37,7 @@ H2H_CODECS = [
 
 def build_pareto_svg(matrix: dict) -> str:
     W, H = 960, 480
-    pad = {"l": 70, "r": 30, "t": 48, "b": 56}
+    pad = {"l": 70, "r": 30, "t": 64, "b": 62}
     pts = []
     for c in matrix["clips"]:
         for r in c["runs"]:
@@ -64,8 +64,14 @@ def build_pareto_svg(matrix: dict) -> str:
 
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" style="background:#0d1117;font-family:system-ui,Segoe UI,sans-serif">',
-        '<text x="70" y="26" fill="#e6edf3" font-size="16" font-weight="700">LOGOS v6.3 (AVX2) — Decode Speed vs. Lossless Savings % Across All 22 Clips (116 Runs, SHA-256 Exact)</text>',
+        '<text x="70" y="24" fill="#e6edf3" font-size="16" font-weight="700">LOGOS v6.3 (AVX2) — Decode Speed vs. Lossless Savings % Across All 22 Clips (116 Runs, SHA-256 Exact)</text>',
     ]
+    lx = 70
+    for cfg, col in CFG_COLORS.items():
+        short = cfg.replace("_noIBC_noGF", "").replace("_IBC12_noGF", "").replace("_IBC12_GF", "_GF").replace("_IBC14_1w_GF", "_64K_1w")
+        out.append(f'<circle cx="{lx}" cy="44" r="4.5" fill="{col}"/><text x="{lx+9}" y="48" fill="#c9d1d9" font-size="10.5">{html.escape(short)}</text>')
+        lx += 135
+
     for yv in [40, 55, 70, 85, 100]:
         yy = sy(yv)
         out.append(f'<line x1="{pad["l"]}" y1="{yy:.1f}" x2="{W-pad["r"]}" y2="{yy:.1f}" stroke="#21262d"/>')
@@ -75,7 +81,7 @@ def build_pareto_svg(matrix: dict) -> str:
         if pad["l"] <= xp <= W - pad["r"]:
             out.append(f'<line x1="{xp:.1f}" y1="{pad["t"]}" x2="{xp:.1f}" y2="{H-pad["b"]}" stroke="#21262d"/>')
             out.append(f'<text x="{xp:.1f}" y="{H-pad["b"]+18}" fill="#8b949e" font-size="11" text-anchor="middle">{tick}</text>')
-    out.append(f'<text x="{(W+pad["l"])/2:.1f}" y="{H-14}" fill="#8b949e" font-size="12" text-anchor="middle">Decode Throughput (MB/s, log10 scale)</text>')
+    out.append(f'<text x="{(W+pad["l"])/2:.1f}" y="{H-16}" fill="#8b949e" font-size="12" text-anchor="middle">Decode Throughput (MB/s, log10 scale)</text>')
 
     p_line = " ".join(f'{sx(r["dec_mbs"]):.1f},{sy(r["sav_pct"]):.1f}' for _, r in pareto)
     out.append(f'<polyline fill="none" stroke="#8b949e" stroke-width="1.5" stroke-dasharray="5 4" points="{p_line}"/>')
@@ -85,12 +91,6 @@ def build_pareto_svg(matrix: dict) -> str:
         cx, cy = sx(r["dec_mbs"]), sy(r["sav_pct"])
         out.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="4.8" fill="{col}" stroke="#0d1117" stroke-width="1" opacity="0.88"/>')
 
-    # Legend
-    lx = 70
-    for cfg, col in CFG_COLORS.items():
-        short = cfg.replace("_noIBC_noGF", "").replace("_IBC12_noGF", "").replace("_IBC12_GF", "_GF").replace("_IBC14_1w_GF", "_64K_1w")
-        out.append(f'<circle cx="{lx}" cy="{H-38}" r="4.5" fill="{col}"/><text x="{lx+9}" y="{H-34}" fill="#c9d1d9" font-size="10.5">{html.escape(short)}</text>')
-        lx += 135
     out.append("</svg>")
     return "\n".join(out)
 
