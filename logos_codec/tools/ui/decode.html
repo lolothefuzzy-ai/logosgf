@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>LOGOS Decoupled Decoder (/decode) — Independent Playback &amp; Verification</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#2f81f7; --ok:#3fb950; --bad:#f85149; }
+  * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, sans-serif; }
+  body { margin:0; padding:24px; background:var(--bg); color:var(--text); }
+  .wrap { max-width:1100px; margin:0 auto; }
+  h1 { margin:0 0 6px; font-size:20px; }
+  .sub { color:var(--muted); font-size:13px; margin-bottom:20px; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
+  .box { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:20px; }
+  .box h2 { margin:0 0 14px; font-size:16px; border-bottom:1px solid var(--border); padding-bottom:8px; }
+  .drop { border:2px dashed var(--border); border-radius:8px; padding:22px; text-align:center; color:var(--muted); cursor:pointer; }
+  .drop.drag { border-color:var(--accent); color:var(--text); }
+  .kv { display:grid; grid-template-columns:150px 1fr; gap:6px 10px; font-size:13px; margin-top:12px; }
+  .kv .k { color:var(--muted); }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size:12px; word-break:break-all; }
+  canvas { max-width:100%; background:#010409; border:1px solid var(--border); border-radius:6px; image-rendering:pixelated; }
+  .hex { background:#010409; border:1px solid var(--border); border-radius:6px; padding:10px; font-family:ui-monospace, Consolas, monospace; font-size:11px; color:#a5d6ff; max-height:180px; overflow:auto; }
+  .banner { padding:10px 14px; border-radius:6px; font-weight:600; font-size:13px; margin-top:12px; }
+  .banner.pass { background:rgba(63,185,80,.15); border:1px solid var(--ok); color:var(--ok); }
+  .banner.fail { background:rgba(248,81,73,.15); border:1px solid var(--bad); color:var(--bad); }
+  button { background:var(--accent); color:#fff; border:none; border-radius:6px; padding:9px 14px; font-weight:600; cursor:pointer; margin-top:10px; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>LOGOS Decoupled Decoder &amp; Playback <span style="color:var(--muted);font-weight:400;">(/decode)</span></h1>
+  <div class="sub">Independent session: reads ONLY a <code>.logos</code> file from disk, verifies CRC32 + bitstream bounds, and reconstructs exact output.</div>
+  <div class="grid">
+    <div class="box">
+      <h2>1. Load <code>.logos</code> File From Disk</h2>
+      <div id="dropLogos" class="drop">Drop a <code>.logos</code> file here (or click to pick)<input id="logosInput" type="file" accept=".logos" style="display:none"></div>
+      <div id="decStatus" class="mono" style="margin-top:8px;color:var(--muted);"></div>
+
+      <div class="kv">
+        <div class="k">Original Name</div><div id="dOrig" class="mono">—</div>
+        <div class="k">Dimensions / Type</div><div id="dDims" class="mono">—</div>
+        <div class="k">Raw / .logos Size</div><div id="dSize" class="mono">—</div>
+        <div class="k">Payload CRC32</div><div id="dCrc" class="mono">—</div>
+        <div class="k">Decode Speed</div><div id="dSpeed" class="mono">—</div>
+        <div class="k">Output SHA-256</div><div id="dSha" class="mono">—</div>
+      </div>
+
+      <button id="btnSaveRaw" disabled>Download Reconstructed Raw Output</button>
+
+      <h2 style="margin-top:20px;">2. Compare Against Original (Optional)</h2>
+      <input id="origInput" type="file" style="width:100%;padding:8px;background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:6px;">
+      <div id="verifyBanner"></div>
+    </div>
+
+    <div class="box">
+      <h2>3. Reconstructed Media / Hex Preview</h2>
+      <div id="previewArea" style="min-height:220px;display:flex;align-items:center;justify-content:center;flex-direction:column;">
+        <span style="color:var(--muted);font-size:13px;">Load a <code>.logos</code> file to decode and inspect.</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const dropLogos  = document.getElementById('dropLogos');
+const logosInput = document.getElementById('logosInput');
+const origInput  = document.getElementById('origInput');
+const btnSave    = document.getElementById('btnSaveRaw');
+let decodedSha256 = null;
+let decodedB64    = null;
+let decodedName   = 'reconstructed.bin';
+
+dropLogos.onclick = () => logosInput.click();
+dropLogos.ondragover = e => { e.preventDefault(); dropLogos.classList.add('drag'); };
+dropLogos.ondragleave = () => dropLogos.classList.remove('drag');
+dropLogos.ondrop = e => { e.preventDefault(); dropLogos.classList.remove('drag'); if (e.dataTransfer.files[0]) decodeFile(e.dataTransfer.files[0]); };
+logosInput.onchange = () => { if (logosInput.files[0]) decodeFile(logosInput.files[0]); };
+
+function bufToB64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+async function decodeFile(f) {
+  const st = document.getElementById('decStatus');
+  st.textContent = `Decoding ${f.name}...`;
+  try {
+    const b64 = bufToB64(await f.arrayBuffer());
+    const resp = await fetch('/api/decode', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({logos_b64: b64}) });
+    const d = await resp.json();
+    if (!d.ok) throw new Error(d.error || 'Decode failed');
+    decodedSha256 = d.output_sha256;
+    decodedB64    = d.reconstructed_b64;
+    decodedName   = d.orig_name || 'reconstructed.bin';
+
+    document.getElementById('dOrig').textContent  = d.orig_name;
+    document.getElementById('dDims').textContent  = d.width ? `${d.width}x${d.height} (type ${d.payload_type})` : `type ${d.payload_type}`;
+    document.getElementById('dSize').textContent  = `${d.raw_bytes.toLocaleString()} B (from ${d.logos_bytes.toLocaleString()} B .logos)`;
+    document.getElementById('dCrc').textContent   = d.crc32_hex;
+    document.getElementById('dSpeed').textContent = `${d.dec_ms} ms (${d.dec_mbs} MB/s)`;
+    document.getElementById('dSha').textContent   = d.output_sha256;
+    btnSave.disabled = false;
+
+    const pv = document.getElementById('previewArea');
+    pv.innerHTML = '';
+    if (d.preview_kind === 'image') {
+      const img = new Image();
+      img.onload = () => {
+        const cv = document.createElement('canvas');
+        cv.width = img.width; cv.height = img.height;
+        cv.getContext('2d').drawImage(img, 0, 0);
+        pv.appendChild(cv);
+      };
+      img.src = d.preview_data_url;
+    } else if (d.preview_kind === 'audio') {
+      const au = document.createElement('audio');
+      au.controls = true; au.src = d.preview_data_url;
+      pv.appendChild(au);
+    } else {
+      const pre = document.createElement('div');
+      pre.className = 'hex';
+      pre.style.width = '100%';
+      pre.textContent = d.hex_preview || '(empty)';
+      pv.appendChild(pre);
+    }
+    st.textContent = 'Decoded cleanly & CRC32 verified.';
+  } catch (err) {
+    st.textContent = 'Error: ' + err.message;
+  }
+}
+
+btnSave.onclick = () => {
+  if (!decodedB64) return;
+  const bin = atob(decodedB64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([arr], { type: 'application/octet-stream' }));
+  a.download = decodedName;
+  a.click();
+};
+
+origInput.onchange = async () => {
+  const f = origInput.files[0];
+  const bn = document.getElementById('verifyBanner');
+  if (!f || !decodedSha256) return;
+  const resp = await fetch('/api/hash_raw', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ filename: f.name, file_b64: bufToB64(await f.arrayBuffer()) })
+  });
+  const d = await resp.json();
+  if (d.ok && d.sha256 === decodedSha256) {
+    bn.className = 'banner pass';
+    bn.textContent = `PASS: 100% Bit-Exact SHA-256 Match (${decodedSha256.slice(0, 16)}...)`;
+  } else {
+    bn.className = 'banner fail';
+    bn.textContent = `MISMATCH: decoded=${decodedSha256.slice(0, 16)}... vs orig=${(d.sha256||'').slice(0, 16)}...`;
+  }
+};
+</script>
+</body>
+</html>

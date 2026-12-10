@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>LOGOS Encoder (/encode) — Pre-Decode Artifact Generator</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#2f81f7; --ok:#3fb950; }
+  * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, sans-serif; }
+  body { margin:0; padding:24px; background:var(--bg); color:var(--text); }
+  h1 { margin:0 0 6px; font-size:20px; }
+  .sub { color:var(--muted); font-size:13px; margin-bottom:20px; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:20px; max-width:1200px; margin:0 auto; }
+  .box { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:20px; }
+  .box h2 { margin:0 0 14px; font-size:16px; border-bottom:1px solid var(--border); padding-bottom:8px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  select, input[type=file] { width:100%; padding:8px; background:#0d1117; color:var(--text); border:1px solid var(--border); border-radius:6px; }
+  .drop { border:2px dashed var(--border); border-radius:8px; padding:20px; text-align:center; color:var(--muted); margin-top:10px; cursor:pointer; }
+  .drop.drag { border-color:var(--accent); color:var(--text); }
+  .checks { display:flex; gap:14px; flex-wrap:wrap; margin:12px 0; font-size:13px; }
+  .checks label { display:flex; align-items:center; gap:6px; margin:0; color:var(--text); cursor:pointer; }
+  button { background:var(--accent); color:#fff; border:none; border-radius:6px; padding:10px 16px; font-weight:600; cursor:pointer; }
+  button.sec { background:#21262d; border:1px solid var(--border); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .card { background:#0d1117; border:1px solid var(--border); border-radius:8px; padding:14px; margin-bottom:14px; }
+  .kv { display:grid; grid-template-columns:160px 1fr; gap:6px 10px; font-size:13px; }
+  .kv .k { color:var(--muted); }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size:12px; word-break:break-all; }
+  .hex { background:#010409; border:1px solid var(--border); border-radius:6px; padding:10px; font-family:ui-monospace, Consolas, monospace; font-size:11px; color:#79c0ff; max-height:110px; overflow:auto; }
+  .row-actions { display:flex; gap:10px; align-items:center; margin-top:12px; flex-wrap:wrap; }
+</style>
+</head>
+<body>
+<div style="max-width:1200px;margin:0 auto;">
+  <h1>LOGOS Standalone Encoder <span style="color:var(--muted);font-weight:400;">(/encode)</span></h1>
+  <div class="sub">Strict Pre-Decode Separation: encodes raw input to a downloadable <code>.logos</code> file on disk with zero shared decoder memory.</div>
+  <div class="grid">
+    <!-- Box 1: Input -->
+    <div class="box">
+      <h2>1. File Input &amp; Encode Controls</h2>
+      <label>Preset Test Corpus (<code>./test_inputs/</code>)</label>
+      <select id="presetSel"><option value="">-- Select a preset or drop a file below --</option></select>
+
+      <div id="dropZone" class="drop">Drop any local PNG, WAV, or binary file here (or click to pick)<input id="fileInput" type="file" style="display:none"></div>
+      <div id="chosenFile" class="mono" style="margin-top:8px;color:var(--ok);"></div>
+
+      <label>Codec Profile</label>
+      <select id="profileSel">
+        <option value="ultra_fast">Ultra-Fast Video (AVX2 Mixed d2f/dxdy / 32x32)</option>
+        <option value="balanced" selected>Balanced (v6.3 + 8x8 IBC)</option>
+        <option value="hybrid_gf">Hybrid Structured (Quad-Adaptive GF + Rice)</option>
+        <option value="diff1d">1D Differential (D0-D3 Bitplane)</option>
+      </select>
+
+      <div class="checks">
+        <label><input type="checkbox" id="chkIbc" checked> Enable 8x8 IBC</label>
+        <label><input type="checkbox" id="chkLgos" checked> Wrap in .logos Container (24B LGOS + CRC32)</label>
+      </div>
+
+      <div class="row-actions">
+        <button id="btnEncode">Encode to .logos</button>
+        <span id="encStatus" class="mono" style="color:var(--muted);"></span>
+      </div>
+    </div>
+
+    <!-- Box 2: Output .logos Download -->
+    <div class="box">
+      <h2>2. Output <code>.logos</code> Artifact (Pre-Decode)</h2>
+      <div class="card">
+        <div class="kv">
+          <div class="k">Output Artifact</div><div id="outName" class="mono">—</div>
+          <div class="k">Container Magic</div><div id="outMagic" class="mono">—</div>
+          <div class="k">Raw / .logos Size</div><div id="outSizes" class="mono">—</div>
+          <div class="k">Savings / Ratio</div><div id="outRatio" class="mono">—</div>
+          <div class="k">Encode Speed</div><div id="outSpeed" class="mono">—</div>
+          <div class="k">Active SIMD ISA</div><div id="outIsa" class="mono">—</div>
+          <div class="k">Mode Breakdown</div><div id="outModes" class="mono">—</div>
+          <div class="k">Input Raw SHA-256</div><div id="outSha" class="mono">—</div>
+        </div>
+      </div>
+
+      <label>First 64 Bytes of <code>.logos</code> Header (Hex)</label>
+      <div id="outHex" class="hex">—</div>
+
+      <div class="row-actions">
+        <button id="btnDownload" disabled>Download .logos</button>
+        <a href="/decode" target="_blank" rel="noopener"><button type="button" class="sec">Open Decoupled Decode/Playback Window ↗</button></a>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const presetSel = document.getElementById('presetSel');
+const fileInput = document.getElementById('fileInput');
+const dropZone  = document.getElementById('dropZone');
+const chosenEl  = document.getElementById('chosenFile');
+const btnEnc    = document.getElementById('btnEncode');
+const btnDl     = document.getElementById('btnDownload');
+let uploadedFile = null;
+let lastLogosB64 = null;
+let lastOutName  = 'output.logos';
+
+fetch('/api/presets').then(r => r.json()).then(d => {
+  d.presets.forEach(p => {
+    const o = document.createElement('option');
+    o.value = p.name;
+    o.textContent = `${p.name} (${p.size.toLocaleString()} bytes)`;
+    presetSel.appendChild(o);
+  });
+  document.getElementById('outIsa').textContent = d.isa || 'C11';
+});
+
+dropZone.onclick = () => fileInput.click();
+dropZone.ondragover = e => { e.preventDefault(); dropZone.classList.add('drag'); };
+dropZone.ondragleave = () => dropZone.classList.remove('drag');
+dropZone.ondrop = e => { e.preventDefault(); dropZone.classList.remove('drag'); if (e.dataTransfer.files[0]) setLocalFile(e.dataTransfer.files[0]); };
+fileInput.onchange = () => { if (fileInput.files[0]) setLocalFile(fileInput.files[0]); };
+presetSel.onchange = () => { if (presetSel.value) { uploadedFile = null; chosenEl.textContent = `Preset: ${presetSel.value}`; } };
+
+function setLocalFile(f) {
+  uploadedFile = f;
+  presetSel.value = '';
+  chosenEl.textContent = `Local file: ${f.name} (${f.size.toLocaleString()} bytes)`;
+}
+
+function bufToB64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+btnEnc.onclick = async () => {
+  const st = document.getElementById('encStatus');
+  st.textContent = 'Encoding...';
+  btnEnc.disabled = true;
+  try {
+    const payload = {
+      profile: document.getElementById('profileSel').value,
+      use_ibc: document.getElementById('chkIbc').checked,
+      wrap_lgos: document.getElementById('chkLgos').checked
+    };
+    if (uploadedFile) {
+      payload.filename = uploadedFile.name;
+      payload.file_b64 = bufToB64(await uploadedFile.arrayBuffer());
+    } else if (presetSel.value) {
+      payload.preset = presetSel.value;
+    } else {
+      throw new Error('Select a preset or drop a file first.');
+    }
+    const resp = await fetch('/api/encode', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
+    const d = await resp.json();
+    if (!d.ok) throw new Error(d.error || 'Encode failed');
+    lastLogosB64 = d.logos_b64;
+    lastOutName  = d.output_filename;
+    document.getElementById('outName').textContent  = d.output_filename;
+    document.getElementById('outMagic').textContent = d.magic;
+    document.getElementById('outSizes').textContent = `${d.raw_bytes.toLocaleString()} B -> ${d.comp_bytes.toLocaleString()} B`;
+    document.getElementById('outRatio').textContent = `${d.savings_pct >= 0 ? '+' : ''}${d.savings_pct}% (${d.ratio}x)`;
+    document.getElementById('outSpeed').textContent = `${d.enc_ms} ms (${d.enc_mbs} MB/s)`;
+    document.getElementById('outIsa').textContent   = d.isa;
+    document.getElementById('outModes').textContent = d.mode_summary;
+    document.getElementById('outSha').textContent   = d.input_sha256;
+    document.getElementById('outHex').textContent   = d.hex_header_64;
+    btnDl.disabled = false;
+    st.textContent = 'Ready to download.';
+  } catch (err) {
+    st.textContent = 'Error: ' + err.message;
+  } finally {
+    btnEnc.disabled = false;
+  }
+};
+
+btnDl.onclick = () => {
+  if (!lastLogosB64) return;
+  const bin = atob(lastLogosB64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([arr], { type: 'application/octet-stream' }));
+  a.download = lastOutName;
+  a.click();
+};
+</script>
+</body>
+</html>

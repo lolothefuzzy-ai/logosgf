@@ -1,0 +1,29 @@
+# LOGOS v6.3 Lossless Verification Report
+
+> **Version Branch:** `v6.3-lossless-verification` (pre-commit, local only, no remote push).
+> **Note:** Separate verification document; does not modify existing READMEs or protocol docs.
+
+## Verification Stack Summary (All Checks Run After Latest C11 Edit)
+
+1. **Zero-Warning Build & `ctest` Core Suite** (`code/codec/build.bat`):
+   - Compiler: MSVC 2022 (`cl.exe` 19.44) with `/O2 /W4 /WX /arch:AVX2 /openmp /std:c11`.
+   - Targets built with **0 warnings**: `logos_core.lib`, `logos_core_shared.dll`, `logos-cli.exe`, `test_core_primitives.exe`.
+   - `ctest --output-on-failure`: **`core_primitives_and_protocol` PASSED (`0.10 sec`)** — covers bitstream, GF(4)/GF(8)/GF(16)/SWAR, spatial predictors, AVX2 `mixed16`/`32` & `BGRA` & `GF16 FEC` parity vs. scalar, 1D adaptive `D0-D3` (`'DF'`), `.logos` (`'LGOS'`) 24B wrap/unwrap + CRC/truncation rejection, `.lgs` crash recovery, `LTP-RS`, Quad-GF, `STRIDE2`/`16`/`LZ_LITE`/CSPRNG noise, and `PCM16`.
+
+2. **CLI Multi-Format, Async Pipeline, LTP-RS FEC, & FFmpeg Binary Pipe Suite** (`code/codec/tests/run_suite.py`, `OMP_WAIT_POLICY=PASSIVE`):
+   - **Edge-Case Async Refcounting & Ring Wraparound Stress (`6/6`):** `nf ∈ {1, 2, 3, 7, 33, 40}`, `W ∈ {4, 8}`, `keyint ∈ {1, 3, 10, 120}` — all **`SHA-256 EXACT`**.
+   - **Sync (`4T`) vs. Async Pipeline (`W=4`, `W=8`) Multi-Format Matrix (`14/14`):** `1080p_NV12_PanHUD_40f` (up to `287.3 fps` enc), `1080p_NV12_NoisyPan_20f`, `1080p_BGRA32_Alpha_16f` (`88.38x`), `1080p_I444_UI_16f` (`1534.98x`, `303.3 fps`), `720p_RGB24_UI_40f` (`288.4 fps`), `480p_CSPRNG_Floor_10f` (`-0.06%`, `1.00x`) — all **`SHA-256 EXACT`**.
+   - **LTP-RS GF(16) Cauchy FEC (`logos-cli ltp-bench`):** `RS(9,8)` (`402.1/403.6 MB/s` TX/RX), `RS(10,8)` (`30/40` frames intact, `324` packets healed, `356.7/361.1 MB/s`), `RS(11,8)` (`30/40`, `340` packets healed).
+   - **FFmpeg 1080p30f NV12 Binary Pipe (`testsrc2`):** `88.99 MiB → 4.47 MiB` (`+94.97%`, `19.90x`), `308.5 fps` enc, `96.2 fps` dec — **`SHA-256 EXACT`**.
+
+3. **Odd / Non-Aligned Dimension Lossless Fix & Verification (`verify_lossless_extra.py`):**
+   - **Real bug caught & fixed during verification:** `logos62_frame_raw_bytes` previously returned `px + px / 2u` for odd `NV12`/`I420` dimensions, under-allocating by `835` bytes on `1077×591` (`ceil(W/2) * ceil(H/2) * 2 != (W*H)/2`). Fixed in [codec_v62.c](../../logos_codec/src/core/codec_v62.c) (`px + 2 * ((W+1)/2) * ((H+1)/2)`).
+   - **Post-fix Odd/Non-Aligned Dimension Sweep (`14/14`):** Keyframe + P-frame round-trips for `(17×19 RGB24)`, `(1366×645 RGB24)`, `(1366×645 BGRX32)`, `(751×999 BGRA32)`, `(1077×591 NV12)`, `(1078×587 I420)`, `(333×555 I444)` at both `N=16` (`GF=ON`) and `N=32` (`GF=OFF`) — **14/14 `SHA-256 EXACT`**.
+   - **Truncation & Fuzz Safety:** `80` truncated frame bitstreams and `100` random/corrupted `1D`/`DF` payloads rejected cleanly (`0` crashes).
+
+4. **Decoupled `.logos` Harness End-to-End Check (`verify_harness.py`):**
+   - `ui_dashboard.png` (`+98.16%`), `noisy_photo.png` (`+38.58%`), `telemetry_16b.bin` (`+42.09%`), `telemetry_16b.bin diff1d` (`-0.18%`), `csprng_blob.bin` (`-0.20%`) — encode to disk `.logos` followed by zero-shared-state `/api/decode`: **5/5 `SHA-256 EXACT`**.
+
+5. **Dataset Integrity Audit:**
+   - [data/matrix_results.json](data/matrix_results.json): `22` clips, `116` codec runs (`SHA-256 EXACT`), `16` C11 Rectangular-vs-Square GF checks (`memcmp` exact).
+   - [data/head_to_head_results.json](data/head_to_head_results.json): `60/60` (`6` uncompressed AOM CTC / Xiph Derf clips × `10` codecs) verified `SHA-256 EXACT`.

@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" style="background:#0d1117;font-family:system-ui,Segoe UI,sans-serif">
+<text x="24" y="26" fill="#e6edf3" font-size="16" font-weight="700">Rectangular GF (R×C) vs. Square-Only GF (16×16 + 4×8×8) Across 16 Real &amp; Public Sequences</text>
+<text x="24" y="48" fill="#8b949e" font-size="12">Top: Plane Byte Reduction (%) Achieved by Rectangular Partitions {2×(8×16), 2×(16×8), 4×(4×16), 4×(16×4)}</text>
+<rect x="42" y="81.6" width="44" height="143.4" rx="3" fill="#3fb950" opacity="0.9"/>
+<text x="64.0" y="76.6" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-13.38%</text>
+<text x="64.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">Debugging</text>
+<rect x="98" y="99.3" width="44" height="125.7" rx="3" fill="#3fb950" opacity="0.9"/>
+<text x="120.0" y="94.3" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-11.73%</text>
+<text x="120.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">Debugging</text>
+<rect x="154" y="106.0" width="44" height="119.0" rx="3" fill="#3fb950" opacity="0.9"/>
+<text x="176.0" y="101.0" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-11.11%</text>
+<text x="176.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">Polyrhyth</text>
+<rect x="210" y="119.1" width="44" height="105.9" rx="3" fill="#3fb950" opacity="0.9"/>
+<text x="232.0" y="114.1" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-9.88%</text>
+<text x="232.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">MobileScr</text>
+<rect x="266" y="126.1" width="44" height="98.9" rx="3" fill="#3fb950" opacity="0.9"/>
+<text x="288.0" y="121.1" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-9.23%</text>
+<text x="288.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">Wikipedia</text>
+<rect x="322" y="131.0" width="44" height="94.0" rx="3" fill="#3fb950" opacity="0.9"/>
+<text x="344.0" y="126.0" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-8.77%</text>
+<text x="344.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">MobileRec</text>
+<rect x="378" y="172.5" width="44" height="52.5" rx="3" fill="#58a6ff" opacity="0.9"/>
+<text x="400.0" y="167.5" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-4.90%</text>
+<text x="400.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">HighNoise</text>
+<rect x="434" y="176.9" width="44" height="48.1" rx="3" fill="#58a6ff" opacity="0.9"/>
+<text x="456.0" y="171.9" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-4.49%</text>
+<text x="456.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">MINECRAFT</text>
+<rect x="490" y="179.6" width="44" height="45.4" rx="3" fill="#58a6ff" opacity="0.9"/>
+<text x="512.0" y="174.6" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-4.24%</text>
+<text x="512.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">OBS_Captu</text>
+<rect x="546" y="193.1" width="44" height="31.9" rx="3" fill="#58a6ff" opacity="0.9"/>
+<text x="568.0" y="188.1" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-2.98%</text>
+<text x="568.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">Hades_108</text>
+<rect x="602" y="194.4" width="44" height="30.6" rx="3" fill="#58a6ff" opacity="0.9"/>
+<text x="624.0" y="189.4" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-2.86%</text>
+<text x="624.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">ChemLab_7</text>
+<rect x="658" y="197.8" width="44" height="27.2" rx="3" fill="#58a6ff" opacity="0.9"/>
+<text x="680.0" y="192.8" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-2.54%</text>
+<text x="680.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">DucksTake</text>
+<rect x="714" y="200.8" width="44" height="24.2" rx="3" fill="#58a6ff" opacity="0.9"/>
+<text x="736.0" y="195.8" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-2.26%</text>
+<text x="736.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">Johnny_12</text>
+<rect x="770" y="203.9" width="44" height="21.1" rx="3" fill="#58a6ff" opacity="0.9"/>
+<text x="792.0" y="198.9" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-1.97%</text>
+<text x="792.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">CosmosCin</text>
+<rect x="826" y="207.9" width="44" height="17.1" rx="3" fill="#58a6ff" opacity="0.9"/>
+<text x="848.0" y="202.9" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-1.60%</text>
+<text x="848.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">NoiseOcea</text>
+<rect x="882" y="209.7" width="44" height="15.3" rx="3" fill="#58a6ff" opacity="0.9"/>
+<text x="904.0" y="204.7" fill="#e6edf3" font-size="10" font-weight="700" text-anchor="middle">-1.43%</text>
+<text x="904.0" y="239" fill="#c9d1d9" font-size="8.5" text-anchor="middle">CrowdRun_</text>
+<text x="24" y="272" fill="#8b949e" font-size="12">Bottom: Winning Nibble Partition Distribution (Top 8 Clips by Rect-GF Gain)</text>
+<text x="24" y="299" fill="#e6edf3" font-size="10">Debugging_1920x1080_SC</text>
+<rect x="185.0" y="288" width="341.8" height="14" fill="#6e7681"/>
+<rect x="526.8" y="288" width="93.2" height="14" fill="#58a6ff"/>
+<rect x="620.1" y="288" width="102.6" height="14" fill="#3fb950"/>
+<rect x="722.7" y="288" width="28.2" height="14" fill="#2ea043"/>
+<rect x="750.9" y="288" width="144.6" height="14" fill="#f0883e"/>
+<rect x="895.6" y="288" width="29.4" height="14" fill="#a371f7"/>
+<text x="24" y="319" fill="#e6edf3" font-size="10">Debugging_1920x1080_RG</text>
+<rect x="185.0" y="308" width="335.4" height="14" fill="#6e7681"/>
+<rect x="520.4" y="308" width="99.2" height="14" fill="#58a6ff"/>
+<rect x="619.6" y="308" width="86.2" height="14" fill="#3fb950"/>
+<rect x="705.9" y="308" width="27.0" height="14" fill="#2ea043"/>
+<rect x="732.8" y="308" width="160.3" height="14" fill="#f0883e"/>
+<rect x="893.2" y="308" width="31.8" height="14" fill="#a371f7"/>
+<text x="24" y="339" fill="#e6edf3" font-size="10">Polyrhythm_1280x586_RG</text>
+<rect x="185.0" y="328" width="355.0" height="14" fill="#6e7681"/>
+<rect x="540.0" y="328" width="85.4" height="14" fill="#58a6ff"/>
+<rect x="625.4" y="328" width="65.0" height="14" fill="#3fb950"/>
+<rect x="690.4" y="328" width="26.0" height="14" fill="#2ea043"/>
+<rect x="716.4" y="328" width="120.1" height="14" fill="#f0883e"/>
+<rect x="836.5" y="328" width="88.5" height="14" fill="#a371f7"/>
+<text x="24" y="359" fill="#e6edf3" font-size="10">MobileScreen_1078x2220</text>
+<rect x="185.0" y="348" width="470.2" height="14" fill="#6e7681"/>
+<rect x="655.2" y="348" width="95.8" height="14" fill="#58a6ff"/>
+<rect x="751.0" y="348" width="34.2" height="14" fill="#3fb950"/>
+<rect x="785.2" y="348" width="12.9" height="14" fill="#2ea043"/>
+<rect x="798.1" y="348" width="68.2" height="14" fill="#f0883e"/>
+<rect x="866.2" y="348" width="58.8" height="14" fill="#a371f7"/>
+<text x="24" y="379" fill="#e6edf3" font-size="10">Wikipedia_1920x1080_SC</text>
+<rect x="185.0" y="368" width="293.0" height="14" fill="#6e7681"/>
+<rect x="478.0" y="368" width="109.6" height="14" fill="#58a6ff"/>
+<rect x="587.6" y="368" width="124.0" height="14" fill="#3fb950"/>
+<rect x="711.6" y="368" width="30.4" height="14" fill="#2ea043"/>
+<rect x="741.9" y="368" width="149.4" height="14" fill="#f0883e"/>
+<rect x="891.4" y="368" width="33.6" height="14" fill="#a371f7"/>
+<text x="24" y="399" fill="#e6edf3" font-size="10">MobileRec_1280x590_RGB</text>
+<rect x="185.0" y="388" width="474.1" height="14" fill="#6e7681"/>
+<rect x="659.1" y="388" width="54.2" height="14" fill="#58a6ff"/>
+<rect x="713.4" y="388" width="99.2" height="14" fill="#3fb950"/>
+<rect x="812.6" y="388" width="16.8" height="14" fill="#2ea043"/>
+<rect x="829.4" y="388" width="54.7" height="14" fill="#f0883e"/>
+<rect x="884.1" y="388" width="40.9" height="14" fill="#a371f7"/>
+<text x="24" y="419" fill="#e6edf3" font-size="10">HighNoiseStream_1080p</text>
+<rect x="185.0" y="408" width="230.5" height="14" fill="#6e7681"/>
+<rect x="415.5" y="408" width="209.0" height="14" fill="#58a6ff"/>
+<rect x="624.5" y="408" width="41.6" height="14" fill="#3fb950"/>
+<rect x="666.1" y="408" width="28.2" height="14" fill="#2ea043"/>
+<rect x="694.3" y="408" width="157.6" height="14" fill="#f0883e"/>
+<rect x="851.9" y="408" width="73.1" height="14" fill="#a371f7"/>
+<text x="24" y="439" fill="#e6edf3" font-size="10">MINECRAFT_1920x1080_60</text>
+<rect x="185.0" y="428" width="287.8" height="14" fill="#6e7681"/>
+<rect x="472.8" y="428" width="175.3" height="14" fill="#58a6ff"/>
+<rect x="648.1" y="428" width="40.4" height="14" fill="#3fb950"/>
+<rect x="688.5" y="428" width="15.4" height="14" fill="#2ea043"/>
+<rect x="703.9" y="428" width="148.8" height="14" fill="#f0883e"/>
+<rect x="852.6" y="428" width="72.4" height="14" fill="#a371f7"/>
+<rect x="185" y="458" width="10" height="10" fill="#6e7681"/><text x="199" y="467" fill="#c9d1d9" font-size="10.5">16x16</text>
+<rect x="295" y="458" width="10" height="10" fill="#58a6ff"/><text x="309" y="467" fill="#c9d1d9" font-size="10.5">4x8x8</text>
+<rect x="405" y="458" width="10" height="10" fill="#3fb950"/><text x="419" y="467" fill="#c9d1d9" font-size="10.5">2x8x16</text>
+<rect x="515" y="458" width="10" height="10" fill="#2ea043"/><text x="529" y="467" fill="#c9d1d9" font-size="10.5">2x16x8</text>
+<rect x="625" y="458" width="10" height="10" fill="#f0883e"/><text x="639" y="467" fill="#c9d1d9" font-size="10.5">4x4x16</text>
+<rect x="735" y="458" width="10" height="10" fill="#a371f7"/><text x="749" y="467" fill="#c9d1d9" font-size="10.5">4x16x4</text>
+</svg>
