@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LOGOS test window</title><link rel="stylesheet" href="/static/app.css"></head><body><main>
+<header class="top"><h1>LOGOS test window</h1><nav><a class="on" href="/">Test a video</a><a href="/player">Player</a></nav></header>
+<p class="sub">Encode your own video to the LOGOS file type (.lgf, lossless RGB) and compare it with other lossless codecs on the same frames.</p>
+
+<div class="card"><div class="drop" id="drop"><b>Drop a video here</b> or click to choose a file<br><span class="muted">any format ffmpeg reads: MP4, MOV, MKV, WebM, AVI, image sequences in a container…</span></div>
+<input type="file" id="file" class="hide" accept="video/*,.mkv,.y4m,.avi,.mov,.webm">
+<div id="up" class="hide" style="margin-top:12px"><div class="muted" id="upmsg">Uploading…</div><div class="bar"><i id="upbar"></i></div></div></div>
+
+<div class="card hide" id="srccard"><h2 id="srcname">Source</h2><div class="grid" id="srcinfo"></div>
+<p class="note">LOGOS is lossless: it stores exactly the RGB frames ffmpeg decodes from your file. A lossy original (MP4, WebM…) is much smaller than any lossless copy, so the fair comparison is against raw RGB and other lossless codecs, shown below.</p>
+<h2 style="margin-top:14px">Options</h2>
+<div><label>Keyframes <select id="key"><option value="auto">auto (≤ ~10% overhead, 1–10 s apart)</option><option value="30">every 30 frames</option><option value="60">every 60 frames</option><option value="0">first frame only</option></select></label>
+<label>Speed <select id="fast"><option value="0">best compression</option><option value="1">fast</option></select></label>
+<label>Frames <select id="frames"><option value="0">all</option><option value="60">first 60</option><option value="150">first 150</option><option value="300">first 300</option></select></label></div>
+<div><label><input type="checkbox" id="cffv1" checked> compare with FFV1</label><label><input type="checkbox" id="cx264"> compare with x264 lossless (slow)</label></div>
+<div style="margin-top:10px"><button class="primary" id="go">Encode</button></div></div>
+
+<div class="card hide" id="progcard"><h2 id="stage">Encoding…</h2><div class="bar"><i id="pbar"></i></div><div class="muted" id="pmsg" style="margin-top:6px"></div></div>
+
+<div class="card hide" id="rescard"><h2>Results</h2><div class="tiles" id="tiles"></div>
+<div id="cmp" style="margin-top:16px"></div>
+<div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap"><a class="btn primary" id="dl">Download .lgf</a><a class="btn" id="play">Play in the player</a></div></div>
+
+<div class="card"><h2>Earlier runs</h2><div id="jobs" class="muted">none yet</div></div>
+</main><div id="tip"></div>
+<script>
+const $=id=>document.getElementById(id);
+const MB=b=>b>=1e9?(b/1e9).toFixed(2)+' GB':(b/1e6).toFixed(b>=1e8?0:1)+' MB';
+let job=null,es=null;
+const drop=$('drop'),fileIn=$('file');
+drop.onclick=()=>fileIn.click();
+['dragenter','dragover'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.add('over')}));
+['dragleave','drop'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.remove('over')}));
+drop.addEventListener('drop',ev=>{if(ev.dataTransfer.files[0])upload(ev.dataTransfer.files[0])});
+fileIn.onchange=()=>{if(fileIn.files[0])upload(fileIn.files[0])};
+
+function upload(f){
+ $('up').classList.remove('hide');$('upmsg').textContent=`Uploading ${f.name} (${MB(f.size)})…`;
+ ['srccard','progcard','rescard'].forEach(i=>$(i).classList.add('hide'));
+ const x=new XMLHttpRequest();x.open('POST','/api/upload');x.setRequestHeader('X-Filename',encodeURIComponent(f.name).slice(0,200));
+ x.upload.onprogress=e=>{if(e.lengthComputable)$('upbar').style.width=(100*e.loaded/e.total)+'%'};
+ x.onload=()=>{const r=JSON.parse(x.responseText);if(x.status!==200){$('upmsg').innerHTML=`<span class="err">${r.error}</span>`;return}
+  $('upmsg').textContent='Uploaded.';showSource(r)};
+ x.onerror=()=>$('upmsg').innerHTML='<span class="err">Upload failed</span>';x.send(f);
+}
+function showSource(j){
+ job=j;const p=j.probe,raw=p.width*p.height*3*p.frames;
+ $('srccard').classList.remove('hide');$('srcname').textContent=decodeURIComponent(j.name);
+ const kv=[['Codec',p.codec+(p.pix_fmt?' · '+p.pix_fmt:'')],['Size',`${p.width}×${p.height}`],['Frame rate',p.fps+' fps'],['Frames',p.frames.toLocaleString()],['Duration',p.duration+' s'],['File size',MB(p.size)],['As raw RGB',MB(raw)]];
+ $('srcinfo').innerHTML=kv.map(([k,v])=>`<div class="kv"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+}
+$('go').onclick=async()=>{
+ if(!job)return;const o={key:$('key').value,fast:+$('fast').value,frames:+$('frames').value,compare:[...($('cffv1').checked?['ffv1']:[]),...($('cx264').checked?['x264']:[])]};
+ $('go').disabled=true;$('progcard').classList.remove('hide');$('rescard').classList.add('hide');
+ const r=await fetch('/api/encode/'+job.id,{method:'POST',body:JSON.stringify(o)});if(!r.ok){$('pmsg').textContent=(await r.json()).error;$('go').disabled=false;return}
+ watch(job.id);
+};
+function watch(id){
+ if(es)es.close();es=new EventSource('/api/events/'+id);
+ es.onmessage=e=>{const j=JSON.parse(e.data);const p=j.progress||{};
+  const st={queued:'Starting…',encoding:'Encoding to .lgf…',verifying:'Verifying: decoding and comparing every frame…',comparing:'Encoding the comparison codecs…',done:'Done',error:'Failed'}[j.state]||j.state;
+  $('stage').textContent=st;
+  if(p.total){const f=Math.min(1,p.frame/p.total);$('pbar').style.width=(j.state==='encoding'?100*f:100)+'%';
+   const eta=p.fps?Math.max(0,(p.total-p.frame)/p.fps):0;
+   $('pmsg').textContent=j.state==='encoding'?`frame ${p.frame} of ${p.total} · ${p.fps||0} fps · ${MB(p.bytes||0)} so far · about ${Math.ceil(eta)} s left`:'';}
+  if(j.state==='error'){$('pmsg').innerHTML=`<span class="err">${j.error}</span>`;$('go').disabled=false;es.close()}
+  if(j.results&&j.results.lgf)showResults(j);
+  if(j.state==='done'){$('go').disabled=false;es.close();loadJobs()}
+ };
+}
+function showResults(j){
+ const r=j.results,l=r.lgf,p=j.probe;$('rescard').classList.remove('hide');
+ const t=[['LOGOS file',MB(l.lgf_bytes),`${l.frames} frames, ${l.keyframes} keyframes`],['Ratio vs raw RGB',l.ratio.toFixed(2)+'×',`raw ${MB(l.raw_bytes)}`],
+  ['Encode speed',l.encode_fps.toFixed(1)+' fps',`${l.encode_s.toFixed(1)} s`],['Decode speed',l.decode_s?(l.frames/l.decode_s).toFixed(1)+' fps':'…','native, 1 process'],
+  ['Lossless check',l.verified===undefined?'…':l.verified?'✓ identical':'✗ mismatch',l.verified===undefined?'running':l.verify_msg||'']];
+ $('tiles').innerHTML=t.map(([k,v,n])=>`<div class="tile"><div class="k">${k}</div><div class="v ${k==='Lossless check'&&l.verified===false?'err':''}">${v}</div><div class="n">${n}</div></div>`).join('');
+ const rows=[['LOGOS (.lgf)',l.lgf_bytes,l.encode_s,'var(--s1)']];
+ if(r.ffv1&&r.ffv1.bytes)rows.push(['FFV1',r.ffv1.bytes,r.ffv1.encode_s,'var(--s2)']);
+ if(r.x264&&r.x264.bytes)rows.push(['x264 lossless',r.x264.bytes,r.x264.encode_s,'var(--s3)']);
+ cmpChart(rows,l,p);
+ $('dl').href=`/files/${j.id}/out.lgf?dl=1`;$('play').href=`/player?src=${encodeURIComponent('/files/'+j.id+'/out.lgf')}&name=${encodeURIComponent(decodeURIComponent(j.name))}`;
+}
+function cmpChart(rows,l,p){
+ const W=$('cmp').clientWidth||700,L=130,R=150,rh=30,H=rows.length*rh+40,mx=Math.max(...rows.map(r=>r[1]))*1.05;
+ let s=`<svg width="${W}" height="${H}" role="img" aria-label="Lossless file sizes"><text x="0" y="14" class="lab" style="font-weight:600">Lossless file size, same frames (smaller is better)</text>`;
+ rows.forEach((r,i)=>{const y=24+i*rh,w=Math.max(2,(W-L-R)*r[1]/mx);
+  s+=`<text x="${L-8}" y="${y+rh/2+2}" text-anchor="end" class="lab">${r[0]}</text><rect x="${L}" y="${y+5}" width="${w}" height="${rh-12}" rx="4" fill="${r[3]}"><title>${r[0]}: ${r[1].toLocaleString()} bytes, encode ${r[2]} s</title></rect>`+
+   `<text x="${L+w+6}" y="${y+rh/2+2}" class="lab">${MB(r[1])} · ${(l.raw_bytes/r[1]).toFixed(2)}×${i?` · LOGOS ${r[1]>l.lgf_bytes?((1-l.lgf_bytes/r[1])*100).toFixed(0)+'% smaller':((l.lgf_bytes/r[1]-1)*100).toFixed(0)+'% larger'}`:''}</text>`});
+ s+='</svg>';
+ const lossy=l.frames>=p.frames*0.98?`<p class="note">Your original file is ${MB(p.size)} (${p.codec}, lossy): the lossless files above keep every decoded pixel exactly, so they are larger.</p>`:'';
+ $('cmp').innerHTML=s+(rows.length<2?'<p class="note">Tick a comparison codec to see how LOGOS ranks.</p>':'')+lossy;
+}
+async function loadJobs(){
+ const js=await (await fetch('/api/jobs')).json();if(!js.length)return;
+ $('jobs').classList.remove('muted');
+ $('jobs').innerHTML='<table><tr><th>file</th><th>size</th><th>state</th><th>.lgf</th><th>ratio</th><th></th></tr>'+js.map(j=>{const l=(j.results||{}).lgf;
+  return `<tr><td>${decodeURIComponent(j.name)}</td><td>${j.probe.width}×${j.probe.height}</td><td>${j.state}</td><td>${l?MB(l.lgf_bytes):''}</td><td>${l?l.ratio.toFixed(2)+'×':''}</td>`+
+  `<td>${l?`<a href="/player?src=${encodeURIComponent('/files/'+j.id+'/out.lgf')}&name=${encodeURIComponent(decodeURIComponent(j.name))}">play</a> · <a href="/files/${j.id}/out.lgf?dl=1">download</a>`:`<a href="#" onclick="pick('${j.id}');return false">open</a>`}</td></tr>`}).join('')+'</table>';
+}
+async function pick(id){const j=await (await fetch('/api/job/'+id)).json();showSource(j);if(j.results&&j.results.lgf)showResults(j)}
+loadJobs();
+</script></body></html>

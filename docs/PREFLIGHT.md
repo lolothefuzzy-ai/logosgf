@@ -7,16 +7,16 @@ Item letters match the first pre-flight list (Dec 2026); its full text is in git
 
 | # | item | status / next step |
 |---|---|---|
-| E1 | File format | Frames are raw packets: no stream header (size, rate, frame count), no seek index, no container for several streams (§33 d) |
-| E2 | CLI | No encode / decode / verify tool and no y4m or ffmpeg input; the tools are benchmarks (`lp_bench`, `lp_mx`) |
 | E3 | Freeze | Freeze bitstream 10, bump the version, write a normative format document and conformance streams (encoded vectors + md5) |
 | C4 | Keyframe interval and long runs | Only the first frame is a keyframe, so a damaged frame is never recovered from (§46 R2). Nothing longer than 120 frames has been tested |
 | 5.3 | Batch path | `lp_encode_frames` / `lp_decode_frames` never run with the default history and panel. Make them reachable, or replace them with GOP-parallel decode once keyframe intervals exist (AUDIT_V1 5.3). With panel off they work, but the encoded bytes depend on the thread count (decisions from the frame threads + 4 back; −0.45…+0.94%, fixed per count); decoding is exact. Accepted |
 | C2 | Field comparison | Still v0.10 numbers: 8 of 10 wins against the best of 16 codecs. Re-run after the freeze |
-| C3 | ducks gap | Camera noise; raw low bits are 26% of the bytes, and VP9 wins on entropy coding. Not analysed |
+| C3 | Camera gap | Camera noise; raw low bits are 26% of the bytes, and VP9 wins on entropy coding. On camera video decoded from H.264 to RGB (a typical upload), LOGOS is 1.45× FFV1 (ducks); screen, CG and game content stay 1.6–5.6× smaller than FFV1. Priority for the app. Not analysed |
+| C9 | Tuning data vs uploads | mc3, sc and ducks (3 of the 10 tuning clips) are YUV 4:4:4 stored as U,Y,V in the RGB slots (spec §22); uploads arrive as real RGB converted from YUV 4:2:0. Re-check the cross-channel choices on converted RGB |
 | C6 | Robustness | ASan+UBSan, TSan, clang -Werror, thread determinism and mutation fuzz (starcraft, sparkselevator; mask split: parallax3, sprites, text_scroll) are clean. Sustained fuzzing is still needed |
 | C8 | Encoder reproducibility | Encoder decisions use doubles. Bytes are identical across thread counts and gcc/clang on x86; other platforms are untested (any output still decodes exactly) |
 | A | Private clips | `clip`, `hgame` and `hui` exist only in this container. The V1 set is re-fetchable (`make_v1set.sh`) and the stress set regenerable (`gen_stress.py`) |
+| E4 | Container | Audio, several streams, variable frame rate: not in `.lgf` v1 |
 | — | 4K / 8K tuning | Panel budget done (§64). Next: encoder speed at 4K (`chan_cost` 41%, sub-pel 18%) |
 
 ## Compression items not built
@@ -41,6 +41,7 @@ Item letters match the first pre-flight list (Dec 2026); its full text is in git
 | C5 | Fast presets | Re-measured on V1: fast1 +0.82% size for about −33% encode time; fast2 not recommended |
 | C7 | Decoder memory | Memory cap built (§62); high-res panel budget (§64) |
 | D | Gate wake, header coding, intra block copy, split tile, mask split | Built: §57, §61, §59, §60, §67 |
+| E1, E2 | File format and CLI | `.lgf` container (header, keyframe index, `include/lgf.h`) and the `lgf` CLI (any ffmpeg input, decode, info, verify); test window and browser player in `web/` (docs/APP_ROADMAP.md) |
 
 ## Scope
 

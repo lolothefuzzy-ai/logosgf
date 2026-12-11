@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""LOGOS test window and player: local web app (Python standard library + ffmpeg + the lgf CLI).
+
+    python3 web/server.py [--port 8765] [--host 127.0.0.1] [--lgf build/lgf] [--work web/work]
+
+Then open http://127.0.0.1:8765/ (test window) or /player (streaming player).
+Jobs: upload -> probe -> encode to .lgf (live progress) -> verify -> optional FFV1 / x264-lossless comparison on the
+same RGB frames. Files are served with HTTP Range support, so the player streams and seeks them.
+"""
+import argparse, json, mimetypes, os, re, shutil, subprocess, threading, time, uuid
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ap = argparse.ArgumentParser()
+ap.add_argument("--port", type=int, default=8765)
+ap.add_argument("--host", default="127.0.0.1")
+ap.add_argument("--lgf", default=os.path.join(HERE, "..", "build", "lgf"))
+ap.add_argument("--work", default=os.path.join(HERE, "work"))
+ap.add_argument("--max-upload-gb", type=float, default=8)
+A = ap.parse_args()
+os.makedirs(A.work, exist_ok=True)
+STATIC = os.path.join(HERE, "static")
+JOBS, LOCK = {}, threading.Lock()
+ID_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
+def jdir(jid):
+    return os.path.join(A.work, jid)
+
+
+def save(job):
+    with open(os.path.join(jdir(job["id"]), "job.json"), "w") as f:
+        json.dump(job, f)
+
+
+def load_jobs():
+    for jid in os.listdir(A.work):
+        p = os.path.join(A.work, jid, "job.json")
+        if ID_RE.match(jid) and os.path.exists(p):
+            try:
+                j = json.load(open(p))
+                if j.get("state") in ("encoding", "verifying", "comparing", "queued"):
+                    j["state"], j["error"] = "error", "server restarted during the job"
+                JOBS[jid] = j
+            except (OSError, ValueError):
+                pass
+
+
+def probe(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=codec_name,width,height,r_frame_rate,nb_frames,pix_fmt,duration:format=duration,size,format_name",
+                        "-of", "json", path], capture_output=True, text=True)
+    if r.returncode:
+        return None
+    d = json.loads(r.stdout or "{}")
+    if not d.get("streams"):
+        return None
+    s, fmt = d["streams"][0], d.get("format", {})
+    num, den = (s.get("r_frame_rate") or "30/1").split("/")
+    fps = float(num) / float(den or 1) if float(den or 1) else 30.0
+    dur = float(s.get("duration") or fmt.get("duration") or 0)
+    nb = int(s.get("nb_frames") or 0) or int(round(dur * fps))
+    return dict(codec=s.get("codec_name"), width=s.get("width"), height=s.get("height"), fps=round(fps, 3),
+                fps_str=s.get("r_frame_rate"), frames=nb, pix_fmt=s.get("pix_fmt"), duration=round(dur, 3),
+                size=int(fmt.get("size") or os.path.getsize(path)), container=fmt.get("format_name"))
+
+
+def run_job(jid, opts):
+    job = JOBS[jid]
+    d, src = jdir(jid), job["source"]
+    out = os.path.join(d, "out.lgf")
+    frames = int(opts.get("frames") or 0)
+    total = frames or job["probe"]["frames"] or 0
+
+    def upd(**kw):
+        with LOCK:
+            job.update(kw)
+            job["t"] = time.time()
+            save(job)
+
+    try:
+        upd(state="encoding", progress=dict(frame=0, total=total, bytes=0), results={}, error=None)
+        cmd = [A.lgf, "encode", src, out, "--progress", "--json", "--key", str(opts.get("key", "auto")),
+               "--fast", str(int(opts.get("fast", 0))), "--threads", str(int(opts.get("threads", 4)))]
+        if frames:
+            cmd += ["--frames", str(frames)]
+        t0 = time.time()
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        err = []
+        for line in p.stderr:
+            m = re.match(r"progress frame=(\d+) bytes=(\d+) key=(\d)", line)
+            if m:
+                el = time.time() - t0
+                f_, b_ = int(m.group(1)), int(m.group(2))
+                upd(progress=dict(frame=f_, total=total, bytes=b_, fps=round(f_ / el, 2) if el else 0, elapsed=round(el, 1)))
+            else:
+                err.append(line.strip())
+        outj = p.stdout.read()
+        if p.wait() != 0:
+            raise RuntimeError("encode failed: " + " ".join(err)[-400:])
+        res = json.loads(outj)
+        res["source_bytes"] = job["probe"]["size"]
+        upd(results=dict(lgf=res), state="verifying")
+        v = subprocess.run([A.lgf, "verify", out, src], capture_output=True, text=True)
+        res["verified"] = v.returncode == 0
+        res["verify_msg"] = (v.stdout or v.stderr).strip()
+        t1 = time.time()
+        r = subprocess.run([A.lgf, "decode", out, "-"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        m = re.search(r"in ([\d.]+) s", r.stderr)
+        res["decode_s"] = float(m.group(1)) if m else round(time.time() - t1, 3)
+        upd(results=dict(lgf=res))
+        comps = [c for c in opts.get("compare", []) if c in ("ffv1", "x264")]
+        if comps:
+            upd(state="comparing")
+            results = dict(lgf=res)
+            for c in comps:
+                o = os.path.join(d, "cmp_" + c + ".mkv")
+                enc = ["-c:v", "ffv1", "-level", "3", "-threads", "4"] if c == "ffv1" else ["-c:v", "libx264rgb", "-qp", "0", "-preset", "medium", "-threads", "4"]
+                cmd = ["ffmpeg", "-v", "error", "-y", "-nostdin", "-noautorotate", "-i", src, "-map", "0:v:0", "-fps_mode", "passthrough"]
+                cmd += (["-frames:v", str(frames)] if frames else []) + ["-vf", "format=rgb24"] + enc + [o]
+                t = time.time()
+                cr = subprocess.run(cmd, capture_output=True, text=True)
+                if cr.returncode == 0:
+                    results[c] = dict(bytes=os.path.getsize(o), encode_s=round(time.time() - t, 3))
+                    os.remove(o)
+                else:
+                    results[c] = dict(error=cr.stderr.strip()[-200:])
+                upd(results=results)
+        upd(state="done")
+    except Exception as e:  # report every failure to the page
+        upd(state="error", error=str(e))
+
+
+class H(BaseHTTPRequestHandler):
+    server_version = "LOGOS/1"
+
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, obj, code=200):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def send_file(self, path, download_name=None):
+        if not os.path.isfile(path):
+            return self.send_json({"error": "not found"}, 404)
+        size = os.path.getsize(path)
+        start, end, code = 0, size - 1, 200
+        rng = self.headers.get("Range")
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+            if not m or (not m.group(1) and not m.group(2)):
+                self.send_response(416); self.send_header("Content-Range", f"bytes */{size}"); self.end_headers(); return
+            if m.group(1):
+                start = int(m.group(1)); end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            end = min(end, size - 1)
+            if start > end:
+                self.send_response(416); self.send_header("Content-Range", f"bytes */{size}"); self.end_headers(); return
+            code = 206
+        ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        if path.endswith(".wasm"):
+            ctype = "application/wasm"
+        if path.endswith(".lgf"):
+            ctype = "application/x-logos-lgf"
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        if download_name:
+            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            try:
+                while left > 0:
+                    chunk = f.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        p = u.path
+        if p in ("/", "/index.html"):
+            return self.send_file(os.path.join(STATIC, "index.html"))
+        if p in ("/player", "/player.html"):
+            return self.send_file(os.path.join(STATIC, "player.html"))
+        if p.startswith("/static/"):
+            name = os.path.basename(p)
+            return self.send_file(os.path.join(STATIC, name))
+        if p == "/api/jobs":
+            with LOCK:
+                js = sorted(JOBS.values(), key=lambda j: -j.get("created", 0))
+            return self.send_json([{k: j.get(k) for k in ("id", "name", "state", "probe", "results", "created")} for j in js])
+        m = re.match(r"^/api/job/([0-9a-f]{12})$", p)
+        if m:
+            j = JOBS.get(m.group(1))
+            return self.send_json(j) if j else self.send_json({"error": "no such job"}, 404)
+        m = re.match(r"^/api/events/([0-9a-f]{12})$", p)
+        if m:
+            return self.events(m.group(1))
+        m = re.match(r"^/files/([0-9a-f]{12})/out\.lgf$", p)
+        if m and m.group(1) in JOBS:
+            j = JOBS[m.group(1)]
+            dl = os.path.splitext(j.get("name") or "video")[0] + ".lgf" if "dl" in parse_qs(u.query) else None
+            return self.send_file(os.path.join(jdir(m.group(1)), "out.lgf"), dl)
+        self.send_json({"error": "not found"}, 404)
+
+    def events(self, jid):  # server-sent events: the job's state each time it changes
+        if jid not in JOBS:
+            return self.send_json({"error": "no such job"}, 404)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        last = None
+        try:
+            while True:
+                with LOCK:
+                    j = dict(JOBS[jid])
+                s = json.dumps(j)
+                if s != last:
+                    self.wfile.write(f"data: {s}\n\n".encode()); self.wfile.flush(); last = s
+                if j.get("state") in ("done", "error"):
+                    break
+                time.sleep(0.25)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_POST(self):
+        p = urlparse(self.path).path
+        if p == "/api/upload":
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > A.max_upload_gb * (1 << 30):
+                return self.send_json({"error": "empty or too large upload"}, 413)
+            name = os.path.basename(self.headers.get("X-Filename") or "video")[:200]
+            ext = os.path.splitext(name)[1].lower()
+            if not re.match(r"^\.[a-z0-9]{1,8}$", ext):
+                ext = ".bin"
+            jid = uuid.uuid4().hex[:12]
+            os.makedirs(jdir(jid))
+            src = os.path.join(jdir(jid), "source" + ext)
+            with open(src, "wb") as f:
+                left = n
+                while left > 0:
+                    chunk = self.rfile.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    f.write(chunk); left -= len(chunk)
+            if left:
+                shutil.rmtree(jdir(jid), ignore_errors=True)
+                return self.send_json({"error": "upload cut short"}, 400)
+            pr = probe(src)
+            if not pr:
+                shutil.rmtree(jdir(jid), ignore_errors=True)
+                return self.send_json({"error": "ffmpeg cannot read this file as video"}, 415)
+            job = dict(id=jid, name=name, source=src, probe=pr, state="ready", created=time.time(), results={})
+            with LOCK:
+                JOBS[jid] = job; save(job)
+            return self.send_json(job)
+        m = re.match(r"^/api/encode/([0-9a-f]{12})$", p)
+        if m and m.group(1) in JOBS:
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                opts = json.loads(self.rfile.read(n) or b"{}") if 0 < n < 65536 else {}
+            except ValueError:
+                opts = {}
+            j = JOBS[m.group(1)]
+            if j.get("state") in ("encoding", "verifying", "comparing"):
+                return self.send_json({"error": "already running"}, 409)
+            j["state"] = "queued"
+            threading.Thread(target=run_job, args=(m.group(1), opts), daemon=True).start()
+            return self.send_json({"ok": True})
+        m = re.match(r"^/api/delete/([0-9a-f]{12})$", p)
+        if m and m.group(1) in JOBS:
+            with LOCK:
+                JOBS.pop(m.group(1))
+            shutil.rmtree(jdir(m.group(1)), ignore_errors=True)
+            return self.send_json({"ok": True})
+        self.send_json({"error": "not found"}, 404)
+
+
+if __name__ == "__main__":
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        raise SystemExit("ffmpeg and ffprobe must be on PATH")
+    if not os.path.exists(A.lgf):
+        raise SystemExit(f"lgf CLI not found at {A.lgf} (build it: cmake -S . -B build && cmake --build build)")
+    load_jobs()
+    srv = ThreadingHTTPServer((A.host, A.port), H)
+    print(f"LOGOS app on http://{A.host}:{A.port}/  (player: /player)", flush=True)
+    srv.serve_forever()

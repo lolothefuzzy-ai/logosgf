@@ -38,13 +38,35 @@ threads inside the codec needed).
 
 | phase | what | done when |
 |---|---|---|
-| P0 | WASM feasibility | done (table above) |
-| P1 | `.lgf` container + `lgf` CLI (encode from ffmpeg, decode, info, verify); keyframe interval; size cost per interval measured | round trip bit-exact on the clip sets, truncated and damaged files rejected cleanly, fuzzed |
-| P2 | Test window (local web app): drag and drop a video, probe, encode with live progress, results (ratio vs raw RGB, vs FFV1 / x264 lossless, speeds, verification), download `.lgf` | works on the V1 set and arbitrary user files; no dependencies beyond Python stdlib and ffmpeg |
-| P3 | Streaming player: open a local or HTTP `.lgf`, decode while it downloads (fetch streaming + Range requests), seek by the index, Worker-per-segment parallel decode, live stats (fps, decode ms, bitrate, buffer) | real-time playback of 1080p screen content and 720p camera content in Chrome and Firefox |
+| P0 | WASM feasibility | **done** (table above) |
+| P1 | `.lgf` container + `lgf` CLI (encode from ffmpeg, decode, info, verify); keyframe interval; size cost per interval measured | **done**: round trips exact (raw clips, H.264 input, pipe output, FFV1 export); 300 damaged / cut files under ASan + UBSan: every damaged frame detected, no fault or leak; `test_lgf` (seek from every keyframe, cut file, bad header) |
+| P2 | Test window (local web app): drag and drop a video, probe, encode with live progress, results (ratio vs raw RGB, vs FFV1 / x264 lossless, speeds, verification), download `.lgf` | **done** (`web/`): tested in Chromium on H.264 uploads (1080p screen, 720p camera) |
+| P3 | Streaming player: open a local or HTTP `.lgf`, decode while it downloads (Range requests), seek by the index, live stats (fps, decode ms, bitrate, stalls) | **done, one Worker**: 1080p screen plays at 30 fps (1.5× real-time capacity); canvas identical to the source after seeks (frames 0, 37, 59); damaged frame skips to the next keyframe. Next: Worker per keyframe segment for 1080p camera; Firefox / Safari check |
 | P4 | Desktop wrap (Tauri or Electron) around P2 + P3 | one installable app per OS |
 
-## `.lgf` container (P1 draft)
+## Keyframe cost (measured, 120 frames, one extra keyframe per 60 / 30 frames)
+
+| clip | every 60 | every 30 |
+|---|---|---|
+| hui (screen) | +18.7% | +46.8% |
+| mc3 (screen) | +9.0% | +23.9% |
+| scroll (screen) | +8.1% | +19.3% |
+| pan | +5.8% | +18.3% |
+| bbb (cg) | +5.6% | +14.1% |
+| sc (game) | +0.9% | +2.9% |
+| csgo (game) | +0.24% | +0.66% |
+| ducks (camera) | +0.04% | +0.13% |
+
+A fixed interval is wrong for both ends, so the default is byte-budgeted: a keyframe once the bytes since the last
+one reach 10× its size, 1–10 s apart (`--key auto`).
+
+## Uploads: what users will send
+
+Typical uploads are H.264 / 4:2:0, converted to RGB by ffmpeg. LOGOS vs FFV1 on such frames (60–90 frames, x264
+CRF 23 sources): mc3 screen 3.5× smaller, bbb cg 5.6× smaller, sc game 1.6× smaller, ducks camera 1.45× **larger**.
+The camera gap (PREFLIGHT C3) is the first compression priority for the app.
+
+## `.lgf` container (built, v1)
 
 - Header, 64 bytes: magic `LOGOSGF\0`, format version, header size, width, height, frame-rate numerator and
   denominator, frame count (0 = unknown, streaming), keyframe interval, offset of the index (0 = none yet), flags,

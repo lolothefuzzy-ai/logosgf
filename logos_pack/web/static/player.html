@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LOGOS player</title><link rel="stylesheet" href="/static/app.css">
+<style>
+.stage{background:#000;border-radius:10px;overflow:hidden;position:relative;display:flex;justify-content:center}
+canvas{max-width:100%;height:auto;display:block;image-rendering:auto}
+.ctl{display:flex;align-items:center;gap:10px;margin-top:10px}
+.seek{flex:1;height:22px;position:relative;cursor:pointer}
+.seek .trk{position:absolute;top:9px;left:0;right:0;height:4px;border-radius:2px;background:var(--grid)}
+.seek .buf{position:absolute;top:9px;left:0;height:4px;border-radius:2px;background:var(--axis)}
+.seek .pos{position:absolute;top:9px;left:0;height:4px;border-radius:2px;background:var(--s1)}
+.seek .key{position:absolute;top:6px;width:2px;height:10px;background:var(--ink2);opacity:.45}
+.seek .head{position:absolute;top:4px;width:14px;height:14px;border-radius:50%;background:var(--s1);border:2px solid var(--surf);margin-left:-7px}
+.time{font-variant-numeric:tabular-nums;color:var(--ink2);min-width:120px;text-align:right}
+#stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:12px}
+.open{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+</style></head><body><main>
+<header class="top"><h1>LOGOS player</h1><nav><a href="/">Test a video</a><a class="on" href="/player">Player</a></nav></header>
+<p class="sub" id="sub">Plays .lgf files while they download: frames are decoded in your browser (WebAssembly) and seeking jumps to the nearest keyframe.</p>
+<div class="card"><div class="open"><button id="openf">Open an .lgf file…</button><input type="file" id="file" accept=".lgf" class="hide"><span class="muted">or drop one on this page</span>
+<select id="jobs" class="hide"><option value="">…or pick an encoded video</option></select></div></div>
+<div class="card hide" id="pl"><h2 id="title"></h2>
+<div class="stage"><canvas id="cv"></canvas></div>
+<div class="ctl"><button id="pp" title="Play / pause (space)">Play</button><div class="seek" id="seek"><div class="trk"></div><div class="buf" id="buf"></div><div class="pos" id="pos"></div><div id="keys"></div><div class="head" id="head"></div></div><span class="time" id="time">0:00 / 0:00</span></div>
+<div id="stats"></div><p class="note" id="msg"></p></div>
+</main>
+<script type="module">
+import { ByteSource, openLgf, FrameReader } from '/static/lgf.js';
+const $ = id => document.getElementById(id);
+const fmtT = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const AHEAD = 8;            // decoded + in-flight frames kept ahead of the display
+let P = null;               // current playback state
+
+async function open(src, name) {
+  if (P) P.stop();
+  $('msg').textContent = ''; $('pl').classList.remove('hide'); $('title').textContent = name || 'video';
+  let file;
+  try { file = await openLgf(src); } catch (e) { $('msg').innerHTML = `<span class="err">${e.message}</span>`; return; }
+  const h = file.hdr, total = h.frames || (file.keys.length ? 0 : 0);
+  const cv = $('cv'); cv.width = h.width; cv.height = h.height; const ctx = cv.getContext('2d');
+  const worker = new Worker('/static/decoder_worker.js');
+  await new Promise((res, rej) => { worker.onmessage = e => e.data.type === 'ready' ? res() : rej(new Error('decoder init failed')); worker.postMessage({ type: 'init', w: h.width, h: h.height }); });
+  const st = { src, file, worker, gen: 0, queue: [], inflight: 0, playing: false, eof: false, shown: -1, target: 0, t0: 0, f0: 0,
+    decMs: [], bytes: [], drawn: 0, drawT: performance.now(), behind: 0, reader: null, total, err: null, startAt: 0 };
+  P = st; window.lgfPlayer = st; // test and debug hook
+  st.stop = () => { st.dead = true; worker.terminate(); };
+  worker.onmessage = e => {
+    const m = e.data; if (m.gen !== st.gen) return;
+    st.inflight--;
+    if (m.type === 'error') {                                            // damaged frame: resume at the next keyframe
+      const nk = file.keys.find(k => k.frame > m.n);
+      st.skipped = (st.skipped || 0) + 1;
+      if (nk) { st.note = `frame ${m.n} is damaged: skipped to keyframe ${nk.frame}`; seekTo(nk.frame); }
+      else { st.err = `frame ${m.n} is damaged and no keyframe follows: playback stopped`; st.eof = true; }
+      return;
+    }
+    st.decMs.push(m.ms); if (st.decMs.length > 60) st.decMs.shift();
+    if (m.n >= st.startAt) st.queue.push(m);
+    feed();
+  };
+  // keyframe ticks
+  const dur = (st.total || 1) / h.fps;
+  $('keys').innerHTML = st.total ? file.keys.map(k => `<div class="key" style="left:${100 * k.frame / st.total}%"></div>`).join('') : '';
+  const seekTo = f => {
+    if (!file.keys.length) f = 0;
+    let k = 0; for (let i = 0; i < file.keys.length; i++) if (file.keys[i].frame <= f) k = i;
+    const key = file.keys[k] || { frame: 0, offset: 64 };
+    st.gen++; st.queue = []; st.inflight = 0; st.eof = false; st.err = null;
+    st.reader = new FrameReader(src, file, key.offset, key.frame); st.startAt = f;
+    worker.postMessage({ type: 'reset' });
+    st.f0 = f; st.t0 = performance.now(); st.shown = f - 1; st.seeking = true;
+    feed();
+  };
+  st.seekTo = seekTo;
+  async function feed() {
+    if (st.feeding || st.dead) return; st.feeding = true;
+    try {
+      while (!st.eof && st.queue.length + st.inflight < AHEAD) {
+        const g = st.gen, r = await st.reader.next();
+        if (g !== st.gen) continue;
+        if (!r) { st.eof = true; break; }
+        st.bytes.push(r.data.length); if (st.bytes.length > 60) st.bytes.shift();
+        st.inflight++;
+        worker.postMessage({ type: 'frame', data: r.data, n: r.n, key: r.key, gen: st.gen }, [r.data.buffer]);
+      }
+    } catch (e) { st.err = e.message; st.eof = true; }
+    st.feeding = false;
+  }
+  seekTo(0);
+  st.playing = true; $('pp').textContent = 'Pause';
+  const loop = () => {
+    if (st.dead) return;
+    st.queue.sort((a, b) => a.n - b.n);
+    const now = performance.now();
+    let want = st.playing ? st.f0 + Math.floor((now - st.t0) * h.fps / 1000) : st.shown;
+    if (st.seeking) want = Math.max(want, st.startAt);
+    let pick = null;
+    while (st.queue.length && st.queue[0].n <= want) pick = st.queue.shift();
+    if (pick) {
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(pick.rgba), h.width, h.height), 0, 0);
+      st.shown = pick.n; st.seeking = false; st.drawn++;
+    } else if (st.playing && !st.queue.length && !st.eof && want > st.shown + 1) {
+      if (!st.seeking && st.shown >= st.startAt + 4) st.behind++;       // count stalls after the start-up frames only
+      st.f0 = st.shown + 1; st.t0 = now;                                // decoder behind real time: hold the clock
+    }
+    if (st.playing && st.eof && !st.queue.length && !st.inflight) { st.playing = false; $('pp').textContent = 'Play'; }
+    if (!st.playing && !pick) st.t0 = now, st.f0 = st.shown + 1;
+    feed(); ui(); requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+  function ui() {
+    const tot = st.total || Math.max(st.shown + 1, 1), t = (st.shown + 1) / h.fps;
+    $('time').textContent = `${fmtT(Math.max(0, t))} / ${st.total ? fmtT(st.total / h.fps) : '?'}`;
+    const pc = 100 * (st.shown + 1) / tot; $('pos').style.width = pc + '%'; $('head').style.left = pc + '%';
+    $('buf').style.width = (100 * Math.min(1, (st.reader ? st.reader.buffered : 0) / file.end)) + '%';
+    const ms = st.decMs.length ? st.decMs.reduce((a, b) => a + b) / st.decMs.length : 0;
+    const bpf = st.bytes.length ? st.bytes.reduce((a, b) => a + b) / st.bytes.length : 0;
+    const cap = ms ? 1000 / ms : 0;
+    if (now() - st.drawT > 1000) { st.fpsShown = st.drawn * 1000 / (now() - st.drawT); st.drawn = 0; st.drawT = now(); }
+    const tiles = [['Frame', `${st.shown + 1}${st.total ? ' / ' + st.total : ''}`, `${h.width}×${h.height} · ${+h.fps.toFixed(3)} fps`],
+      ['Decode time', ms ? ms.toFixed(1) + ' ms' : '…', 'per frame, WebAssembly, 1 thread'],
+      ['Decode capacity', cap ? cap.toFixed(0) + ' fps' : '…', cap ? (cap / h.fps).toFixed(1) + '× real time' : ''],
+      ['Shown', (st.fpsShown || 0).toFixed(1) + ' fps', st.behind ? st.behind + ' stalls (decoder behind real time)' : 'on time'],
+      ['Bitrate', bpf ? (bpf * h.fps * 8 / 1e6).toFixed(1) + ' Mbit/s' : '…', `file ${(file.size / 1e6).toFixed(1)} MB · ${file.keys.length} keyframes`]];
+    $('stats').innerHTML = tiles.map(([k, v, n]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="n">${n}</div></div>`).join('');
+    $('msg').innerHTML = st.err ? `<span class="err">${st.err}</span>` : st.note ? `<span class="err">${st.note}</span>` : '';
+  }
+  const now = () => performance.now();
+}
+$('pp').onclick = () => { if (!P) return; if (!P.playing && P.eof && !P.queue.length) P.seekTo(0); P.playing = !P.playing; $('pp').textContent = P.playing ? 'Pause' : 'Play'; };
+document.addEventListener('keydown', e => { if (e.code === 'Space' && P) { e.preventDefault(); $('pp').click(); } });
+$('seek').onclick = e => { if (!P || !P.total) return; const r = $('seek').getBoundingClientRect(); P.seekTo(Math.max(0, Math.min(P.total - 1, Math.floor((e.clientX - r.left) / r.width * P.total)))); };
+$('openf').onclick = () => $('file').click();
+$('file').onchange = () => { const f = $('file').files[0]; if (f) open(ByteSource.file(f), f.name); };
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) open(ByteSource.file(f), f.name); });
+const q = new URLSearchParams(location.search);
+if (q.get('src')) open(ByteSource.url(q.get('src')), q.get('name') || q.get('src'));
+fetch('/api/jobs').then(r => r.ok ? r.json() : []).then(js => {
+  js = js.filter(j => j.results && j.results.lgf); if (!js.length) return;
+  const s = $('jobs'); s.classList.remove('hide');
+  js.forEach(j => { const o = document.createElement('option'); o.value = j.id; o.textContent = decodeURIComponent(j.name); s.appendChild(o); });
+  s.onchange = () => { const j = js.find(x => x.id === s.value); if (j) open(ByteSource.url(`/files/${j.id}/out.lgf`), decodeURIComponent(j.name)); };
+}).catch(() => {});
+</script></body></html>
