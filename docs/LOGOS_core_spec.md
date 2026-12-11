@@ -1843,6 +1843,7 @@ The gain sits on motion edges off the 8-px grid: fence_pan −16%, parallax3 −
 mc3 −1.4%, csgo −0.65%; camera ≤ 0.16%. Two parts with a movable cut carry nearly all of it; four strips do not earn
 their syntax. Estimates are per tile (no neighbour effects), t-1 parts only, header estimated at 3 B per new vector.
 If built: one split mode "cut at 4 / 8 / 12, H or V, two sources", searched only where a split is already tried.
+Probe code is local only: code enters the repository once a feature is built and passes the hard tests.
 
 ## 66. Shape families per content and resolution, probed (LP_SHPROBE; not built)
 
@@ -1864,3 +1865,4 @@ t-1 sources per tile, five mask families (cuts, corners, wedges at 8 angles, fre
 - Class dictionaries do not generalise better than a global one (K = 8: 57.6% vs 56.5% of the gain kept, leave one
   clip out); a per-stream dictionary keeps 85.7% in-sample. Shape choice should adapt inside the stream.
 - Most of the ceiling is mask cost. Candidates: a 4×4-grid mask coded with carried contexts; decoder-derived masks.
+- Probe code is local only (same rule as §65).
