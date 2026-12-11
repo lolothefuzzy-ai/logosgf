@@ -3,11 +3,14 @@
 A local web app for trying LOGOS on your own videos.
 
 - **Test window** (`/`): drop any video ffmpeg reads. It is encoded to `.lgf` (lossless RGB24) with live progress,
-  verified frame by frame against the source, and optionally compared with FFV1 and x264 lossless on the same frames.
+  verified frame by frame against the source (the same pass times the decoder, with slice threads), and optionally
+  compared with FFV1 and x264 lossless on the same frames (off by default: each re-encodes the whole video).
   Download the `.lgf` or open it in the player.
 - **Player** (`/player`): plays `.lgf` files while they download. Frames are decoded in the browser (the codec
-  compiled to WebAssembly, in a Worker); seeking jumps to the nearest keyframe; a damaged frame skips to the next
-  keyframe. Shows decode time, decode capacity against real time, stalls and bitrate.
+  compiled to WebAssembly, in a Worker, with slice threads when the page is cross-origin isolated) and drawn with
+  WebGL (RGB texture, 1:1 nearest sampling: the decoder's pixels exactly); seeking jumps to the nearest keyframe; a
+  damaged frame skips to the next keyframe. Shows decode and draw time, decode capacity against real time, stalls
+  and bitrate. URL switches for comparisons: `?threads=N`, `?draw=2d`.
 
 ## Run
 
@@ -17,10 +20,14 @@ python3 web/server.py                           # http://127.0.0.1:8765/
 ```
 
 Needs Python 3.8+ (standard library only) and ffmpeg / ffprobe on PATH. Uploads and outputs go to `web/work/`
-(`--work DIR` to move them). The server listens on 127.0.0.1 only unless `--host` says otherwise.
+(`--work DIR` to move them). The server listens on 127.0.0.1 only unless `--host` says otherwise. `--threads N`:
+decoder threads for the verify pass (default: up to 4).
 
-The browser decoder (`static/lgfdec.js`, `static/lgfdec.wasm`) is prebuilt; rebuild it after codec changes with
-`web/wasm/build.sh` (needs Emscripten).
+The browser decoder is prebuilt in two variants with the same output: `static/lgfdec.{js,wasm}` (one thread, any
+page) and `static/lgfdec_mt.{js,wasm}` (pthreads). The threaded one needs SharedArrayBuffer, which browsers give only
+to cross-origin isolated pages: the server sends `Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp`. Served by anything else, the player falls back to one thread. Rebuild
+both after codec changes with `web/wasm/build.sh` (needs Emscripten).
 
 ## Command line
 
@@ -29,7 +36,8 @@ The same pipeline without the browser:
 ```bash
 build/lgf encode input.mp4 output.lgf --progress   # any ffmpeg input; --key auto|0|N, --fast 1, --frames N
 build/lgf info output.lgf
-build/lgf verify output.lgf input.mp4              # decode and compare every frame with the source
+build/lgf verify output.lgf input.mp4              # decode and compare every frame with the source; decode speed
+                                                   # (decode and verify use 4 slice threads: --threads N)
 build/lgf decode output.lgf output.mkv             # back to FFV1 (or .rgb, .png pattern, any ffmpeg output)
 ```
 
@@ -40,6 +48,15 @@ build/lgf decode output.lgf output.mkv             # back to FFV1 (or .rgb, .png
 - Keyframes (`--key auto`): one is placed when the bytes since the last keyframe reach 10× its size, 1–10 s apart,
   which keeps their cost near 10% on screen content, where a keyframe is expensive, and makes them frequent on camera
   content, where they are nearly free.
-- Browser decode speed (one thread) is 0.5–0.8× native: real time at 1080p for screen and CG content, at the edge
-  for 720p camera content. Planned: one Worker per keyframe segment for 1080p camera content.
+- Decode speed (headless Chromium, 4-core container; output identical in every mode):
+
+  | clip | native 1 / 4 threads | browser 1 / 4 threads |
+  |---|---|---|
+  | mc3 1080p CG | 66 / 135 fps | 48 / 84 fps |
+  | ducks 720p camera | 43 / 110 fps | 32 / 55 fps |
+
+  Slices are whole tile rows (auto: 1 per 8 rows), so threads help most at 1080p and above. Next step if needed:
+  one decoder per keyframe segment (frame-level parallelism on top of slices).
+- Drawing: WebGL uploads the RGB frame directly; the 2D-canvas fallback needs an RGBA conversion in the decoder
+  (mc3: 11.9 ms per frame decode + copy with WebGL, 23.6 ms with the RGBA path, same threads).
 - File format: `include/lgf.h`.

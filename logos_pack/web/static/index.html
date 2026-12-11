@@ -14,7 +14,7 @@
 <div><label>Keyframes <select id="key"><option value="auto">auto (≤ ~10% overhead, 1–10 s apart)</option><option value="30">every 30 frames</option><option value="60">every 60 frames</option><option value="0">first frame only</option></select></label>
 <label>Speed <select id="fast"><option value="0">best compression</option><option value="1">fast</option></select></label>
 <label>Frames <select id="frames"><option value="0">all</option><option value="60">first 60</option><option value="150">first 150</option><option value="300">first 300</option></select></label></div>
-<div><label><input type="checkbox" id="cffv1" checked> compare with FFV1</label><label><input type="checkbox" id="cx264"> compare with x264 lossless (slow)</label></div>
+<div><label><input type="checkbox" id="cffv1"> compare with FFV1 (re-encodes the video)</label><label><input type="checkbox" id="cx264"> compare with x264 lossless (slow)</label></div>
 <div style="margin-top:10px"><button class="primary" id="go">Encode</button></div></div>
 
 <div class="card hide" id="progcard"><h2 id="stage">Encoding…</h2><div class="bar"><i id="pbar"></i></div><div class="muted" id="pmsg" style="margin-top:6px"></div></div>
@@ -73,7 +73,7 @@ function watch(id){
 function showResults(j){
  const r=j.results,l=r.lgf,p=j.probe;$('rescard').classList.remove('hide');
  const t=[['LOGOS file',MB(l.lgf_bytes),`${l.frames} frames, ${l.keyframes} keyframes`],['Ratio vs raw RGB',l.ratio.toFixed(2)+'×',`raw ${MB(l.raw_bytes)}`],
-  ['Encode speed',l.encode_fps.toFixed(1)+' fps',`${l.encode_s.toFixed(1)} s`],['Decode speed',l.decode_s?(l.frames/l.decode_s).toFixed(1)+' fps':'…','native, 1 process'],
+  ['Encode speed',l.encode_fps.toFixed(1)+' fps',`${l.encode_s.toFixed(1)} s`],['Decode speed',l.decode_s?(l.frames/l.decode_s).toFixed(1)+' fps':'…',`native, ${l.decode_threads||1} thread${(l.decode_threads||1)>1?'s':''}`],
   ['Lossless check',l.verified===undefined?'…':l.verified?'✓ identical':'✗ mismatch',l.verified===undefined?'running':l.verify_msg||'']];
  $('tiles').innerHTML=t.map(([k,v,n])=>`<div class="tile"><div class="k">${k}</div><div class="v ${k==='Lossless check'&&l.verified===false?'err':''}">${v}</div><div class="n">${n}</div></div>`).join('');
  const rows=[['LOGOS (.lgf)',l.lgf_bytes,l.encode_s,'var(--s1)']];

@@ -4,10 +4,12 @@
  *       IN: a raw rgb24 file (.rgb, needs --size and --fps) or anything ffmpeg reads; OUT "-" = stdout.
  *       --key auto (default): keyframe once the bytes since the last one reach 10x its size, at least 1 s and at
  *       most 10 s apart; 0 = first frame only; N = every N frames.
- *   lgf decode IN.lgf OUT [--frames N]   OUT: .rgb raw, "-" raw to stdout, anything else through ffmpeg (.mkv = FFV1,
+ *   lgf decode IN.lgf OUT [--frames N] [--threads N]   OUT: .rgb raw, "-" raw to stdout, anything else through ffmpeg (.mkv = FFV1,
  *       .png pattern, .mp4 ...)
  *   lgf info IN.lgf [--json]
- *   lgf verify IN.lgf SOURCE [--size WxH]   decode and compare frame by frame with the source (as ffmpeg decodes it)
+ *   lgf verify IN.lgf SOURCE [--threads N] [--json]   decode and compare frame by frame with the source (as ffmpeg
+ *       decodes it); also reports the decode speed (decode calls only, source reading excluded)
+ * Decoding uses slice threads (--threads, default 4; output identical with any count).
  * Progress lines (stderr, --progress): "progress frame=F bytes=B key=K"; --json: one JSON object on stdout at the end.
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
@@ -92,6 +94,15 @@ static const char *opt(int argc, char **argv, const char *name) {
 }
 static int flag(int argc, char **argv, const char *name) { for (int i = 0; i < argc; i++) if (!strcmp(argv[i], name)) return 1; return 0; }
 
+static lp_ctx *dec_create(const lgf_header *h, int argc, char **argv) { /* decoder with slice threads */
+    lp_config cfg; memset(&cfg, 0, sizeof cfg);
+    const char *t = opt(argc, argv, "--threads");
+    cfg.threads = t ? atoi(t) : 4;
+    if (cfg.threads < 1) cfg.threads = 1;
+    if (cfg.threads > 16) cfg.threads = 16;
+    return lp_create_cfg((int)h->width, (int)h->height, &cfg);
+}
+
 static int cmd_encode(int argc, char **argv) {
     if (argc < 2) die("usage: lgf encode IN OUT.lgf [options]");
     const char *in = argv[0], *out = argv[1];
@@ -166,7 +177,7 @@ static int cmd_encode(int argc, char **argv) {
 }
 
 static int cmd_decode(int argc, char **argv) {
-    if (argc < 2) die("usage: lgf decode IN.lgf OUT [--frames N]");
+    if (argc < 2) die("usage: lgf decode IN.lgf OUT [--frames N] [--threads N]");
     FILE *fi = fopen(argv[0], "rb");
     if (!fi) die("cannot open input");
     lgf_header h; lgf_reader *rd = lgf_open_read(fi, &h);
@@ -186,7 +197,7 @@ static int cmd_decode(int argc, char **argv) {
         fo = (sink = spawn(a, 0)).f;
     }
     if (!fo) die("cannot open output");
-    lp_ctx *c = lp_create((int)h.width, (int)h.height);
+    lp_ctx *c = dec_create(&h, argc, argv);
     const size_t fb = (size_t)h.width * h.height * 3;
     uint8_t *rgb = malloc(fb), *fr; size_t len; int key, r = 0, rc = 0; long n = 0;
     if (!c || !rgb) die("decoder create failed");
@@ -229,7 +240,7 @@ static int cmd_info(int argc, char **argv) {
 }
 
 static int cmd_verify(int argc, char **argv) {
-    if (argc < 2) die("usage: lgf verify IN.lgf SOURCE [--size WxH]");
+    if (argc < 2) die("usage: lgf verify IN.lgf SOURCE [--threads N] [--json]");
     FILE *fi = fopen(argv[0], "rb");
     if (!fi) die("cannot open input");
     lgf_header h; lgf_reader *rd = lgf_open_read(fi, &h);
@@ -238,17 +249,23 @@ static int cmd_verify(int argc, char **argv) {
     child sc = {NULL, -1};
     FILE *fs = raw ? fopen(src, "rb") : (sc = ffmpeg_rgb_reader(src, 0)).f;
     if (!fs) die("cannot open source");
-    lp_ctx *c = lp_create((int)h.width, (int)h.height);
+    lp_ctx *c = dec_create(&h, argc, argv);
     const size_t fb = (size_t)h.width * h.height * 3;
-    uint8_t *a = malloc(fb), *b = malloc(fb), *fr; size_t len; int key, r; long n = 0, bad = -1;
+    uint8_t *a = malloc(fb), *b = malloc(fb), *fr; size_t len; int key, r = 0; long n = 0, bad = -1; double td = 0;
+    if (!c || !a || !b) die("decoder create failed");
     while ((r = lgf_next(rd, &fr, &len, &key)) == 1) {
-        if (lp_decode(c, fr, len, a) != len) { bad = n; break; }
+        const double t0 = now(); const size_t got = lp_decode(c, fr, len, a); td += now() - t0;
+        if (got != len) { bad = n; break; }
         if (fread(b, 1, fb, fs) != fb || memcmp(a, b, fb)) { bad = n; break; }
         n++;
     }
     if (raw) fclose(fs); else { fclose(sc.f); sc.f = NULL; reap(&sc); }
     const int ok = bad < 0 && r == 0 && n > 0;
-    printf(ok ? "OK: %ld frames identical to the source\n" : "MISMATCH at frame %ld\n", ok ? n : (bad >= 0 ? bad : n));
+    const double fps = n && td > 0 ? n / td : 0;
+    if (flag(argc, argv, "--json"))
+        printf("{\"ok\":%s,\"frames\":%ld,\"bad_frame\":%ld,\"decode_s\":%.4f,\"decode_fps\":%.2f}\n", ok ? "true" : "false", n, ok ? -1 : (bad >= 0 ? bad : n), td, fps);
+    else if (ok) printf("OK: %ld frames identical to the source (decode %.1f fps)\n", n, fps);
+    else printf("MISMATCH at frame %ld\n", bad >= 0 ? bad : n);
     lgf_close_read(rd); fclose(fi); lp_destroy(c); free(a); free(b);
     return ok ? 0 : 2;
 }

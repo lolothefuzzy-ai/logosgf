@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """LOGOS test window and player: local web app (Python standard library + ffmpeg + the lgf CLI).
 
-    python3 web/server.py [--port 8765] [--host 127.0.0.1] [--lgf build/lgf] [--work web/work]
+    python3 web/server.py [--port 8765] [--host 127.0.0.1] [--lgf build/lgf] [--work web/work] [--threads N]
 
 Then open http://127.0.0.1:8765/ (test window) or /player (streaming player).
-Jobs: upload -> probe -> encode to .lgf (live progress) -> verify -> optional FFV1 / x264-lossless comparison on the
+Jobs: upload -> probe -> encode to .lgf (live progress) -> verify + decode timing (one threaded pass) -> optional FFV1 / x264-lossless comparison on the
 same RGB frames. Files are served with HTTP Range support, so the player streams and seeks them.
 """
 import argparse, json, mimetypes, os, re, shutil, subprocess, threading, time, uuid
@@ -18,6 +18,7 @@ ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--lgf", default=os.path.join(HERE, "..", "build", "lgf"))
 ap.add_argument("--work", default=os.path.join(HERE, "work"))
 ap.add_argument("--max-upload-gb", type=float, default=8)
+ap.add_argument("--threads", type=int, default=min(4, os.cpu_count() or 1), help="decoder slice threads for verify / timing")
 A = ap.parse_args()
 os.makedirs(A.work, exist_ok=True)
 STATIC = os.path.join(HERE, "static")
@@ -102,13 +103,17 @@ def run_job(jid, opts):
         res = json.loads(outj)
         res["source_bytes"] = job["probe"]["size"]
         upd(results=dict(lgf=res), state="verifying")
-        v = subprocess.run([A.lgf, "verify", out, src], capture_output=True, text=True)
-        res["verified"] = v.returncode == 0
-        res["verify_msg"] = (v.stdout or v.stderr).strip()
-        t1 = time.time()
-        r = subprocess.run([A.lgf, "decode", out, "-"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        m = re.search(r"in ([\d.]+) s", r.stderr)
-        res["decode_s"] = float(m.group(1)) if m else round(time.time() - t1, 3)
+        # one decode pass: compare with the source and time the decode calls (slice threads)
+        v = subprocess.run([A.lgf, "verify", out, src, "--json", "--threads", str(A.threads)], capture_output=True, text=True)
+        try:
+            vj = json.loads(v.stdout)
+        except ValueError:
+            vj = {}
+        res["verified"] = v.returncode == 0 and vj.get("ok") is True
+        res["verify_msg"] = ("OK: %d frames identical to the source" % vj["frames"]) if res["verified"] else \
+            ("MISMATCH at frame %s" % vj["bad_frame"] if vj else (v.stderr or v.stdout).strip()[-300:])
+        res["decode_s"] = vj.get("decode_s")
+        res["decode_threads"] = A.threads
         upd(results=dict(lgf=res))
         comps = [c for c in opts.get("compare", []) if c in ("ffv1", "x264")]
         if comps:
@@ -137,6 +142,12 @@ class H(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+    def end_headers(self):  # cross-origin isolation: lets the player use SharedArrayBuffer (threaded WASM decoder)
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        super().end_headers()
 
     def send_json(self, obj, code=200):
         b = json.dumps(obj).encode()

@@ -19,8 +19,25 @@ every clip tried. Decode speed, 30 frames, one thread:
 | fence_pan 360p | 213 fps | 446 fps | 0.48 |
 
 Screen and CG content plays above real time at 1080p on one thread; camera and game content is at the real-time edge
-at 720p. Parallel decode for 1080p camera: each keyframe-to-keyframe segment decodes on its own Web Worker (no
-threads inside the codec needed).
+at 720p.
+
+Slice threads (P3.1, Dec 2026): the codec's own slice threads compiled with Emscripten pthreads (`lgfdec_mt`, needs a
+cross-origin isolated page) and the CLI decoder on 4 threads. Output identical in every mode. 4-core container,
+headless Chromium, whole clip:
+
+| clip | native 1 / 2 / 4 threads | browser 1 / 4 threads |
+|---|---|---|
+| mc3 1080p screen (60 f) | 66 / 104 / 135 fps | 48 / 84 fps |
+| ducks 720p camera (90 f) | 43 / 74 / 110 fps | 32 / 55 fps |
+
+GPU (WebGL / WebGPU) for decoding itself: not used. rANS symbol decoding is serial within a slice, and pixel
+prediction reads already-decoded neighbours, so neither maps to GPU threads; tile copies would, but they are cheap
+and the frame would cross to the GPU and back. WebGL is used for drawing instead: the RGB24 frame is a texture
+(no RGBA conversion; mc3 11.9 ms per frame decode + copy vs 23.6 ms with the RGBA path).
+
+Input decoding is not the bottleneck: ffmpeg turns H.264 into RGB in 0.26 s for both ducks (90 f 720p) and mc3
+(60 f 1080p), against 5.3 s and 3.3 s of LOGOS encoding (about 5–8%). The upload's decoded frames are the source
+(lossless relative to them); nothing tries to undo the lossy compression.
 
 ## Gaps and what fills them
 
@@ -41,7 +58,8 @@ threads inside the codec needed).
 | P0 | WASM feasibility | **done** (table above) |
 | P1 | `.lgf` container + `lgf` CLI (encode from ffmpeg, decode, info, verify); keyframe interval; size cost per interval measured | **done**: round trips exact (raw clips, H.264 input, pipe output, FFV1 export); 300 damaged / cut files under ASan + UBSan: every damaged frame detected, no fault or leak; `test_lgf` (seek from every keyframe, cut file, bad header) |
 | P2 | Test window (local web app): drag and drop a video, probe, encode with live progress, results (ratio vs raw RGB, vs FFV1 / x264 lossless, speeds, verification), download `.lgf` | **done** (`web/`): tested in Chromium on H.264 uploads (1080p screen, 720p camera) |
-| P3 | Streaming player: open a local or HTTP `.lgf`, decode while it downloads (Range requests), seek by the index, live stats (fps, decode ms, bitrate, stalls) | **done, one Worker**: 1080p screen plays at 30 fps (1.5× real-time capacity); canvas identical to the source after seeks (frames 0, 37, 59); damaged frame skips to the next keyframe. Next: Worker per keyframe segment for 1080p camera; Firefox / Safari check |
+| P3 | Streaming player: open a local or HTTP `.lgf`, decode while it downloads (Range requests), seek by the index, live stats (fps, decode ms, bitrate, stalls) | **done**: canvas identical to the source after seeks; damaged frame skips to the next keyframe. P3.1: slice threads in the browser (1.7× at 4 threads), WebGL drawing, one-thread fallback on pages without isolation. Next if needed: one decoder per keyframe segment on top; Firefox / Safari check |
+| P3.2 | Browser-only intake: WebCodecs `VideoDecoder` (hardware H.264 / VP9 / AV1) to RGB, encoder in WASM; no server, no ffmpeg | open: colour conversion differs per browser (fine: the encoded frames are the reference), encoder speed in WASM to measure |
 | P4 | Desktop wrap (Tauri or Electron) around P2 + P3 | one installable app per OS |
 
 ## Keyframe cost (measured, 120 frames, one extra keyframe per 60 / 30 frames)

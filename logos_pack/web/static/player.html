@@ -29,6 +29,31 @@ import { ByteSource, openLgf, FrameReader } from '/static/lgf.js';
 const $ = id => document.getElementById(id);
 const fmtT = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const AHEAD = 8;            // decoded + in-flight frames kept ahead of the display
+const Q0 = new URLSearchParams(location.search);
+// Frame drawing. WebGL: the decoder's RGB24 frame is uploaded as a texture (no RGBA conversion, 25% less to copy) and
+// drawn 1:1 with nearest sampling, so the pixels are the decoder's exactly. Fallback (no WebGL, or ?draw=2d): RGBA +
+// putImageData on a 2D canvas.
+function makeRenderer(cv, w, h) {
+  const gl = Q0.get('draw') !== '2d' && cv.getContext('webgl', { alpha: false, antialias: false, depth: false, preserveDrawingBuffer: true });
+  if (gl && w <= gl.getParameter(gl.MAX_TEXTURE_SIZE) && h <= gl.getParameter(gl.MAX_TEXTURE_SIZE)) {
+    const sh = (t, src) => { const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); return o; };
+    const pr = gl.createProgram();
+    gl.attachShader(pr, sh(gl.VERTEX_SHADER, 'attribute vec2 p;varying vec2 t;void main(){t=vec2(p.x*.5+.5,.5-p.y*.5);gl_Position=vec4(p,0.,1.);}'));
+    gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, 'precision mediump float;varying vec2 t;uniform sampler2D s;void main(){gl_FragColor=vec4(texture2D(s,t).rgb,1.);}'));
+    gl.linkProgram(pr); gl.useProgram(pr);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const a = gl.getAttribLocation(pr, 'p'); gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, w, h, 0, gl.RGB, gl.UNSIGNED_BYTE, null);
+    gl.viewport(0, 0, w, h);
+    return { rgba: false, kind: 'WebGL', draw(buf) { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array(buf)); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); } };
+  }
+  const ctx = cv.getContext('2d');
+  return { rgba: true, kind: '2D canvas', draw(buf) { ctx.putImageData(new ImageData(new Uint8ClampedArray(buf), w, h), 0, 0); } };
+}
 let P = null;               // current playback state
 
 async function open(src, name) {
@@ -37,11 +62,14 @@ async function open(src, name) {
   let file;
   try { file = await openLgf(src); } catch (e) { $('msg').innerHTML = `<span class="err">${e.message}</span>`; return; }
   const h = file.hdr, total = h.frames || (file.keys.length ? 0 : 0);
-  const cv = $('cv'); cv.width = h.width; cv.height = h.height; const ctx = cv.getContext('2d');
+  // a fresh canvas each time: a canvas keeps the context type (WebGL / 2D) it was first given
+  const old = $('cv'), cv = old.cloneNode(false); old.replaceWith(cv); cv.width = h.width; cv.height = h.height;
+  const R = makeRenderer(cv, h.width, h.height);
   const worker = new Worker('/static/decoder_worker.js');
-  await new Promise((res, rej) => { worker.onmessage = e => e.data.type === 'ready' ? res() : rej(new Error('decoder init failed')); worker.postMessage({ type: 'init', w: h.width, h: h.height }); });
+  const info = await new Promise((res, rej) => { worker.onmessage = e => e.data.type === 'ready' ? res(e.data) : rej(new Error('decoder init failed'));
+    worker.postMessage({ type: 'init', w: h.width, h: h.height, rgba: R.rgba, threads: +(Q0.get('threads') || 0) }); });
   const st = { src, file, worker, gen: 0, queue: [], inflight: 0, playing: false, eof: false, shown: -1, target: 0, t0: 0, f0: 0,
-    decMs: [], bytes: [], drawn: 0, drawT: performance.now(), behind: 0, reader: null, total, err: null, startAt: 0 };
+    decMs: [], drawMs: [], bytes: [], threads: info.threads, draw: R.kind, drawn: 0, drawT: performance.now(), behind: 0, reader: null, total, err: null, startAt: 0 };
   P = st; window.lgfPlayer = st; // test and debug hook
   st.stop = () => { st.dead = true; worker.terminate(); };
   worker.onmessage = e => {
@@ -97,7 +125,7 @@ async function open(src, name) {
     let pick = null;
     while (st.queue.length && st.queue[0].n <= want) pick = st.queue.shift();
     if (pick) {
-      ctx.putImageData(new ImageData(new Uint8ClampedArray(pick.rgba), h.width, h.height), 0, 0);
+      const td = performance.now(); R.draw(pick.pix); st.drawMs.push(performance.now() - td); if (st.drawMs.length > 60) st.drawMs.shift();
       st.shown = pick.n; st.seeking = false; st.drawn++;
     } else if (st.playing && !st.queue.length && !st.eof && want > st.shown + 1) {
       if (!st.seeking && st.shown >= st.startAt + 4) st.behind++;       // count stalls after the start-up frames only
@@ -114,11 +142,13 @@ async function open(src, name) {
     const pc = 100 * (st.shown + 1) / tot; $('pos').style.width = pc + '%'; $('head').style.left = pc + '%';
     $('buf').style.width = (100 * Math.min(1, (st.reader ? st.reader.buffered : 0) / file.end)) + '%';
     const ms = st.decMs.length ? st.decMs.reduce((a, b) => a + b) / st.decMs.length : 0;
+    const dms = st.drawMs.length ? st.drawMs.reduce((a, b) => a + b) / st.drawMs.length : 0;
     const bpf = st.bytes.length ? st.bytes.reduce((a, b) => a + b) / st.bytes.length : 0;
     const cap = ms ? 1000 / ms : 0;
     if (now() - st.drawT > 1000) { st.fpsShown = st.drawn * 1000 / (now() - st.drawT); st.drawn = 0; st.drawT = now(); }
     const tiles = [['Frame', `${st.shown + 1}${st.total ? ' / ' + st.total : ''}`, `${h.width}×${h.height} · ${+h.fps.toFixed(3)} fps`],
-      ['Decode time', ms ? ms.toFixed(1) + ' ms' : '…', 'per frame, WebAssembly, 1 thread'],
+      ['Decode time', ms ? ms.toFixed(1) + ' ms' : '…', `per frame, WebAssembly, ${st.threads} thread${st.threads > 1 ? 's' : ''}`],
+      ['Draw time', dms ? dms.toFixed(2) + ' ms' : '…', `per frame, ${st.draw}`],
       ['Decode capacity', cap ? cap.toFixed(0) + ' fps' : '…', cap ? (cap / h.fps).toFixed(1) + '× real time' : ''],
       ['Shown', (st.fpsShown || 0).toFixed(1) + ' fps', st.behind ? st.behind + ' stalls (decoder behind real time)' : 'on time'],
       ['Bitrate', bpf ? (bpf * h.fps * 8 / 1e6).toFixed(1) + ' Mbit/s' : '…', `file ${(file.size / 1e6).toFixed(1)} MB · ${file.keys.length} keyframes`]];
@@ -134,8 +164,7 @@ $('openf').onclick = () => $('file').click();
 $('file').onchange = () => { const f = $('file').files[0]; if (f) open(ByteSource.file(f), f.name); };
 document.addEventListener('dragover', e => e.preventDefault());
 document.addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) open(ByteSource.file(f), f.name); });
-const q = new URLSearchParams(location.search);
-if (q.get('src')) open(ByteSource.url(q.get('src')), q.get('name') || q.get('src'));
+if (Q0.get('src')) open(ByteSource.url(Q0.get('src')), Q0.get('name') || Q0.get('src'));
 fetch('/api/jobs').then(r => r.ok ? r.json() : []).then(js => {
   js = js.filter(j => j.results && j.results.lgf); if (!js.length) return;
   const s = $('jobs'); s.classList.remove('hide');
