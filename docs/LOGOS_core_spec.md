@@ -1826,3 +1826,20 @@ unchanged. The flat 1 GiB `mem_limit` stays: with this budget no default stream 
 **Next high-res lever, encode speed** (`results/v1/hires_profile.txt`): 4K ~2.8 s/frame at 1 thread; 41% of encoder
 instructions are exact residual costing of candidates (`chan_cost`), 18% sub-pel interpolation. A calibrated
 pre-screen before exact costing is the next experiment.
+
+## 65. Rectangular partitions, probed (LP_RTPROBE; not built)
+
+Prompted by the logos_codec v6.3 branch (rectangular GF partitions beat square ones by 1.4–13.4% on single intra
+frames). The inter equivalent here: each inter tile that tries a split is re-searched per shape, each part with its
+own t-1 vector, and costed against the encoder's real choice (`results/rect_probe.txt`, 17 clips, 30 frames).
+
+| shape set | real clips (11), geomean | all 17 |
+|---|---|---|
+| halves 16×8 / 8×16, joint search (already valid bitstream 10: quarters + "same") | −0.14% | −0.37% |
+| + off-centre halves (cut at 4 / 12), 2 vectors, new syntax | −0.34% | −2.38% |
+| + 4 strips 16×4 / 4×16 | −0.39% | −2.61% |
+
+The gain sits on motion edges off the 8-px grid: fence_pan −16%, parallax3 −10.5%, text_scroll −3.2%, sprites −2.9%,
+mc3 −1.4%, csgo −0.65%; camera ≤ 0.16%. Two parts with a movable cut carry nearly all of it; four strips do not earn
+their syntax. Estimates are per tile (no neighbour effects), t-1 parts only, header estimated at 3 B per new vector.
+If built: one split mode "cut at 4 / 8 / 12, H or V, two sources", searched only where a split is already tried.

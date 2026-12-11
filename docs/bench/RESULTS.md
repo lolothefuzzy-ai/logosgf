@@ -55,6 +55,10 @@ auto slices. 209 cells, all lossless. Data: `results/v1/`; charts `q11`–`q16`.
 - A G-channel cost cache cuts encoder instructions by 5.2–5.5% with identical bytes.
 - A lower-bound pre-check was tried and rejected: the bound was too loose and cost +12% (`results/v1/encoder_speed.txt`).
 
+**Rectangular partitions (probe, spec §65, `results/rect_probe.txt`):** off-centre two-part splits (cut at 4 / 8 / 12
+px, two vectors) −0.34% geomean on 11 real clips (mc3 −1.4%, csgo −0.65%), fence_pan −16%, parallax3 −10.5%. Four
+strips add only 0.05%. Joint-searched halves in today's syntax: −0.14%. Not built.
+
 **Presets dialed for V1 (1080p):**
 - **default**: hist 17, panel 16, vmap 0 (trial), mem_limit 1 GiB, auto slices, fast 0.
 - **fast**: `fast = 1` (+0.8% size, about a third less encode time).

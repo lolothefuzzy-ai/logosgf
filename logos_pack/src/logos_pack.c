@@ -570,6 +570,9 @@ lp_ctx *lp_create_cfg(int width, int height, const lp_config *cfg) {
 }
 lp_ctx *lp_create(int width, int height) { return lp_create_cfg(width, height, NULL); }
 void lp_destroy(lp_ctx *c) {
+#ifdef LP_RTPROBE
+    { void rt_report(void); rt_report(); }
+#endif
 #ifdef LP_PTPROBE
     { void pt_report(void); pt_report(); }
 #endif
@@ -2796,6 +2799,110 @@ static int split_try(lp_ctx *c, int key, int x0, int y0, int ys, const int *cx, 
     if (npan) got |= split_eval(c, key, x0, y0, B, qb, try_cc0, try_cc1, vl, best, sp, res);
     return got;
 }
+#ifdef LP_RTPROBE /* analysis only (1 encoder thread): rectangular partitions of a 16x16 inter tile, each part with its own
+                       t-1 vector (bilinear quarter-pel). Shapes: H 2x16x8, V 2x8x16, Q 4x8x8 (control: this probe's search),
+                       SH 4x16x4, SV 4x4x16. H / V / Q map onto split quarters and are costed exactly by split_eval (header
+                       coding included); SH / SV need new syntax: residual exact, header 2 B + per new vector 1 B or 3 B. */
+#include <stdio.h>
+enum { RT_H, RT_V, RT_Q, RT_SH, RT_SV, RT_H4, RT_H12, RT_V4, RT_V12, RT_N };
+static const char *rt_name[RT_N] = {"H 16x8", "V 8x16", "Q 8x8", "SH 16x4", "SV 4x16", "H 4|12", "H 12|4", "V 4|12", "V 12|4"};
+static double g_rt_n, g_rt_base, g_rt_w[RT_N][2], g_rt_g[RT_N][2], g_rt_uw[4], g_rt_ug[4], g_rt_cur_split;
+static void rt_rect(int p, int i, int *rx, int *ry, int *rw, int *rh) {
+    switch (p) {
+    case RT_H: *rx = 0; *ry = 8 * i; *rw = 16; *rh = 8; break;
+    case RT_V: *rx = 8 * i; *ry = 0; *rw = 8; *rh = 16; break;
+    case RT_Q: *rx = 8 * (i & 1); *ry = 8 * (i >> 1); *rw = 8; *rh = 8; break;
+    case RT_SH: *rx = 0; *ry = 4 * i; *rw = 16; *rh = 4; break;
+    case RT_SV: *rx = 4 * i; *ry = 0; *rw = 4; *rh = 16; break;
+    default: { const int cut = p == RT_H4 || p == RT_V4 ? 4 : 12, a = i ? cut : 0, l = i ? 16 - cut : cut;
+        if (p == RT_H4 || p == RT_H12) { *rx = 0; *ry = a; *rw = 16; *rh = l; } else { *rx = a; *ry = 0; *rw = l; *rh = 16; } }
+    }
+}
+/* SAD of rect (rx,ry,rw,rh) of tile (x0,y0) predicted from t-1 at quarter-pel (px,py), bilinear; the prediction in tmp */
+static unsigned rt_sad(const lp_ctx *c, int x0, int y0, int rx, int ry, int rw, int rh, int px, int py, uint8_t *tmp) {
+    const int ix = px >> 2, iy = py >> 2, fr = (px & 3) | (py & 3) << 2;
+    if (ix < -127 || ix > 127 || iy < -127 || iy > 127) return UINT_MAX;
+    if (fr) fetch_sub(c, x0 + ix, y0 + iy, fr, tmp); else fetch(c, x0 + ix, y0 + iy, tmp);
+    unsigned s = 0;
+    for (int y = ry; y < ry + rh; y++) {
+        const uint8_t *a = c->cur + (size_t)(y0 + y) * c->stride + (size_t)(x0 + rx) * 3, *b = tmp + y * TROW + rx * 3;
+        for (int i = 0; i < rw * 3; i++) s += (unsigned)abs(a[i] - b[i]);
+    }
+    return s;
+}
+static unsigned rt_search(const lp_ctx *c, int x0, int y0, int rx, int ry, int rw, int rh, const int *sx, const int *sy, int ns, int *vx, int *vy, uint8_t *pred) {
+    static const int dd[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}};
+    uint8_t tmp[T * TROW];
+    unsigned bs = UINT_MAX; int bx = 0, by = 0;
+    for (int i = 0; i < ns; i++) { const int px = sx[i] & ~3, py = sy[i] & ~3; const unsigned s1 = rt_sad(c, x0, y0, rx, ry, rw, rh, px, py, tmp); if (s1 < bs) { bs = s1; bx = px; by = py; } }
+    if (bs == UINT_MAX) return bs;
+    for (int step = 8; step >= 1 && bs; step >>= 1)
+        for (int moved = 1, it = 0; moved && it < 8; it++) {
+            moved = 0; const int ox = bx, oy = by;
+            for (int k = 0; k < 8; k++) { const unsigned s1 = rt_sad(c, x0, y0, rx, ry, rw, rh, ox + 4 * dd[k][0] * step, oy + 4 * dd[k][1] * step, tmp);
+                if (s1 < bs) { bs = s1; bx = ox + 4 * dd[k][0] * step; by = oy + 4 * dd[k][1] * step; moved = 1; } }
+        }
+    for (int step = 2; step >= 1 && bs; step--) {
+        const int ox = bx, oy = by;
+        for (int k = 0; k < 8; k++) { const unsigned s1 = rt_sad(c, x0, y0, rx, ry, rw, rh, ox + dd[k][0] * step, oy + dd[k][1] * step, tmp);
+            if (s1 < bs) { bs = s1; bx = ox + dd[k][0] * step; by = oy + dd[k][1] * step; } }
+    }
+    rt_sad(c, x0, y0, rx, ry, rw, rh, bx, by, tmp);
+    for (int y = ry; y < ry + rh; y++) memcpy(pred + y * TROW + rx * 3, tmp + y * TROW + rx * 3, (size_t)rw * 3);
+    *vx = bx; *vy = by;
+    return bs;
+}
+static lp_quarter rt_q(int vx, int vy) {
+    if (!(vx | vy)) return (lp_quarter){0, 0, Q_COLOC, 0, 0};
+    return (lp_quarter){(int16_t)(vx >> 2), (int16_t)(vy >> 2), Q_MV, 0, (uint8_t)((vx & 3) | (vy & 3) << 2)};
+}
+static void rt_probe(lp_ctx *c, int x0, int y0, const int *cx, const int *cy, int tvx, int tvy, int bestcost, int was_split, const vlist *vl) {
+    uint8_t pred[T * TROW];
+    int cost[RT_N][2];
+    g_rt_n++; g_rt_base += bestcost / 128.0; g_rt_cur_split += was_split;
+    for (int p = 0; p < RT_N; p++) {
+        const int np = p == RT_Q || p == RT_SH || p == RT_SV ? 4 : 2;
+        int vx[4], vy[4];
+        for (int i = 0; i < np; i++) {
+            int rx, ry, rw, rh;
+            rt_rect(p, i, &rx, &ry, &rw, &rh);
+            int sx[8] = {0, tvx, 4 * cx[0], 4 * cx[1], 4 * cx[2], 4 * cx[3], i ? vx[i - 1] : 0, 0}, sy[8] = {0, tvy, 4 * cy[0], 4 * cy[1], 4 * cy[2], 4 * cy[3], i ? vy[i - 1] : 0, 0};
+            if (rt_search(c, x0, y0, rx, ry, rw, rh, sx, sy, 7, &vx[i], &vy[i], pred) == UINT_MAX) { vx[i] = vy[i] = 0; rt_sad(c, x0, y0, rx, ry, rw, rh, 0, 0, pred); }
+        }
+        cost[p][0] = cost[p][1] = INT_MAX;
+        if (p <= RT_Q) { /* exact: split syntax */
+            lp_quarter Q[4]; unsigned qs[4];
+            for (int q = 0; q < 4; q++) { const int i = p == RT_H ? q >> 1 : p == RT_V ? q & 1 : q; Q[q] = rt_q(vx[i], vy[i]); }
+            for (int q = 0; q < 4; q++) qs[q] = q_mv(c, x0, y0, q, 4 * Q[q].dx + (Q[q].fr & 3), 4 * Q[q].dy + (Q[q].fr >> 2), NULL, UINT_MAX);
+            int b = bestcost; split_t sp; uint8_t res[3][TP];
+            if (split_eval(c, 0, x0, y0, Q, qs, 1, 1, vl, &b, &sp, res)) cost[p][0] = cost[p][1] = b;
+        } else { /* strips: new syntax, header estimated */
+            uint8_t raw[3][TP], res[3][TP];
+            mc_residual(c, x0, y0, pred, raw);
+            int rc = INT_MAX;
+            for (int cc = 0; cc <= 1; cc++) { const int v = eval_bounded(c, raw, 0, cc, res, 0, INT_MAX); if (v < rc) rc = v; }
+            int nv = 0;
+            for (int i = 0; i < np; i++) nv += (vx[i] | vy[i]) && !(i && vx[i] == vx[i - 1] && vy[i] == vy[i - 1]);
+            if (rc != INT_MAX) for (int k = 0; k < 2; k++) cost[p][k] = rc + 2 * 128 + nv * (k ? 3 : 1) * 128;
+        }
+        for (int k = 0; k < 2; k++) if (cost[p][k] < bestcost) { g_rt_w[p][k]++; g_rt_g[p][k] += (bestcost - cost[p][k]) / 128.0; }
+    }
+    /* unions: [0] H|V (existing syntax, search only), [1] all shapes at 1 B/vector, [2] all at 3 B/vector,
+       [3] two-part shapes only (H, V, off-centre halves) at 3 B/vector */
+    int u[4] = {bestcost, bestcost, bestcost, bestcost};
+    for (int p = RT_H; p <= RT_V; p++) for (int k = 0; k < 4; k++) if (cost[p][0] < u[k]) u[k] = cost[p][0];
+    for (int p = RT_Q; p < RT_N; p++) { if (cost[p][0] < u[1]) u[1] = cost[p][0]; if (cost[p][1] < u[2]) u[2] = cost[p][1]; if (p >= RT_H4 && cost[p][1] < u[3]) u[3] = cost[p][1]; }
+    for (int k = 0; k < 4; k++) if (u[k] < bestcost) { g_rt_uw[k]++; g_rt_ug[k] += (bestcost - u[k]) / 128.0; }
+}
+void rt_report(void) {
+    fprintf(stderr, "RT tiles %.0f (already split %.0f) cost %.0fB\n", g_rt_n, g_rt_cur_split, g_rt_base);
+    for (int p = 0; p < RT_N; p++)
+        fprintf(stderr, "RT %-8s win %.0f gain %.0fB%s", rt_name[p], g_rt_w[p][0], g_rt_g[p][0], p >= RT_SH ? "" : " (exact)\n"),
+        p >= RT_SH ? fprintf(stderr, " (1B/vec) | win %.0f gain %.0fB (3B/vec)\n", g_rt_w[p][1], g_rt_g[p][1]) : 0;
+    fprintf(stderr, "RT union H|V win %.0f gain %.0fB | all 1B win %.0f gain %.0fB | all 3B win %.0f gain %.0fB | 2-part 3B win %.0f gain %.0fB\n",
+            g_rt_uw[0], g_rt_ug[0], g_rt_uw[1], g_rt_ug[1], g_rt_uw[2], g_rt_ug[2], g_rt_uw[3], g_rt_ug[3]);
+}
+#endif
 #ifndef LP_MREF
 #define LP_MREF 1 /* encoder: search the multi-reference panel (decoder always supports it) */
 #endif
@@ -3170,6 +3277,12 @@ static void encode_slice(enc_job *J) {
                 }
 #ifdef LP_IBCPROBE
                 if (kind >= 0 && (kind & 7) != LP_K_COPYMV && (kind & 7) != LP_K_COPY && (kind & 7) != LP_K_HIST && bestcost > 4 * 128) ib_probe(c, key, x0, y0, bestcost);
+#endif
+#ifdef LP_RTPROBE
+                if (!key && R > 0 && kind >= 0 && kind != IBC_KIND && bestcost > SPLIT_MIN && (kind & 7) != LP_K_COPY && (kind & 7) != LP_K_COPYMV && (kind & 7) != LP_K_HIST) {
+                    const int mvk = (kind & 7) == LP_K_MCRESMV, tvk = mvk || (kind & 7) == LP_K_MCRES;
+                    rt_probe(c, x0, y0, cx, cy, tvk && !mr && kind != SPLIT_KIND ? 4 * mvx + (mvk ? (arg & 3) : 0) : 0, tvk && !mr && kind != SPLIT_KIND ? 4 * mvy + (mvk ? (arg >> 2 & 3) : 0) : 0,
+                             bestcost, kind == SPLIT_KIND, LP_VIDX ? &J->evl : NULL); }
 #endif
 #ifdef LP_PTPROBE
                 if (!key && kind >= 0 && (kind & 7) != LP_K_COPYMV && (kind & 7) != LP_K_COPY && bestcost > 3 * 128) {
