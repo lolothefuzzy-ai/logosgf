@@ -1,0 +1,115 @@
+Shape families probe (LP_RTPROBE + LP_SHPROBE, analysis only; bitstream unchanged). Dec 2026, source v10gc.
+Question: is there a better shape set per resolution and content type than square or rectangular splits?
+
+Method: 10 frames, hist 17, auto slices, 1 encoder thread; 21 clips, 5 classes, 360p to 4K. Every inter tile the
+encoder considers for a split: up to 8 distinct t-1 vectors (per-part searches of halves, quarters, off-centre
+halves), every pair, every mask of a family chosen by SAD + SPLIT_LAMBDA x side bytes; the family's best pair and mask
+is then costed exactly (residual exact; header estimated 2 B + 3 B per nonzero vector + shape id bits).
+Families: rect = cuts at 4 / 8 / 12 (3 bits); corner = one quarter or the centre 8x8 vs the rest (3 bits);
+wedge = straight lines, 8 angles x 7 offsets at 2 px, pixel exact (6 bits); grid4 = any 4x4-block mask (16 bits);
+oracle = per-pixel best of the two sources with no mask cost: the ceiling of any two-source shape.
+Gain = chosen cost - family cost when below, per tile, as % of the file. Tiles judged alone, t-1 parts only.
+Cross-tests (dictionaries are never scored on the clip they were learned from): leave-one-clip-out (global and
+within class), tuning clips -> held-out clips and the reverse; "self" (learned on the test clip) is the ceiling.
+
+Gain vs the shipped encoder's choice, % of file (10 frames; each family alone; union = best of rect/corner/wedge/grid4)
+class  clip                  res   st |   rect corner  wedge  grid4 oracle |  union capture
+screen clip            1920x1080 PASS |   0.06   0.04   0.06   0.09   0.66 |   0.15     22%
+screen mc3             1920x1080 PASS |   0.58   0.29   0.66   0.85   6.54 |   1.09     17%
+screen maps            1920x2560 PASS |   0.53   0.43   0.66   0.77   8.36 |   1.02     12%
+screen appbrowsing     2048x2732 PASS |   0.13   0.10   0.14   0.16   1.61 |   0.23     14%
+screen screen4k        3840x2160 PASS |   0.44   0.37   0.55   0.63   5.59 |   0.80     14%
+game   sc               1280x720 PASS |   0.30   0.20   0.37   0.38   4.91 |   0.52     11%
+game   csgo            1920x1080 PASS |   0.34   0.23   0.44   0.45   2.02 |   0.56     28%
+game   hgame           1920x1080 PASS |   0.13   0.03   0.13   0.13   0.77 |   0.21     28%
+camera motorcycle        640x360 PASS |   0.08   0.04   0.11   0.12   1.06 |   0.16     15%
+camera ducks            1280x720 PASS |   0.07   0.05   0.08   0.10   2.82 |   0.14      5%
+camera sparkselevator   1280x720 PASS |   0.10   0.07   0.10   0.11   2.52 |   0.16      6%
+camera smithy          1920x1080 PASS |   0.03   0.02   0.05   0.07   1.09 |   0.09      8%
+camera crowdrun        3840x2160 PASS |   0.03   0.03   0.04   0.05   1.73 |   0.08      4%
+camera meridianshore   3840x2160 PASS |   0.00   0.00   0.00   0.01   0.42 |   0.01      3%
+cg     nocturne          640x360 PASS |   0.30   0.24   0.36   0.43   9.34 |   0.64      7%
+cg     cosmos           2048x858 PASS |   0.11   0.06   0.15   0.20   4.68 |   0.29      6%
+cg     bbb             1920x1080 PASS |   0.20   0.07   0.34   0.32   1.33 |   0.43     32%
+stress fence_pan         640x360 PASS |  10.68   0.12   7.05  10.72  16.70 |  13.91     83%
+stress parallax3        1280x720 PASS |   6.30   1.28   5.88   6.83  11.98 |   8.92     74%
+stress sprites          1280x720 PASS |   1.00   0.36   1.89   2.33   5.94 |   2.75     46%
+stress text_scroll      1280x720 PASS |   1.56   0.67   1.56   1.57   3.45 |   2.40     70%
+
+Per class, geomean % (rect = shapes in reach today: cuts at 4/8/12):
+  screen  n=5: rect 0.35  corner 0.25  wedge 0.42  grid4 0.50  oracle 4.60  union 0.66
+  game    n=3: rect 0.26  corner 0.15  wedge 0.31  grid4 0.32  oracle 2.58  union 0.43
+  camera  n=6: rect 0.05  corner 0.03  wedge 0.06  grid4 0.07  oracle 1.61  union 0.11
+  cg      n=3: rect 0.20  corner 0.12  wedge 0.29  grid4 0.32  oracle 5.18  union 0.45
+  stress  n=4: rect 4.97  corner 0.61  wedge 4.12  grid4 5.43  oracle 9.67  union 7.12
+
+Shape dictionary cross-test: share of the union gain kept when tiles may use only the top-K masks of a
+dictionary learned elsewhere (gain-weighted over test clips; grid4 = one entry).
+  LOO-global: learned on all other clips. LOO-class: on the other clips of the same class.
+  tune->held: learned on the 7 tuning clips, tested on the held-out ones; held->tune: the reverse.
+  self: learned on the test clip itself (ceiling, not a cross-test).
+  K= 2: LOO-global  26.8%  LOO-class  21.3%  tune->held  20.5%  held->tune  40.4%  self  46.8%
+  K= 4: LOO-global  42.2%  LOO-class  42.1%  tune->held  51.5%  held->tune  48.2%  self  67.3%
+  K= 8: LOO-global  56.5%  LOO-class  57.6%  tune->held  66.0%  held->tune  55.5%  self  85.7%
+  K=16: LOO-global  84.9%  LOO-class  85.2%  tune->held  82.8%  held->tune  71.7%  self  92.9%
+
+Per clip at K=8, LOO-global vs self (share kept) and the union gain:
+  clip            union   0.15%  LOO-global  47.5%  self  73.4%
+  mc3             union   1.09%  LOO-global  69.7%  self  71.0%
+  maps            union   1.02%  LOO-global  51.9%  self  60.7%
+  appbrowsing     union   0.23%  LOO-global  51.3%  self  70.7%
+  screen4k        union   0.80%  LOO-global  51.1%  self  59.9%
+  sc              union   0.52%  LOO-global  51.3%  self  59.5%
+  csgo            union   0.56%  LOO-global  53.9%  self  65.9%
+  hgame           union   0.21%  LOO-global  42.8%  self  69.7%
+  motorcycle      union   0.16%  LOO-global  53.8%  self  59.1%
+  ducks           union   0.14%  LOO-global  54.4%  self  67.7%
+  sparkselevator  union   0.16%  LOO-global  57.8%  self  67.2%
+  smithy          union   0.09%  LOO-global  62.9%  self  66.4%
+  crowdrun        union   0.08%  LOO-global  48.0%  self  61.6%
+  meridianshore   union   0.01%  LOO-global  38.8%  self  69.1%
+  nocturne        union   0.64%  LOO-global  51.8%  self  63.0%
+  cosmos          union   0.29%  LOO-global  59.7%  self  65.7%
+  bbb             union   0.43%  LOO-global  35.7%  self  65.8%
+  fence_pan       union  13.91%  LOO-global  49.5%  self  97.9%
+  parallax3       union   8.92%  LOO-global  75.5%  self  83.8%
+  sprites         union   2.75%  LOO-global  62.2%  self  68.1%
+  text_scroll     union   2.40%  LOO-global  27.3%  self 100.0%
+
+Top masks per class (summed % gain over the class's clips; 8x8 thumbnail of the 16x16 mask, # = source A):
+  screen: grid4:- 41%, rect:3 5%, rect:5 4%, rect:4 3%, rect:1 3%, rect:0 3%
+     rect:3     ##...... ##...... ##...... ##...... ##...... ##...... ##...... ##......
+     rect:5     ######.. ######.. ######.. ######.. ######.. ######.. ######.. ######..
+     rect:4     ####.... ####.... ####.... ####.... ####.... ####.... ####.... ####....
+  game: grid4:- 33%, rect:0 6%, rect:1 6%, rect:2 5%, rect:4 3%, wedge:37 3%
+     rect:0     ######## ######## ........ ........ ........ ........ ........ ........
+     rect:1     ######## ######## ######## ######## ........ ........ ........ ........
+     rect:2     ######## ######## ######## ######## ######## ######## ........ ........
+  camera: grid4:- 38%, rect:0 6%, rect:2 5%, rect:3 4%, rect:5 3%, rect:1 3%
+     rect:0     ######## ######## ........ ........ ........ ........ ........ ........
+     rect:2     ######## ######## ######## ######## ######## ######## ........ ........
+     rect:3     ##...... ##...... ##...... ##...... ##...... ##...... ##...... ##......
+  cg: grid4:- 36%, rect:0 4%, rect:3 3%, rect:4 3%, rect:2 3%, wedge:31 3%
+     rect:0     ######## ######## ........ ........ ........ ........ ........ ........
+     rect:3     ##...... ##...... ##...... ##...... ##...... ##...... ##...... ##......
+     rect:4     ####.... ####.... ####.... ####.... ####.... ####.... ####.... ####....
+  stress: rect:2 20%, grid4:- 14%, rect:3 14%, rect:5 12%, wedge:12 7%, wedge:13 7%
+     rect:2     ######## ######## ######## ######## ######## ######## ........ ........
+     rect:3     ##...... ##...... ##...... ##...... ##...... ##...... ##...... ##......
+     rect:5     ######.. ######.. ######.. ######.. ######.. ######.. ######.. ######..
+
+Findings:
+1. The ceiling is large, the reachable part small. A free two-source mask would save 1.6% (camera) to 4.6% (screen)
+   geomean, but once the mask is paid for, shapes capture 3-32% of it on real clips (camera 3-15%). On real content the
+   per-pixel oracle mostly fits noise; only stress clips with hard object edges come close (fence_pan 83%).
+2. Which shapes win does not depend on class or resolution; how much they pay does. In every real class the free
+   4x4-grid mask is the top entry (33-41% of the gain), then cuts at 4/8/12 px. Wedges add 0.0-0.1% over cuts.
+   Screen 0.66%, cg 0.45%, game 0.43%, camera 0.11% (union, geomean). 4K behaves like its class at 1080p.
+3. Class dictionaries do not beat a global one in cross-test (K = 8: LOO-class 57.6% vs LOO-global 56.5% of the union
+   gain kept; tuning -> held-out 66.0%). A dictionary learned on the stream itself keeps 85.7% (in-sample, optimistic).
+   The shape set that generalises is per stream, not per class: adapt it inside the stream (as the carried model does)
+   rather than ship class tables.
+4. Next: (a) a coded 4x4-grid mask with a carried context model (common cuts become cheap, the set adapts per stream):
+   measure the mask's real cost with that model; validate per-stream adaptation causally (learn on frames 1..n, test
+   on n+1..); (b) decoder-derived masks (no side bits, e.g. from the reference's edges or the two predictions'
+   disagreement) are the only route toward the oracle ceiling.

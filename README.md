@@ -6,7 +6,7 @@ so the format can still change.
 | path | what |
 |---|---|
 | [`logos_pack/`](logos_pack/README.md) | codec source, tests, benchmark scripts and results |
-| [`docs/LOGOS_core_spec.md`](docs/LOGOS_core_spec.md) | design notes and measurements (§1–65) |
+| [`docs/LOGOS_core_spec.md`](docs/LOGOS_core_spec.md) | design notes and measurements (§1–66) |
 | [`docs/bench/RESULTS.md`](docs/bench/RESULTS.md) | measured results; `docs/bench/dashboard.html` is the interactive view |
 | [`docs/AUDIT_V1.md`](docs/AUDIT_V1.md) | every feature: what, why, evidence, cost, verdict |
 | [`docs/PREFLIGHT.md`](docs/PREFLIGHT.md) | open items before release |

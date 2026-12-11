@@ -1843,3 +1843,24 @@ The gain sits on motion edges off the 8-px grid: fence_pan −16%, parallax3 −
 mc3 −1.4%, csgo −0.65%; camera ≤ 0.16%. Two parts with a movable cut carry nearly all of it; four strips do not earn
 their syntax. Estimates are per tile (no neighbour effects), t-1 parts only, header estimated at 3 B per new vector.
 If built: one split mode "cut at 4 / 8 / 12, H or V, two sources", searched only where a split is already tried.
+
+## 66. Shape families per content and resolution, probed (LP_SHPROBE; not built)
+
+Hypothesis: a better shape set exists per resolution and content type than square or rectangular splits. Probe: two
+t-1 sources per tile, five mask families (cuts, corners, wedges at 8 angles, free 4×4-grid mask, per-pixel oracle),
+21 clips in 5 classes from 360p to 4K; dictionaries cross-tested (leave-one-clip-out, tuning ↔ held-out)
+(`results/shape_probe.txt`).
+
+| class | oracle ceiling | best signalled shapes (union) | grid4 alone | cuts alone |
+|---|---|---|---|---|
+| screen (5) | −4.60% | −0.66% | −0.50% | −0.35% |
+| game (3) | −2.58% | −0.43% | −0.32% | −0.26% |
+| cg (3) | −5.18% | −0.45% | −0.32% | −0.20% |
+| camera (6) | −1.61% | −0.11% | −0.07% | −0.05% |
+| stress (4) | −9.67% | −7.12% | −5.43% | −4.97% |
+
+- The winning shapes are the same in every class and at every resolution (free 4×4-grid mask first, then cuts);
+  only the size of the gain changes with content. Wedges add ≤ 0.1% over cuts.
+- Class dictionaries do not generalise better than a global one (K = 8: 57.6% vs 56.5% of the gain kept, leave one
+  clip out); a per-stream dictionary keeps 85.7% in-sample. Shape choice should adapt inside the stream.
+- Most of the ceiling is mask cost. Candidates: a 4×4-grid mask coded with carried contexts; decoder-derived masks.

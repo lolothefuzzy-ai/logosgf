@@ -5,7 +5,7 @@ Copies of the codec's docs (the source tree is [`../logos_pack/`](../logos_pack/
 
 | file | what |
 |---|---|
-| `LOGOS_core_spec.md` | design notes and measurements, §1–65 |
+| `LOGOS_core_spec.md` | design notes and measurements, §1–66 |
 | `AUDIT_V1.md` | every feature: what, why, evidence, cost, verdict |
 | `PREFLIGHT.md` | open items before release |
 | `bench/RESULTS.md` | measured results, newest first |

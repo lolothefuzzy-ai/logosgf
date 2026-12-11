@@ -25,6 +25,7 @@ Item letters match the first pre-flight list (Dec 2026); its full text is in git
 |---|---|---|
 | 6-tap sub-pel filter | — | never probed |
 | Two-part split with a cut at 4 / 8 / 12 px (§65) | real clips −0.34%, fence_pan −16%, parallax3 −10.5% | probed; build and time it |
+| Coded 4×4-grid two-source mask, carried contexts; decoder-derived masks (§66) | screen −0.66%, camera −0.11% (estimate); ceiling −1.6…−5.2% | probed; measure the mask cost with a context model, then causal per-stream adaptation |
 | Entropy contexts (previous-frame tile heat, adaptive top LSB) | 0.3–0.8% | rejected for decode cost; ducks may need them |
 | Empty-slice state (44 B per slice per frame) | static-frame floor | open (§46 C4) |
 | Weighted prediction (fade), value-map shrink, tile-scoped map, zoom | stress clips only | open |

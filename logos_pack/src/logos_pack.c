@@ -570,7 +570,9 @@ lp_ctx *lp_create_cfg(int width, int height, const lp_config *cfg) {
 }
 lp_ctx *lp_create(int width, int height) { return lp_create_cfg(width, height, NULL); }
 void lp_destroy(lp_ctx *c) {
-#ifdef LP_RTPROBE
+#ifdef LP_SHPROBE
+    { void sh_report(void); sh_report(); }
+#elif defined(LP_RTPROBE)
     { void rt_report(void); rt_report(); }
 #endif
 #ifdef LP_PTPROBE
@@ -2902,6 +2904,128 @@ void rt_report(void) {
     fprintf(stderr, "RT union H|V win %.0f gain %.0fB | all 1B win %.0f gain %.0fB | all 3B win %.0f gain %.0fB | 2-part 3B win %.0f gain %.0fB\n",
             g_rt_uw[0], g_rt_ug[0], g_rt_uw[1], g_rt_ug[1], g_rt_uw[2], g_rt_ug[2], g_rt_uw[3], g_rt_ug[3]);
 }
+#ifdef LP_SHPROBE /* analysis only: two-source shape families vs a per-pixel oracle. Per split-candidate tile: up to 8
+                     distinct t-1 vectors (from per-part searches), every pair, every mask of each family picked by
+                     SAD + SPLIT_LAMBDA x side bytes, then the family's best pair/mask costed exactly (residual exact,
+                     header estimated: 2 B + 3 B per nonzero vector + shape id bits). Families:
+                     R rect cuts (6), L corner quarters + centre 8x8 (5), W wedges (8 angles x 7 offsets, pixel exact),
+                     G free 4x4-grid mask (16 bits), O per-pixel oracle (no mask cost: the ceiling of any 2-part shape) */
+enum { SF_R, SF_L, SF_W, SF_G, SF_O, SF_N };
+static const char *sf_name[SF_N] = {"rect", "corner", "wedge", "grid4", "oracle"};
+static const int sf_bits[SF_N] = {3, 3, 6, 16, 0};
+#define SH_MAXM 80
+static uint8_t sh_m[SH_MAXM][256]; static int sh_fam[SH_MAXM], sh_nm;
+static double g_sh_w[SF_N + 1], g_sh_g[SF_N + 1], g_sh_mw[SH_MAXM + 1], g_sh_mg[SH_MAXM + 1];
+static void sh_init(void) {
+    if (sh_nm) return;
+    uint8_t m[256];
+    for (int f = 0; f < 3; f++) {
+        int n = f == SF_R ? 6 : f == SF_L ? 5 : 56;
+        for (int k = 0; k < n; k++) {
+            for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
+                int v;
+                if (f == SF_R) { const int cut = 4 * (k % 3 + 1); v = k < 3 ? y < cut : x < cut; }
+                else if (f == SF_L) v = k < 4 ? ((x >> 3) == (k & 1) && (y >> 3) == (k >> 1)) : (x >= 4 && x < 12 && y >= 4 && y < 12);
+                else { const double th = (k / 7) * M_PI / 8, d = 2.0 * (k % 7 - 3);
+                       v = (x + 0.5 - 8) * cos(th) + (y + 0.5 - 8) * sin(th) < d; }
+                m[y * 16 + x] = (uint8_t)v;
+            }
+            int cnt = 0; for (int i = 0; i < 256; i++) cnt += m[i];
+            if (cnt == 0 || cnt == 256) continue;
+            int dup = 0;
+            for (int j = 0; j < sh_nm && !dup; j++) { int same = 1, inv = 1; for (int i = 0; i < 256; i++) { same &= sh_m[j][i] == m[i]; inv &= sh_m[j][i] != m[i]; } dup = same || inv; }
+            if (dup || sh_nm == SH_MAXM) continue;
+            memcpy(sh_m[sh_nm], m, 256); sh_fam[sh_nm++] = f;
+        }
+    }
+}
+static int sh_exact(const lp_ctx *c, int x0, int y0, const uint8_t *pa, const uint8_t *pb, const uint8_t *m) {
+    uint8_t pred[T * TROW], raw[3][TP], res[3][TP];
+    for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) memcpy(pred + y * TROW + x * 3, (m[y * 16 + x] ? pa : pb) + y * TROW + x * 3, 3);
+    mc_residual(c, x0, y0, pred, raw);
+    int rc = INT_MAX;
+    for (int cc = 0; cc <= 1; cc++) { const int v = eval_bounded(c, raw, 0, cc, res, 0, INT_MAX); if (v < rc) rc = v; }
+    return rc;
+}
+static void sh_probe(lp_ctx *c, int x0, int y0, const int *cx, const int *cy, int tvx, int tvy, int bestcost) {
+    static _Thread_local uint8_t pv[8][T * TROW];
+    uint8_t tmp[T * TROW];
+    int vx[8], vy[8], nv = 0;
+    sh_init();
+    g_rt_n++; g_rt_base += bestcost / 128.0;
+    /* candidate vectors: per-part searches of halves, quarters and off-centre halves */
+    static const int shapes[7] = {RT_H, RT_V, RT_Q, RT_H4, RT_H12, RT_V4, RT_V12};
+    for (int si = 0; si < 7; si++) {
+        const int p = shapes[si], np = p == RT_Q ? 4 : 2;
+        for (int i = 0; i < np; i++) {
+            int rx, ry, rw, rh, ax, ay;
+            rt_rect(p, i, &rx, &ry, &rw, &rh);
+            int sx[7] = {0, tvx, 4 * cx[0], 4 * cx[1], 4 * cx[2], 4 * cx[3], 0}, sy[7] = {0, tvy, 4 * cy[0], 4 * cy[1], 4 * cy[2], 4 * cy[3], 0};
+            if (rt_search(c, x0, y0, rx, ry, rw, rh, sx, sy, 6, &ax, &ay, tmp) == UINT_MAX) continue;
+            int dup = 0; for (int j = 0; j < nv; j++) dup |= vx[j] == ax && vy[j] == ay;
+            if (!dup && nv < 8) { vx[nv] = ax; vy[nv] = ay; nv++; }
+        }
+    }
+    if (nv < 2) return;
+    unsigned e[8][256];
+    for (int v = 0; v < nv; v++) {
+        const int ix = vx[v] >> 2, iy = vy[v] >> 2, fr = (vx[v] & 3) | (vy[v] & 3) << 2;
+        if (fr) fetch_sub(c, x0 + ix, y0 + iy, fr, pv[v]); else fetch(c, x0 + ix, y0 + iy, pv[v]);
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
+            const uint8_t *a = c->cur + (size_t)(y0 + y) * c->stride + (size_t)(x0 + x) * 3, *b = pv[v] + y * TROW + x * 3;
+            e[v][y * 16 + x] = (unsigned)(abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]));
+        }
+    }
+    /* per family: best (pair, mask, orientation) by SAD + lambda x side */
+    long bsc[SF_N]; int bA[SF_N], bB[SF_N], bmi[SF_N]; uint8_t bm[SF_N][256];
+    for (int f = 0; f < SF_N; f++) { bsc[f] = LONG_MAX; bmi[f] = -1; }
+    for (int a = 0; a < nv; a++) for (int b = a + 1; b < nv; b++) {
+        const int side = 2 + 3 * (!!(vx[a] | vy[a]) + !!(vx[b] | vy[b]));
+        long sA = 0, sB = 0; for (int i = 0; i < 256; i++) { sA += e[a][i]; sB += e[b][i]; }
+        for (int mi = 0; mi < sh_nm; mi++) {
+            long sd = 0; const uint8_t *m = sh_m[mi];
+            for (int i = 0; i < 256; i++) if (m[i]) sd += (long)e[a][i] - (long)e[b][i];
+            const int f = sh_fam[mi]; const long pen = (long)SPLIT_LAMBDA * side + SPLIT_LAMBDA * sf_bits[f] / 8;
+            for (int o = 0; o < 2; o++) { const long sc = (o ? sA - sd : sB + sd) + pen; /* o=0: m -> a; o=1: m -> b */
+                if (sc < bsc[f]) { bsc[f] = sc; bA[f] = o ? b : a; bB[f] = o ? a : b; bmi[f] = mi; memcpy(bm[f], m, 256); } }
+        }
+        long sg = 0, so = 0; uint8_t mg[256], mo[256];
+        for (int by = 0; by < 4; by++) for (int bx = 0; bx < 4; bx++) {
+            long da = 0, db = 0;
+            for (int y = 4 * by; y < 4 * by + 4; y++) for (int x = 4 * bx; x < 4 * bx + 4; x++) { da += e[a][y * 16 + x]; db += e[b][y * 16 + x]; }
+            const int ua = da <= db; sg += ua ? da : db;
+            for (int y = 4 * by; y < 4 * by + 4; y++) for (int x = 4 * bx; x < 4 * bx + 4; x++) mg[y * 16 + x] = (uint8_t)ua;
+        }
+        for (int i = 0; i < 256; i++) { mo[i] = e[a][i] <= e[b][i]; so += mo[i] ? e[a][i] : e[b][i]; }
+        sg += (long)SPLIT_LAMBDA * side + SPLIT_LAMBDA * 2; so += (long)SPLIT_LAMBDA * side;
+        if (sg < bsc[SF_G]) { bsc[SF_G] = sg; bA[SF_G] = a; bB[SF_G] = b; memcpy(bm[SF_G], mg, 256); }
+        if (so < bsc[SF_O]) { bsc[SF_O] = so; bA[SF_O] = a; bB[SF_O] = b; memcpy(bm[SF_O], mo, 256); }
+    }
+    int u = bestcost, uf = -1;
+    for (int f = 0; f < SF_N; f++) {
+        if (bsc[f] == LONG_MAX) continue;
+        const int side = 2 + 3 * (!!(vx[bA[f]] | vy[bA[f]]) + !!(vx[bB[f]] | vy[bB[f]]));
+        const int rc = sh_exact(c, x0, y0, pv[bA[f]], pv[bB[f]], bm[f]);
+        if (rc == INT_MAX) continue;
+        const int cost = rc + side * 128 + sf_bits[f] * 16;
+        if (cost < bestcost) { g_sh_w[f]++; g_sh_g[f] += (bestcost - cost) / 128.0; }
+        if (f != SF_O && cost < u) { u = cost; uf = f; }
+    }
+    if (uf >= 0) { g_sh_w[SF_N]++; g_sh_g[SF_N] += (bestcost - u) / 128.0;
+        const int id = uf == SF_G ? SH_MAXM : bmi[uf]; g_sh_mw[id]++; g_sh_mg[id] += (bestcost - u) / 128.0; }
+}
+void sh_report(void) {
+    if (!g_rt_n) return;
+    fprintf(stderr, "SH tiles %.0f cost %.0fB masks %d\n", g_rt_n, g_rt_base, sh_nm);
+    for (int f = 0; f < SF_N; f++) fprintf(stderr, "SH fam %-6s win %.0f gain %.0fB\n", sf_name[f], g_sh_w[f], g_sh_g[f]);
+    fprintf(stderr, "SH union(R,L,W,G) win %.0f gain %.0fB\n", g_sh_w[SF_N], g_sh_g[SF_N]);
+    for (int i = 0; i <= SH_MAXM; i++) if (g_sh_mw[i]) {
+        if (i == SH_MAXM) { fprintf(stderr, "SHM grid4 - win %.0f gain %.0fB\n", g_sh_mw[i], g_sh_mg[i]); continue; }
+        char bits[65]; for (int j = 0; j < 64; j++) bits[j] = sh_m[i][(j / 8) * 32 + (j % 8) * 2] ? '#' : '.'; bits[64] = 0;
+        fprintf(stderr, "SHM %s %d win %.0f gain %.0fB %s\n", sf_name[sh_fam[i]], i, g_sh_mw[i], g_sh_mg[i], bits);
+    }
+}
+#endif
 #endif
 #ifndef LP_MREF
 #define LP_MREF 1 /* encoder: search the multi-reference panel (decoder always supports it) */
@@ -3281,6 +3405,10 @@ static void encode_slice(enc_job *J) {
 #ifdef LP_RTPROBE
                 if (!key && R > 0 && kind >= 0 && kind != IBC_KIND && bestcost > SPLIT_MIN && (kind & 7) != LP_K_COPY && (kind & 7) != LP_K_COPYMV && (kind & 7) != LP_K_HIST) {
                     const int mvk = (kind & 7) == LP_K_MCRESMV, tvk = mvk || (kind & 7) == LP_K_MCRES;
+#ifdef LP_SHPROBE
+                    sh_probe(c, x0, y0, cx, cy, tvk && !mr && kind != SPLIT_KIND ? 4 * mvx + (mvk ? (arg & 3) : 0) : 0, tvk && !mr && kind != SPLIT_KIND ? 4 * mvy + (mvk ? (arg >> 2 & 3) : 0) : 0, bestcost);
+                    if (0)
+#endif
                     rt_probe(c, x0, y0, cx, cy, tvk && !mr && kind != SPLIT_KIND ? 4 * mvx + (mvk ? (arg & 3) : 0) : 0, tvk && !mr && kind != SPLIT_KIND ? 4 * mvy + (mvk ? (arg >> 2 & 3) : 0) : 0,
                              bestcost, kind == SPLIT_KIND, LP_VIDX ? &J->evl : NULL); }
 #endif
