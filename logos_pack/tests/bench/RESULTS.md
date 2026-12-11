@@ -23,6 +23,7 @@ resolution, V1 step (header coding, encoder speed), Stress, Reliability; hover f
 | Is every codec actually lossless? | `charts/q9_lossless_status` |
 | V1: what does decoder memory buy? | `charts/q11_mem_frontier` |
 | V1: ratio per unseen clip | `charts/q12_v1_ratio` |
+| Mask split: gain per clip, search variants, review panel | `charts/mask_findings.html` |
 | V1: did header coding hold on unseen data? | `charts/q13_v1_version` |
 | V1: what do presets / value-map modes cost? | `charts/q14_v1_modes` |
 | V1: speed and memory vs resolution | `charts/q15_speed_res`, `q16_mem_res` |
@@ -69,7 +70,7 @@ leave-one-clip-out cross-tests; per-stream adaptation is the lever. Not built.
 - **fast**: `fast = 1` (+0.8% size, about a third less encode time).
 - **fast = 2 is not recommended** (up to +12.8% on screen content).
 
-## Main-line steps since v0.10 (bitstream 10; spec §49–61)
+## Main-line steps since v0.10 (bitstream 10; spec §49–67)
 
 Field and stress tables further down are still v0.10 / v0.10-dev numbers; re-run once the format is frozen.
 
@@ -83,6 +84,7 @@ Field and stress tables further down are still v0.10 / v0.10-dev numbers; re-run
 | v10sk3 | panel gate starts live after a keyframe, no backoff for that start, probes every 4th frame | subpel_pan −73.1%, shake −9.9%, fence_pan −7.4%, rotate −3.4%; tuning clips −0.13% (worst bbb +0.065%); real held-out / form factors ≤ 0.25%, never larger; encode +3%, decode +0.5% (game) | `gate_start.txt` |
 | v10ibc | intra block copy (0xB_, 4 B): exact 16×16 copy from the reconstructed part of the frame, any slice above; table gated by copies per coded tile | auto slices, 52 clips: −0.63% (held-out −0.79%); text_scroll −13.95%, checker_dither −7.71%, desktop_idle −6.51%, mc3 −1.22%; camera 0; worst parallax3 +0.077%. Encode +0.5…+4.5% (scroll +12.8%), decode instructions −7…−42% where used | `ibc_build.txt` |
 | v10split | split tile (0x9_): four 8×8 quarters, each from t-1, a panel frame (ref in the quarter's nibble) or the current frame, one 16×16 residual; both composites (t-1 only, panel allowed) costed exactly | auto slices, 52 clips: t-1 quarters −1.96% (held-out −2.30%), panel quarters a further −0.29%: text_scroll −26.1%, shake −8.8% / −4.4%, fence_pan −9.5% / −2.4%, parallax3 −7.6% / −1.9%, sprites −6.6%, mc3 −2.4%, hgame −2.0%, csgo −1.1%, bbb −0.8%, sc −0.3%, camera −0.15…−0.3%; worst +0.004%. Encode +14…+18% (SSE2 quarter SAD), fast preset +1…+5%; decode instructions flat to −32% | `split_build.txt` |
+| v10mask | mask split: a split tile carrying two sources (t-1 / panel vector or colocated) and a 16-bit 4×4-block mask; candidates include the neighbour vectors | 49 clips, 30 frames, auto slices: real −0.55% (tuning −0.68%, held-out −0.37%), stress −2.33%: fence_pan −22.4%, parallax3 −10.6%, sprites −7.1%, mc3 −1.68%, csgo −0.98%, bbb −0.94%; worst fade +0.007%. 60-frame windows: held-out −0.39% (95% CI −0.51…−0.27). Encoder instructions +5.6…+10.7%; decode time and memory unchanged | `mask_split.txt` |
 
 Studies: sc gap to x264 decomposed (`sc_gap.txt`); tile-header entropy coding (`header_entropy.txt`), later built (§61).
 

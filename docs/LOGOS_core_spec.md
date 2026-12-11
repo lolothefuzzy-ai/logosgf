@@ -1865,4 +1865,36 @@ t-1 sources per tile, five mask families (cuts, corners, wedges at 8 angles, fre
 - Class dictionaries do not generalise better than a global one (K = 8: 57.6% vs 56.5% of the gain kept, leave one
   clip out); a per-stream dictionary keeps 85.7% in-sample. Shape choice should adapt inside the stream.
 - Most of the ceiling is mask cost. Candidates: a 4×4-grid mask coded with carried contexts; decoder-derived masks.
-- Probe code is local only (same rule as §65).
+- Probe code is local only (same rule as §65). The 4×4-grid family was built as the mask split (§67).
+
+## 67. Mask split (built, v10mask)
+
+A split tile (§60) whose quarter types read SAME | A | B | SAME is a mask split: two sources and a 16-bit mask. The
+quarter types A and B are Q_MV (t-1 or panel vector, 3 B) or Q_COLOC (0 B); IBC is not allowed. Two mask bytes follow
+the source data (little-endian); bit i is 4×4 block i in raster order and selects A. Quarter 0 can never be SAME in
+an ordinary split, so the escape costs no code space. Canonical form: bit 0 = 1, mask ≠ 0xFFFF, A ≠ B, and a zero
+t-1 vector is written as Q_COLOC; anything else is rejected, as is a mask split on a keyframe. The mask bytes are
+coded with the general header contexts (§61). Decoding fetches both sources (two tile fetches, as a split) and
+copies 12-byte block rows; no new buffers.
+
+Encoder: candidates are the quarter sources the split search already found (t-1 and panel), the tile vector, zero,
+and the global / left / above tile vectors. Per pair, the mask is the per-block SAD minimum; the two best pairs by
+SAD + λ × side bytes are costed exactly (header + residual).
+
+| measure | result |
+|---|---|
+| 49 clips, 30 frames (245 encodes, all lossless) | real −0.55% (tuning −0.68%, held-out −0.37%), stress −2.33% |
+| per class | game −0.69%, screen −0.63%, cg −0.53%, camera −0.34% |
+| 60-frame windows, 95% CI | held-out −0.39% [−0.51, −0.27]; tuning −0.71% [−1.08, −0.39]; all 31 windows smaller |
+| 1 / 2 / 4 pairs costed | real −0.47 / −0.53 / −0.59% (without neighbour candidates) |
+| neighbour candidates | fence_pan −10.7%, parallax3 −4.4%, text_scroll −0.58% more; decode time and memory unchanged |
+| encoder instructions | +5.6% mc3, +10.7% sc |
+
+Every real clip is smaller (neon −0.02% … mc3 −1.68%); the worst stress clip is fade at +0.007%. Real gains exceed
+the shape probe's per-tile estimates (§66). Hard tests: sanitizers, TSan, thread determinism, mutation fuzz
+(`results/mask_split.txt`).
+
+Open: REPEAT runs are not priced in the mask cost; per-row mask contexts (0.4–1 bit per mask); the spare codes with
+bit 0 = 0 could carry decoder-derived modes (average of A and B; causal per-pixel switch); IBC sources need
+16×16 wait and bounds logic first.
+

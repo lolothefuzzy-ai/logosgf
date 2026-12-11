@@ -67,14 +67,19 @@ typedef struct { int16_t dx, dy; uint8_t type, ref, fr; } lp_quarter; /* split t
 #ifndef LP_VIDX
 #define LP_VIDX 1 /* encoder: indexed header vectors per slice when shorter (decoder always supports them) */
 #endif         /* split tile: 0x9_ = COPY kind with the cc bit (never used by COPY) */
-enum { Q_MV = 0, Q_IBC = 1, Q_SAME = 2, Q_COLOC = 3, Q_ZERO = 4 /* decoder: Q_COLOC on a keyframe */ };
+enum { Q_MV = 0, Q_IBC = 1, Q_SAME = 2, Q_COLOC = 3, Q_ZERO = 4 /* decoder: Q_COLOC on a keyframe */, Q_MASK = 5 /* decoder: mask holder */ };
 static const int q_len[4] = {3, 4, 0, 0};
+/* mask split (spec §67): a split entry whose quarter-0 type is SAME (never valid for a quarter): e1 = SAME | A << 2 |
+   B << 4 | SAME << 6, then sources A and B (Q_MV or Q_COLOC, coded like quarter sources), then 2 mask bytes: bit i =
+   4x4 block i in raster order takes source A. Bit 0 is always 1 (canonical: A is the source of the top-left block);
+   all-A masks are invalid. */
+static inline int is_mask_e1(uint8_t b1) { return (b1 & 3) == Q_SAME; }
 /* the vector a split tile offers its neighbours as a candidate: its first t-1 motion quarter (integer part), else 0 */
 static inline void split_vec(const lp_quarter *Q, int16_t *vx, int16_t *vy) {
     for (int q = 0; q < 4; q++) if (Q[q].type == Q_MV && !Q[q].ref) { *vx = Q[q].dx; *vy = Q[q].dy; return; }
     *vx = *vy = 0;
 }
-static inline int split_len(uint8_t b1) { return 2 + q_len[b1 & 3] + q_len[b1 >> 2 & 3] + q_len[b1 >> 4 & 3] + q_len[b1 >> 6]; }
+static inline int split_len(uint8_t b1) { return 2 + q_len[b1 & 3] + q_len[b1 >> 2 & 3] + q_len[b1 >> 4 & 3] + q_len[b1 >> 6] + (is_mask_e1(b1) ? 2 : 0); }
 static void init_tabs(void);
 
 struct lp_ctx;
@@ -1497,6 +1502,7 @@ static const uint8_t *hr_vread(hr_t *h) {
             if (t == Q_MV) { o[len++] = (uint8_t)((k >> 16 & 15) | (k >> 24 & 15) << 4); o[len++] = (uint8_t)(k >> 8); o[len++] = (uint8_t)k; }
             else { o[len++] = (uint8_t)(k >> 24 & 15); o[len++] = (uint8_t)(k >> 16); o[len++] = (uint8_t)(k >> 8); o[len++] = (uint8_t)k; }
         }
+        if (is_mask_e1(o[1])) { if (h->end - h->p < 2) return NULL; o[len++] = h->p[0]; o[len++] = h->p[1]; h->p += 2; }
     } else if (hi == LP_K_COPYMV || hi == LP_K_MCRESMV || hi == LP_K_MCRESMV2 || hi == (8 | LP_K_MCRESMV) || hi == (8 | LP_K_MCRESMV2)) {
         const int kind = hi & 7, cm = kind == LP_K_COPYMV;
         uint64_t k;
@@ -1567,7 +1573,7 @@ static int hdr_vcost(const vlist *vl, const uint8_t *e, int len) {
             c += x >= 0 && x < VL_Q ? 64 : vl_near(&l, k[i], &bb, &ex, &ey) ? 256 : (k[i] & VK_IBC ? 4 : 3) * 128;
             vl_use(&l, k[i]);
         }
-        return c;
+        return c + (is_mask_e1(e[1]) ? 2 * 128 : 0);
     }
     const int x = vl_find(&l, k[0]);
     return x >= 0 && x < VL_TILE ? 128 : len * 128;
@@ -1612,6 +1618,7 @@ static size_t hx_code(const uint8_t *r, size_t rl, uint8_t *o, const uint64_t *s
             }
             for (int u = 0; u < nn; u += 2) HX_PUT(nb[u] << 4 | (u + 1 < nn ? nb[u + 1] : 0));
             for (int e = 0; e < ne; e++) for (int u = 0; u < em[e]; u++) HX_PUT(r[esc[e] + u]);
+            if (is_mask_e1(e1)) { HX_PUT(r[j]); HX_PUT(r[j + 1]); j += 2; }
             i = j; continue;
         }
         if (hi == LP_K_COPYMV || hi == LP_K_MCRESMV || hi == LP_K_MCRESMV2 || hi == (8 | LP_K_MCRESMV) || hi == (8 | LP_K_MCRESMV2)) {
@@ -1648,6 +1655,7 @@ static int hx_pack(uint8_t *h, size_t *hl, uint8_t *tmp, uint64_t *keys) {
                 if (t == Q_MV) { keys[nk++] = vk_mv(h[j] >> 4, h[j] & 15, (int8_t)h[j + 1], (int8_t)h[j + 2]); j += 3; }
                 else if (t == Q_IBC) { keys[nk++] = VK_IBC | get32be(h + j); j += 4; }
             }
+            if (is_mask_e1(h[i + 1])) j += 2;
             i = j; continue;
         }
         if (hi == LP_K_COPYMV || hi == LP_K_MCRESMV || hi == LP_K_MCRESMV2 || hi == (8 | LP_K_MCRESMV) || hi == (8 | LP_K_MCRESMV2)) {
@@ -1738,6 +1746,7 @@ static int hk_walk(hk_t *w, int vm) {
             const int pat = vm ? a >> 2 & 3 : 0, e1 = pat ? split_pat[pat] : hk_byte(w, HC_E1);
             if (!vm) {
                 for (int q = 0; q < 4; q++) { const int t = e1 >> (2 * q) & 3; if (t == Q_MV) hk_mv(w, 1); else if (t == Q_IBC) hk_ibc(w, 4); }
+                if (is_mask_e1((uint8_t)e1)) { hk_byte(w, HC_GEN); hk_byte(w, HC_GEN); }
                 continue;
             }
             int esc[4], ne = 0;
@@ -1751,6 +1760,7 @@ static int hk_walk(hk_t *w, int vm) {
             }
             if (w->half) hk_n(w, HC_PAD);
             for (int u = 0; u < ne; u++) { if (esc[u] == Q_MV) hk_mv(w, 1); else hk_ibc(w, 4); }
+            if (is_mask_e1((uint8_t)e1)) { hk_byte(w, HC_GEN); hk_byte(w, HC_GEN); }
             continue;
         }
         if (is_tvec(hi)) {
@@ -2752,6 +2762,99 @@ static int split_eval(lp_ctx *c, int key, int x0, int y0, const lp_quarter *QQ, 
     s.e[0] = (uint8_t)(SPLIT_HDR << 4 | 1 | s.cc << 1); *sp = s;
     return 1;
 }
+#ifndef LP_MASK
+#define LP_MASK 1 /* encoder: try mask splits (two sources, 4x4-block mask; decoder always supports them) */
+#endif
+#ifndef MASK_PAIRS
+#define MASK_PAIRS 2 /* source pairs costed exactly per tile (best by SAD + lambda x side bytes) */
+#endif
+#ifndef MASK_NBR
+#define MASK_NBR 1 /* add the global and left/above tile vectors as mask sources */
+#endif
+#if LP_MASK
+static inline int mq_len(const lp_quarter *Q) { return Q->type == Q_MV ? 3 : 0; }
+/* cost one mask split: pred from sources a / b per 4x4 block (mask bit = a), header, residual; on a win fill sp */
+static int mask_eval(lp_ctx *c, int x0, int y0, lp_quarter qa, lp_quarter qb, const uint8_t *pa, const uint8_t *pb, unsigned m,
+                     unsigned sad, int try_cc0, int try_cc1, const vlist *vl, int *best, split_t *sp, uint8_t res[3][TP]) {
+    if (!(m & 1)) { const lp_quarter t_ = qa; qa = qb; qb = t_; const uint8_t *tp = pa; pa = pb; pb = tp; m ^= 0xFFFF; } /* canonical */
+    if (m == 0xFFFF) return 0;
+    uint8_t pred[T * TROW], raw[3][TP], tres[3][TP];
+    for (int y = 0; y < T; y++) for (int bx = 0; bx < 4; bx++)
+        memcpy(pred + y * TROW + bx * 12, (m >> ((y >> 2) * 4 + bx) & 1 ? pa : pb) + y * TROW + bx * 12, 12);
+    split_t s = {0};
+    s.q[0] = qa; s.q[1] = qb; s.q[2] = qa; s.q[3] = qb;
+    int len = 2;
+    s.e[1] = (uint8_t)(Q_SAME | qa.type << 2 | qb.type << 4 | Q_SAME << 6);
+    for (int i = 0; i < 2; i++) { const lp_quarter *Q = i ? &qb : &qa;
+        if (Q->type == Q_MV) { s.e[len++] = (uint8_t)(Q->fr | Q->ref << 4); s.e[len++] = (uint8_t)(int8_t)Q->dx; s.e[len++] = (uint8_t)(int8_t)Q->dy; } }
+    s.e[len++] = (uint8_t)m; s.e[len++] = (uint8_t)(m >> 8);
+    s.len = len; s.e[0] = SPLIT_HDR << 4;
+    const int hc = vl ? hdr_vcost(vl, s.e, len) : len * 128;
+    if (sad == 0) { if (hc >= *best) return 0; *sp = s; *best = hc; return 1; }
+    mc_residual(c, x0, y0, pred, raw);
+    int got = 0;
+    for (int cc = 0; cc <= 1; cc++) {
+        if (!(cc ? try_cc1 : try_cc0)) continue;
+        const int cost = eval_bounded(c, raw, 0, cc, tres, hc, *best);
+        if (cost < *best) { *best = cost; s.res = 1; s.cc = cc; memcpy(res, tres, sizeof tres); got = 1; }
+    }
+    if (!got) return 0;
+    s.e[0] = (uint8_t)(SPLIT_HDR << 4 | 1 | s.cc << 1); *sp = s;
+    return 1;
+}
+/* mask split search: candidate sources = the quarter sources split_try found (t-1 and panel), the tile vector, zero
+   and (MASK_NBR) the four neighbour vectors split_try seeds from; per pair the best mask by 4x4-block SAD, the MASK_PAIRS best pairs costed exactly */
+static int mask_try(lp_ctx *c, int x0, int y0, const lp_quarter *A, const lp_quarter *B, int tvx, int tvy,
+                    const int *cx, const int *cy, int try_cc0, int try_cc1, const vlist *vl, int *best, split_t *sp, uint8_t res[3][TP]) {
+    enum { NC = 14 };
+    lp_quarter cd[NC]; int nc = 0;
+    const lp_quarter tv = (tvx | tvy) ? (lp_quarter){(int16_t)tvx, (int16_t)tvy, Q_MV, 0, 0} : (lp_quarter){0, 0, Q_COLOC, 0, 0};
+    const lp_quarter z = {0, 0, Q_COLOC, 0, 0};
+    lp_quarter nb[4];
+    for (int i = 0; i < 4; i++) nb[i] = (lp_quarter){(int16_t)cx[i], (int16_t)cy[i], (cx[i] | cy[i]) ? Q_MV : Q_COLOC, 0, 0};
+    const lp_quarter *src[14] = {&A[0], &A[1], &A[2], &A[3], &B[0], &B[1], &B[2], &B[3], &tv, &z, &nb[0], &nb[1], &nb[2], &nb[3]};
+    for (int i = 0; i < (MASK_NBR ? 14 : 10) && nc < NC; i++) {
+        lp_quarter Q = *src[i];
+        if (Q.type != Q_MV && Q.type != Q_COLOC) continue;
+        if (Q.dx < -128 || Q.dx > 127 || Q.dy < -128 || Q.dy > 127) continue; /* vectors are coded as int8 (tile vectors can exceed it) */
+        if (Q.type == Q_MV && !Q.dx && !Q.dy && !Q.fr && !Q.ref) Q.type = Q_COLOC;
+        if (Q.type == Q_COLOC) { Q.dx = Q.dy = 0; Q.fr = Q.ref = 0; }
+        int dup = 0; for (int j = 0; j < nc; j++) dup |= cd[j].type == Q.type && cd[j].dx == Q.dx && cd[j].dy == Q.dy && cd[j].fr == Q.fr && cd[j].ref == Q.ref;
+        if (!dup) cd[nc++] = Q;
+    }
+    if (nc < 2) return 0;
+    static _Thread_local uint8_t pv[NC][T * TROW];
+    unsigned bs[NC][16];
+    for (int i = 0; i < nc; i++) {
+        if (cd[i].ref) tl_mref = c->pan[cd[i].ref - 1];
+        if (cd[i].fr) fetch_sub(c, x0 + cd[i].dx, y0 + cd[i].dy, cd[i].fr, pv[i]); else fetch(c, x0 + cd[i].dx, y0 + cd[i].dy, pv[i]);
+        tl_mref = NULL;
+        for (int b = 0; b < 16; b++) {
+            const int by = (b >> 2) * 4, bx = (b & 3) * 12; unsigned v = 0;
+            for (int y = by; y < by + 4; y++) {
+                const uint8_t *a = c->cur + (size_t)(y0 + y) * c->stride + (size_t)x0 * 3 + bx, *p = pv[i] + y * TROW + bx;
+                for (int k = 0; k < 12; k++) v += (unsigned)abs(a[k] - p[k]);
+            }
+            bs[i][b] = v;
+        }
+    }
+    long ps[MASK_PAIRS]; int pa[MASK_PAIRS], pb[MASK_PAIRS]; unsigned pm[MASK_PAIRS], psad[MASK_PAIRS]; int np = 0;
+    for (int a = 0; a < nc; a++) for (int b = a + 1; b < nc; b++) {
+        unsigned m = 0, sd = 0;
+        for (int k = 0; k < 16; k++) { if (bs[a][k] <= bs[b][k]) { m |= 1u << k; sd += bs[a][k]; } else sd += bs[b][k]; }
+        if (m == 0 || m == 0xFFFF) continue;
+        const long sc = (long)sd + (long)SPLIT_LAMBDA * (4 + mq_len(&cd[a]) + mq_len(&cd[b]));
+        int pos = np < MASK_PAIRS ? np++ : MASK_PAIRS;
+        if (pos == MASK_PAIRS) { if (sc >= ps[MASK_PAIRS - 1]) continue; pos = MASK_PAIRS - 1; }
+        while (pos > 0 && ps[pos - 1] > sc) { ps[pos] = ps[pos - 1]; pa[pos] = pa[pos - 1]; pb[pos] = pb[pos - 1]; pm[pos] = pm[pos - 1]; psad[pos] = psad[pos - 1]; pos--; }
+        ps[pos] = sc; pa[pos] = a; pb[pos] = b; pm[pos] = m; psad[pos] = sd;
+    }
+    int got = 0;
+    for (int i = 0; i < np; i++)
+        got |= mask_eval(c, x0, y0, cd[pa[i]], cd[pb[i]], pv[pa[i]], pv[pb[i]], pm[i], psad[i], try_cc0, try_cc1, vl, best, sp, res);
+    return got;
+}
+#endif
 /* try tile (x0,y0) as a split tile; on success (cost below *best) fill sp, res and *best. Per quarter the source with the
    lowest SAD + lambda * side bytes; with panel frames, the composite without them is costed too (a panel quarter that
    wins on SAD can lose once the residual is coded) */
@@ -2794,6 +2897,9 @@ static int split_try(lp_ctx *c, int key, int x0, int y0, int ys, const int *cx, 
     }
     int got = split_eval(c, key, x0, y0, A, qa, try_cc0, try_cc1, vl, best, sp, res);
     if (npan) got |= split_eval(c, key, x0, y0, B, qb, try_cc0, try_cc1, vl, best, sp, res);
+#if LP_MASK
+    if (!key) got |= mask_try(c, x0, y0, A, B, tvx, tvy, cx, cy, try_cc0, try_cc1, vl, best, sp, res);
+#endif
     return got;
 }
 #ifndef LP_MREF
@@ -3271,7 +3377,9 @@ static int frame_slices(const lp_ctx *c) {
    (each on its own slot context, deciding with that slot's last model: a stale cost estimate only, <= 0.1%).
    The only ordered step is the model chain: frame i's tables need the counts of frame i-1-LP_DELAY, so
    LP_DELAY + 1 frames are entropy-coded at once. The decoder reconstructs on a row wavefront: row r of frame
-   i waits for the rows of frame i-1 its vectors reach. Output is identical to the serial calls. */
+   i waits for the rows of frame i-1 its vectors reach. Decoding is identical to the serial calls; the encoded
+   bytes are not: a slot's decision state is that of the frame F (= threads + 4) back, so the packaging (size within
+   about +-0.5%, larger at more threads) depends on the thread count, and is fixed for a given count. */
 typedef struct lp_batch {
     lp_ctx *par; int n, F;
     uint64_t a0;                       /* absolute frame index (fpos) of batch frame 0 */
@@ -3580,6 +3688,18 @@ static void recon_row(lp_ctx *c, int ty, int ys, const uint8_t *skipmap, const u
         }
         if (hdr[t][0] >> 4 == SPLIT_HDR) {
             const lp_quarter *Q = c->qd + (size_t)t * 4;
+            if (Q[2].type == Q_MASK) {
+                uint8_t ta[T * TROW], tb[T * TROW];
+                for (int i = 0; i < 2; i++) {
+                    uint8_t *tp = i ? tb : ta;
+                    if (Q[i].ref) tl_mref = c->pan[Q[i].ref - 1];
+                    if (Q[i].fr) fetch_sub(c, x0 + Q[i].dx, y0 + Q[i].dy, Q[i].fr, tp); else fetch(c, x0 + Q[i].dx, y0 + Q[i].dy, tp);
+                    tl_mref = NULL;
+                }
+                const unsigned m = (unsigned)Q[2].dx | (unsigned)Q[2].dy << 8;
+                for (int y = 0; y < T; y++) for (int bx = 0; bx < 4; bx++)
+                    memcpy(blk + y * TROW + bx * 12, (m >> ((y >> 2) * 4 + bx) & 1 ? ta : tb) + y * TROW + bx * 12, 12);
+            } else
             for (int q = 0; q < 4; q++) {
                 const int ox = (q & 1) * 8, oy = (q >> 1) * 8;
                 if (Q[q].type == Q_MV || Q[q].type == Q_COLOC) {
@@ -3713,6 +3833,25 @@ static int parse_row(lp_ctx *c, hr_t *hr, int ty, int r0, int key, const int *g,
             if (pend || (e[0] & 12) || ((e[0] & 2) && !res)) return -1;
             const uint8_t *d = e + 2;
             lp_quarter *Q = c->qd + (size_t)t * 4;
+            if (is_mask_e1(e[1])) { /* mask split: sources A, B (t-1 / panel vector or colocated), 16-bit 4x4-block mask */
+                if (key || (e[1] >> 6) != Q_SAME) return -1;
+                for (int i = 0; i < 2; i++) {
+                    const int ty_ = e[1] >> (2 + 2 * i) & 3;
+                    if (ty_ == Q_MV) {
+                        if ((d[0] >> 4) > c->pan_n) return -1;
+                        Q[i] = (lp_quarter){(int8_t)d[1], (int8_t)d[2], Q_MV, (uint8_t)(d[0] >> 4), (uint8_t)(d[0] & 15)}; d += 3;
+                        if (!Q[i].dx && !Q[i].dy && !Q[i].fr && !Q[i].ref) return -1; /* canonical: that source is Q_COLOC */
+                    } else if (ty_ == Q_COLOC) Q[i] = (lp_quarter){0, 0, Q_COLOC, 0, 0};
+                    else return -1;
+                }
+                if (Q[0].type == Q[1].type && Q[0].dx == Q[1].dx && Q[0].dy == Q[1].dy && Q[0].fr == Q[1].fr && Q[0].ref == Q[1].ref) return -1; /* A == B */
+                const unsigned m = (unsigned)d[0] | (unsigned)d[1] << 8;
+                if (!(m & 1) || m == 0xFFFF) return -1;
+                Q[2] = (lp_quarter){d[0], d[1], Q_MASK, 0, 0}; Q[3] = (lp_quarter){0, 0, Q_MASK, 0, 0}; /* mask bytes, low / high */
+                np += res;
+                split_vec(Q, &c->mvx[t], &c->mvy[t]);
+                continue;
+            }
             for (int q = 0; q < 4; q++) {
                 const int ty_ = e[1] >> (2 * q) & 3, bx = x0 + (q & 1) * 8, by = y0 + (q >> 1) * 8;
                 if (ty_ == Q_SAME) { if (!q) return -1; Q[q] = Q[q - 1]; }
