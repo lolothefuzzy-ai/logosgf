@@ -6,6 +6,7 @@ Copies of the codec's docs (the source tree is [`../logos_pack/`](../logos_pack/
 | file | what |
 |---|---|
 | `LOGOS_core_spec.md` | design notes and measurements, §1–67 |
+| `APP_ROADMAP.md` | test window and streaming player: gaps, phases, `.lgf` container draft |
 | `AUDIT_V1.md` | every feature: what, why, evidence, cost, verdict |
 | `PREFLIGHT.md` | open items before release |
 | `bench/RESULTS.md` | measured results, newest first |

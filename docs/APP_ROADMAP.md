@@ -1,0 +1,56 @@
+# LOGOS app roadmap: test window and streaming player
+
+Goal: a user-friendly program where anyone can drop in their own video, encode it to the LOGOS file type, compare it
+fairly, download it, and play `.lgf` files back as they stream. Web first (local server + browser), wrapped as a
+desktop app later. Decisions (Dec 2026): web first; progressive playback (not live broadcast) first; any input format
+through ffmpeg.
+
+## Feasibility, measured
+
+The C codec compiles to WebAssembly unchanged (Emscripten, `-O3 -msimd128`, no threads): 77 KB module, bit-exact on
+every clip tried. Decode speed, 30 frames, one thread:
+
+| clip | browser (WASM) | native | WASM / native |
+|---|---|---|---|
+| mc3 1080p screen | 77 fps | 99 fps | 0.78 |
+| bbb 1080p cg | 122 fps | 176 fps | 0.69 |
+| sc 720p game | 35 fps | 51 fps | 0.68 |
+| ducks 720p camera | 33 fps | 44 fps | 0.74 |
+| fence_pan 360p | 213 fps | 446 fps | 0.48 |
+
+Screen and CG content plays above real time at 1080p on one thread; camera and game content is at the real-time edge
+at 720p. Parallel decode for 1080p camera: each keyframe-to-keyframe segment decodes on its own Web Worker (no
+threads inside the codec needed).
+
+## Gaps and what fills them
+
+| gap | today | fill | reference systems |
+|---|---|---|---|
+| File type | frames are raw packets; no header, index or container (PREFLIGHT E1) | `.lgf` container: fixed header, length-prefixed frames, keyframe index at the end | IVF (minimal frame framing), Matroska Cues / MP4 `moov` (seek index), fragmented MP4 (streamable segments) |
+| Seeking and joining mid-stream | only frame 0 is a keyframe (C4) | keyframe interval option (`lp_reset` every K frames; decoder already resumes at a keyframe). Measure the size cost per interval | GOP structure in every inter codec |
+| Input | raw RGB only (E2) | ffmpeg decodes any format to RGB24 frames on a pipe | ffmpeg CLI |
+| Tooling | benchmarks only | `lgf` CLI: encode, decode, info, verify | `ffmpeg`, `x264` CLIs |
+| Browser decode | — | WASM decoder in a Worker, frames drawn to a canvas | WebCodecs-style pipeline; hls.js / dash.js buffering model |
+| Fair comparison | — | report against raw RGB and against FFV1 / x264 lossless on the same frames, not against the lossy original | our own field benchmark (RESULTS.md) |
+| Audio | none | out of scope; later: pass through the source audio in a side track | Matroska tracks |
+
+## Phases
+
+| phase | what | done when |
+|---|---|---|
+| P0 | WASM feasibility | done (table above) |
+| P1 | `.lgf` container + `lgf` CLI (encode from ffmpeg, decode, info, verify); keyframe interval; size cost per interval measured | round trip bit-exact on the clip sets, truncated and damaged files rejected cleanly, fuzzed |
+| P2 | Test window (local web app): drag and drop a video, probe, encode with live progress, results (ratio vs raw RGB, vs FFV1 / x264 lossless, speeds, verification), download `.lgf` | works on the V1 set and arbitrary user files; no dependencies beyond Python stdlib and ffmpeg |
+| P3 | Streaming player: open a local or HTTP `.lgf`, decode while it downloads (fetch streaming + Range requests), seek by the index, Worker-per-segment parallel decode, live stats (fps, decode ms, bitrate, buffer) | real-time playback of 1080p screen content and 720p camera content in Chrome and Firefox |
+| P4 | Desktop wrap (Tauri or Electron) around P2 + P3 | one installable app per OS |
+
+## `.lgf` container (P1 draft)
+
+- Header, 64 bytes: magic `LOGOSGF\0`, format version, header size, width, height, frame-rate numerator and
+  denominator, frame count (0 = unknown, streaming), keyframe interval, offset of the index (0 = none yet), flags,
+  CRC of the header.
+- Frame record: 4-byte size with the keyframe flag in the top bit, then the codec frame (which carries its own CRC).
+- Index at the end: entries of (frame number, byte offset) for every keyframe, then a fixed trailer pointing at it,
+  so a player can fetch the tail first with one Range request (as Matroska Cues). A file without an index still plays
+  front to back.
+- Open: whether to store per-frame timestamps (variable frame rate) or derive them from the frame rate.
