@@ -1898,3 +1898,30 @@ Open: REPEAT runs are not priced in the mask cost; per-row mask contexts (0.4–
 bit 0 = 0 could carry decoder-derived modes (average of A and B; causal per-pixel switch); IBC sources need
 16×16 wait and bounds logic first.
 
+
+## 68. Native colour layouts (measured; not built)
+
+Uploads are almost always YUV 4:2:0 (all 14 test files; phones, streaming, H.264 / HEVC / AV1). Until now the CLI
+asked ffmpeg for rgb24, so LOGOS coded a converted picture: 3 samples per pixel instead of 1.5, plus conversion
+rounding. That RGB copy is not lossless relative to the decoded video: 24–73% of the samples change in a
+yuv420p → rgb24 → yuv420p round trip. ffmpeg is not the limit (it returns the native planes when asked); the codec's
+input (three 8-bit channels per pixel) is.
+
+Measured on the 10 stream test files, 30 frames, current codec, no codec change (`results/native_layout.txt`):
+
+| layout | vs RGB path | vs FFV1 on native 4:2:0 |
+|---|---|---|
+| U,Y,V 4:4:4, chroma repeated 2×2 (§22 packing) | −26 … −40% | ducks 1.21×, csgo 0.95× |
+| exact 4:2:0 packed in a W/2 × 2H frame (Y00,Y01,U / Y10,Y11,V) | −20 … −46% | better than 4:4:4 on ducks, mc3, sc only |
+| plane mode, estimated (luma stream + chroma stream at its own size) | **−39 … −59%** | smaller on all 10 (ducks 0.95×, csgo 0.79×) |
+
+The camera gap (PREFLIGHT C3: ducks 1.41× FFV1 on RGB) is mostly the RGB conversion: coded in its own planes,
+ducks is smaller than FFV1 on the same frames.
+
+The estimate codes luma and chroma as two streams (vectors searched and sent twice; two constant channels carried in
+the luma stream). A plane mode in the codec would share vectors between planes and handle 1.5 samples per pixel,
+so it should also be faster than the RGB path; the two-stream stand-in is 30–40% slower to encode.
+
+Plan (APP_ROADMAP P5): `.lgf` records the layout and the source's colour tags; the CLI picks the layout from the
+probed pixel format (presort); the player converts YUV to RGB for display only (WebGL shader). 10-bit sources need
+more than 8 bits per sample: today they are cut to 8 bits on the way to rgb24.

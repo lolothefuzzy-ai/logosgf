@@ -284,6 +284,27 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## Native colour layouts (Dec 2026; spec §68, not built)
+
+Same codec, yuv420p sources (the 10 stream test files, 30 frames), coded in different layouts. MB for 30 frames.
+`results/native_layout.txt`, `scripts/native_layout.py`.
+
+| clip | RGB path (today) | U,Y,V 4:4:4 | plane mode (estimate) | plane vs RGB | FFV1 4:2:0 | plane / FFV1 4:2:0 |
+|---|---|---|---|---|---|---|
+| bbb | 3.38 | 2.20 | 1.74 | −48.5% | 15.54 | 0.11× |
+| clip | 0.74 | 0.51 | 0.44 | −41.3% | 7.87 | 0.06× |
+| csgo | 41.19 | 30.58 | 25.27 | −38.6% | 32.12 | 0.79× |
+| ducks | 26.59 | 15.91 | 12.59 | −52.7% | 13.19 | 0.95× |
+| hgame | 2.23 | 1.48 | 1.27 | −43.1% | 14.37 | 0.09× |
+| hui | 0.91 | 0.62 | 0.56 | −38.6% | 15.74 | 0.04× |
+| mc3 | 9.31 | 5.83 | 3.85 | −58.7% | 22.96 | 0.17× |
+| pan | 1.02 | 0.73 | 0.59 | −41.5% | 3.73 | 0.16× |
+| sc | 9.51 | 6.07 | 4.04 | −57.5% | 9.03 | 0.45× |
+| scroll | 0.90 | 0.63 | 0.52 | −41.8% | 7.92 | 0.07× |
+
+The RGB path also changes 24–73% of the decoded samples (yuv420p → rgb24 → yuv420p), so it is not lossless relative
+to the decoded video. Coded in its own planes, camera content (ducks) is smaller than FFV1 on the same frames.
+
 ## Direction probes (measure before building)
 
 `probes/mref.c`, `probes/subpel.c`.

@@ -1,0 +1,34 @@
+# Native colour layouts (Dec 2026): code the source's own YUV planes instead of converting to RGB first.
+# Sources: the 10 stream/*.mp4 test files (x264 CRF 23, yuv420p, made from the tuning clips; mc3 / sc / ducks were
+# 4:4:4 masters), first 30 frames, decoded by ffmpeg with no conversion (-pix_fmt yuv420p) or to rgb24 (today's path).
+# LOGOS: current codec (v10mask), lgf encode --key 0, default preset. Sizes in MB (10^6 bytes) for 30 frames.
+#   rgb      today's path: yuv420p -> rgb24 (ffmpeg defaults; the files carry no colour tags, so BT.601) -> LOGOS
+#   uyv444   chroma repeated 2x2, packed U,Y,V in the RGB slots (spec §22 convention)
+#   pack2    exact 4:2:0 in a W/2 x 2H frame: top half (Y00,Y01,U), bottom half (Y10,Y11,V); no repeated samples
+#   planar   estimate of a plane mode: luma alone (stream of (128,Y,128)) + chroma alone ((U,V,128) at W/2 x H/2)
+#            minus one all-constant W/2 x H/2 stream (container overhead counted once). Vectors are searched and
+#            coded twice (luma, chroma); a real plane mode would share them.
+#   ffv1_rgb / ffv1_420: FFV1 level 3 on the same rgb24 / yuv420p frames
+#   rt       yuv420p -> rgb24 -> yuv420p: share of samples that do not come back (the RGB path is not lossless
+#            relative to the decoded video)
+# clip    size        rgb  uyv444   pack2  planar  planar/rgb  ffv1_rgb ffv1_420  rgb/ffv1_rgb planar/ffv1_420  rt
+bbb     1920x1080     3.38    2.20    2.27    1.74  -48.5%   20.39  15.54   0.17x  0.11x   44%
+clip    1920x1080     0.74    0.51    0.56    0.44  -41.3%   10.32   7.87   0.07x  0.06x   24%
+csgo    1920x1080    41.19   30.58   32.83   25.27  -38.6%   39.94  32.12   1.03x  0.79x   65%
+ducks   1280x720    26.59   15.91   14.37   12.59  -52.7%   18.83  13.19   1.41x  0.95x   73%
+hgame   1920x1080     2.23    1.48    1.69    1.27  -43.1%   21.16  14.37   0.11x  0.09x   61%
+hui     1920x1080     0.91    0.62    0.66    0.56  -38.6%   23.98  15.74   0.04x  0.04x   45%
+mc3     1920x1080     9.31    5.83    5.01    3.85  -58.7%   30.79  22.96   0.30x  0.17x   72%
+pan     1280x720     1.02    0.73    0.81    0.59  -41.5%    5.10   3.73   0.20x  0.16x   32%
+sc      1280x720     9.51    6.07    5.23    4.04  -57.5%   12.42   9.03   0.77x  0.45x   64%
+scroll  1920x1080     0.90    0.63    0.69    0.52  -41.8%   10.46   7.92   0.09x  0.07x   25%
+#
+# Timing, 30 frames, 4 threads (lgf CLI; decode includes writing the .rgb file):
+#   mc3   RGB encode 1.37 s, decode 0.33 s | two-stream planar stand-in encode 1.89 s, decode 0.50 s
+#   ducks RGB encode 1.94 s, decode 0.42 s | two-stream planar stand-in encode 2.51 s, decode 0.48 s
+#   The stand-in pushes two constant channels through the luma stream (1.25 three-channel frames of work per frame);
+#   a plane mode handles 1.5 samples per pixel against 3 for RGB.
+# Findings: planar is the smallest layout on every clip, -39% (hui) to -59% (mc3) against the RGB path, and smaller
+#   than FFV1 on the native 4:2:0 frames on all 10 (ducks 0.95x, csgo 0.79x; was 1.41x and 1.03x on RGB).
+#   uyv444 (no codec change) gives -26% to -40%; pack2 beats uyv444 on ducks, mc3 and sc only (the three 4:4:4 masters).
+# Script: tests/bench/scripts/native_layout.py
