@@ -284,6 +284,19 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## 10-bit sources: low pair as a contextual 2-bit state (Dec 2026; spec §69, not built)
+
+8 AOM CTC 10-bit clips, all bits kept. Top 8 bits through LOGOS as today; low 2 bits as a 4-symbol state by context.
+`results/tenbit_lsb.txt`, `scripts/tenbit_lsb.py`.
+
+| clip | low pair raw → best context (bits/sample) | LOGOS 10-bit raw / context, vs FFV1 10-bit |
+|---|---|---|
+| carmixed (8-bit content) | 2.00 → 0.00 | 1.81× / 0.94× |
+| nocturne | 1.92 → 1.37 | 1.12× / 0.90× |
+| neon | 1.95 → 1.36 | 1.38× / 1.11× |
+| smithy | 2.00 → 1.79 | 0.67× / 0.63× |
+| sparkselevator, crowdrun, cosmos, meridianshore | 2.00 → 1.84–2.00 | 1.00–1.12× / 0.99–1.09× |
+
 ## Native colour layouts (Dec 2026; spec §68, not built)
 
 Same codec, yuv420p sources (the 10 stream test files, 30 frames), coded in different layouts. MB for 30 frames.

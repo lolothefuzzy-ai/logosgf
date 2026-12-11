@@ -1925,3 +1925,28 @@ so it should also be faster than the RGB path; the two-stream stand-in is 30–4
 Plan (APP_ROADMAP P5): `.lgf` records the layout and the source's colour tags; the CLI picks the layout from the
 probed pixel format (presort); the player converts YUV to RGB for display only (WebGL shader). 10-bit sources need
 more than 8 bits per sample: today they are cut to 8 bits on the way to rgb24.
+
+## 69. 10-bit sources: the extra bits as a contextual 2-bit state (measured; not built)
+
+Design principle: code bits as states in 2^n-sized alphabets, by context, wherever bits are redundant (the width
+symbols are already 16-symbol states with contexts; the bits beyond 8 get the same treatment). A 10-bit sample splits into the top 8 bits, coded as today, and a low pair coded as a 4-symbol (2^2)
+state by context, instead of raw or truncated. Today the CLI cuts 10-bit sources to 8 bits (not lossless), and
+the V1 set's 10-bit clips were benchmarked on their top 8 bits.
+
+Measured on 8 AOM CTC 10-bit 4:4:4 clips, all 10 bits kept (`results/tenbit_lsb.txt`):
+
+| content | low-pair cost, bits per sample | LOGOS 10-bit (projected) / FFV1 10-bit |
+|---|---|---|
+| 8-bit content in a 10-bit file (carmixed: every low pair 00) | raw 2.00 → context 0.00 | 1.81× raw → **0.94×** |
+| dark, smooth gradients (nocturne, neon) | raw 1.92–1.95 → context 1.36–1.37 (−29…−30%) | 0.90×, 1.11× |
+| camera and film grain (5 clips) | 1.79–2.00 whatever the context | 0.63–1.09× |
+
+- Best single context: the relative state, the offset of a 10-bit prediction inside the cell the top 8 bits already
+  fix (8 bins). Adding left / above or the previous frame takes nocturne from 1.52 to 1.37–1.40.
+- Grouping the three channels' pairs into one 64-symbol state is weaker than spatial context on every clip.
+- Splitting at 8 bits costs nothing against a single 10-bit residual (±0.1 bit per sample).
+- Where the low bits are sensor noise, no context recovers them; the context coder must still never pay more than raw.
+
+Design for P5c: a low-pair plane per channel coded after the top 8 bits of each tile, rANS over 4 symbols with
+contexts = relative-state bin × previous-frame pair (64 contexts); the decoder has the top 8 bits and the 10-bit
+reference when it reads the pair. 12-bit (ProRes, cinema) is the same with two pairs.

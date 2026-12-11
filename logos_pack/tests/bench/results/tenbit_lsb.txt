@@ -1,0 +1,32 @@
+# 10-bit sources: code the extra 2 bits per sample as a 4-symbol (2^2) state, by context (Dec 2026; spec §69).
+# Sources: 8 AOM CTC 10-bit 4:4:4 clips (V1 set; first 10 frames, 4K first 3), all 10 bits kept.
+# Split: top 8 bits (msb) through LOGOS as today; low 2 bits (lsb, alphabet of 4) coded separately.
+# Entropies in bits per sample (empirical, static per clip; an adaptive coder with <= 128 contexts pays slightly more):
+#   raw       H(lsb)                      l+a   given left and above lsb (16 contexts)
+#   prev      given previous frame's lsb at the same place and "msb unchanged" (8)
+#   rel       relative state: 10-bit MED prediction from neighbours, its offset inside the known msb cell (8 bins)
+#   rel+la    rel x left x above (128)    rel+prev  rel x previous-frame lsb x msb unchanged (64)
+#   tri/3     the three channels' lsb as one 64-symbol pair/triple, per sample
+#   res10 / res8+best: one 10-bit MED residual vs split (8-bit MED residual + best lsb context): splitting costs nothing
+# Sizes MB: lgf8 = LOGOS on the top 8 bits (U,Y,V packing, --key 0); +raw2 = lgf8 + 2 raw bits per sample;
+#   +ctx = lgf8 + best lsb context entropy; ffv1_10 = FFV1 level 3 on the true 10-bit frames.
+# zero = share of samples whose low 2 bits are 0 (1.00 = 8-bit content stored as 10-bit).
+# clip         n  zero   raw   l+a  prev   rel rel+la rel+prev  tri/3  res10 res8+best    lgf8  +raw2   +ctx ffv1_10 raw/ffv1 ctx/ffv1
+nocturne       10  0.20  1.92  1.59  1.57  1.52   1.40    1.37   1.70   3.47     3.36    1.10   2.83   2.29   2.53  1.12x  0.90x
+sparkselevator 10  0.25  2.00  2.00  2.00  1.96   1.96    1.96   2.00   4.94     5.00    8.99  15.91  15.77  15.94  1.00x  0.99x
+neon           10  0.33  1.95  1.62  1.69  1.45   1.36    1.36   1.85   3.05     3.09   10.45  26.00  21.04  18.87  1.38x  1.11x
+smithy         10  0.25  2.00  2.00  1.82  1.98   1.98    1.79   2.00   6.43     6.26   14.82  30.37  28.74  45.61  0.67x  0.63x
+carmixed       10  1.00  0.00  0.00  0.00  0.00   0.00    0.00   0.00   2.91     2.91   16.74  32.30  16.74  17.82  1.81x  0.94x
+cosmos         10  0.24  2.00  1.95  1.98  1.87   1.84    1.85   1.99   4.99     5.02   16.44  29.61  28.53  28.26  1.05x  1.01x
+crowdrun        3  0.25  2.00  2.00  2.00  2.00   2.00    2.00   2.00   6.44     6.44   40.27  58.93  58.91  58.22  1.01x  1.01x
+meridianshore   3  0.25  2.00  2.00  2.00  1.90   1.89    1.89   2.00   4.46     4.55   22.54  41.20  40.18  36.81  1.12x  1.09x
+# Findings:
+# - carmixed is 8-bit content in a 10-bit file (every low pair is 00): raw costs 1.81x FFV1, any context makes it free
+#   (0.94x). A raw split would lose badly on such files; a context-coded 4-symbol state cannot.
+# - nocturne and neon (dark, smooth gradients): context saves 29-30% of the low-bit cost; the best single context is
+#   the relative state (prediction offset inside the msb cell), better than neighbours or the previous frame alone.
+# - camera / film grain (sparkselevator, crowdrun, cosmos, meridianshore, smithy): low bits are noise, 1.79-2.00 bits
+#   whatever the context. Nothing to compress there; LOGOS 10-bit lands at 0.63-1.09x FFV1 on the strength of the msb.
+# - Channel triples (tri/3) are weaker than spatial context on every clip.
+# - Splitting at 8 bits costs nothing against a full 10-bit residual (+-0.1 bit).
+# Scripts: tests/bench/scripts/tenbit_lsb.py (fetch commands in its docstring)
