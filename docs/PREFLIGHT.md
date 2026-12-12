@@ -1,6 +1,6 @@
 # Pre-flight: open items before release
 
-State: v10gc, bitstream 10 (unreleased), spec §1–64. V1 ships at ≤ 1080p with the preset in RESULTS.md § V1.
+State: v10gc, bitstream 10 (unreleased), `.lgf` v2, spec §1–71. V1 ships at ≤ 1080p with the preset in RESULTS.md § V1.
 Item letters match the first pre-flight list (Dec 2026); its full text is in git history.
 
 ## Open
@@ -11,14 +11,13 @@ Item letters match the first pre-flight list (Dec 2026); its full text is in git
 | C4 | Keyframe interval and long runs | Only the first frame is a keyframe, so a damaged frame is never recovered from (§46 R2). Nothing longer than 120 frames has been tested |
 | 5.3 | Batch path | `lp_encode_frames` / `lp_decode_frames` never run with the default history and panel. Make them reachable, or replace them with GOP-parallel decode once keyframe intervals exist (AUDIT_V1 5.3). With panel off they work, but the encoded bytes depend on the thread count (decisions from the frame threads + 4 back; −0.45…+0.94%, fixed per count); decoding is exact. Accepted |
 | C2 | Field comparison | Still v0.10 numbers: 8 of 10 wins against the best of 16 codecs. Re-run after the freeze |
-| C3 | Camera gap | Mostly the RGB conversion (spec §68): on ducks decoded from H.264, LOGOS is 1.41× FFV1 on rgb24 but 0.95× FFV1 on the native 4:2:0 planes (plane-mode estimate). Remaining: camera noise (raw low bits 26% of the bytes; VP9 wins on entropy coding) |
-| C9 | Tuning data vs uploads | mc3, sc and ducks (3 of the 10 tuning clips) are YUV 4:4:4 stored as U,Y,V (spec §22); uploads are YUV 4:2:0. Superseded by C10: code uploads in their own layout rather than retune for converted RGB |
-| C10 | Native colour layouts | Uploads are YUV 4:2:0; the RGB path costs 39–59% in size and is not lossless relative to the decoded video (24–73% of samples change in a round trip). Plan: layout in `.lgf`, presort by pixel format in the CLI, plane mode in the codec (APP_ROADMAP P5) |
-| C11 | Bit depth | 10-bit sources (phone HDR, ProRes, AV1 10-bit) are cut to 8 bits today: not lossless. Measured (spec §69): top 8 bits as today + the low pair as a context-coded 2-bit state projects to 0.63–1.11× FFV1 10-bit; raw low bits would lose (up to 1.81×). Build in P5c; until then refuse or warn on > 8-bit input |
-| C6 | Robustness | ASan+UBSan, TSan, clang -Werror, thread determinism and mutation fuzz (starcraft, sparkselevator; mask split: parallax3, sprites, text_scroll) are clean. Sustained fuzzing is still needed |
+| C3 | Camera gap | Closed for YUV sources by the native layouts (spec §71): ducks is 0.95× FFV1 in its own 4:2:0 (1.41× on rgb24). Remaining: RGB sources (an RGB crop of ducks is 1.46× FFV1: FFV1's RCT on chroma upsampled from 4:2:0) and camera noise (raw low bits 26% of the bytes; VP9 wins on entropy coding) |
+| C11 | Bit depth | 10-bit sources (phone HDR, ProRes, AV1 10-bit) are refused (exit 3) unless `--depth8`, which stores exactly the top 8 bits, flagged as truncated (spec §71; ffmpeg's own 10 → 8 conversion dithers). Measured (spec §69, §70): the low pair as one context-coded 4-symbol state projects to 0.63–1.11× FFV1 10-bit; needs per-block adaptation and a raw escape. Build in P5c |
+| C12 | Encoder speed, planar files | The constant channels of the planar layout (spec §71) cost +32% encode time against the RGB path (decode +6%). Skip their search and residuals in the encoder; no bitstream change |
+| C6 | Robustness | ASan+UBSan, TSan, clang -Werror, thread determinism and mutation fuzz (starcraft, sparkselevator; mask split: parallax3, sprites, text_scroll) are clean. `.lgf` v2 layouts (spec §71): ASan+UBSan damage fuzz of planar / 4:4:4 / gray / RGB / truncated files at 1 and 4 threads (606 runs) and TSan (threaded damaged decode, CLI decode / verify / encode, unit tests) are clean. Sustained fuzzing is still needed |
 | C8 | Encoder reproducibility | Encoder decisions use doubles. Bytes are identical across thread counts and gcc/clang on x86; other platforms are untested (any output still decodes exactly) |
 | A | Private clips | `clip`, `hgame` and `hui` exist only in this container. The V1 set is re-fetchable (`make_v1set.sh`) and the stress set regenerable (`gen_stress.py`) |
-| E4 | Container | Audio, several streams, variable frame rate: not in `.lgf` v1 |
+| E4 | Container | Audio, several streams, variable frame rate: not in `.lgf` (v2) |
 | — | 4K / 8K tuning | Panel budget done (§64). Next: encoder speed at 4K (`chan_cost` 41%, sub-pel 18%) |
 
 ## Compression items not built
@@ -44,6 +43,7 @@ Item letters match the first pre-flight list (Dec 2026); its full text is in git
 | C7 | Decoder memory | Memory cap built (§62); high-res panel budget (§64) |
 | D | Gate wake, header coding, intra block copy, split tile, mask split | Built: §57, §61, §59, §60, §67 |
 | E1, E2 | File format and CLI | `.lgf` container (header, keyframe index, `include/lgf.h`) and the `lgf` CLI (any ffmpeg input, decode, info, verify); test window and browser player in `web/` (docs/APP_ROADMAP.md) |
+| C9, C10 | Tuning data vs uploads; native colour layouts | Built (spec §71): `.lgf` v2 records the layout and colour tags; the CLI stores each source in its own pixel format (planar 4:2:0 / 4:2:2 / 4:4:0 / 4:1:1, YUV 4:4:4, gray, RGB; 20 formats verified); the player converts for display only (within 1 level of zimg). 0.41–0.62× the RGB path; smaller than FFV1 on native 4:2:0 on all 10 stream files |
 
 ## Scope
 

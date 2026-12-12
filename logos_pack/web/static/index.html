@@ -2,18 +2,21 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LOGOS test window</title><link rel="stylesheet" href="/static/app.css"></head><body><main>
 <header class="top"><h1>LOGOS test window</h1><nav><a class="on" href="/">Test a video</a><a href="/player">Player</a></nav></header>
-<p class="sub">Encode your own video to the LOGOS file type (.lgf, lossless RGB) and compare it with other lossless codecs on the same frames.</p>
+<p class="sub">Encode your own video to the LOGOS file type (.lgf: lossless, in the video's own pixel format) and compare it with other lossless codecs on the same samples.</p>
 
 <div class="card"><div class="drop" id="drop"><b>Drop a video here</b> or click to choose a file<br><span class="muted">any format ffmpeg reads: MP4, MOV, MKV, WebM, AVI, image sequences in a container…</span></div>
-<input type="file" id="file" class="hide" accept="video/*,.mkv,.y4m,.avi,.mov,.webm">
+<input type="file" id="file" class="hide" accept="video/*,image/*,.mkv,.y4m,.avi,.mov,.webm,.nut,.mxf,.ts,.m2ts">
 <div id="up" class="hide" style="margin-top:12px"><div class="muted" id="upmsg">Uploading…</div><div class="bar"><i id="upbar"></i></div></div></div>
 
 <div class="card hide" id="srccard"><h2 id="srcname">Source</h2><div class="grid" id="srcinfo"></div>
-<p class="note">LOGOS is lossless: it stores exactly the RGB frames ffmpeg decodes from your file. A lossy original (MP4, WebM…) is much smaller than any lossless copy, so the fair comparison is against raw RGB and other lossless codecs, shown below.</p>
+<div id="plan" style="margin-top:12px"></div>
+<p class="note">LOGOS is lossless: it stores exactly the frames ffmpeg decodes from your file, in their own pixel format (most video is YUV 4:2:0; converting it to RGB would change the samples and cost space). A lossy original (MP4, WebM…) is much smaller than any lossless copy, so the fair comparison is against raw frames and other lossless codecs, shown below.</p>
 <h2 style="margin-top:14px">Options</h2>
 <div><label>Keyframes <select id="key"><option value="auto">auto (≤ ~10% overhead, 1–10 s apart)</option><option value="30">every 30 frames</option><option value="60">every 60 frames</option><option value="0">first frame only</option></select></label>
 <label>Speed <select id="fast"><option value="0">best compression</option><option value="1">fast</option></select></label>
+<label>Layout <select id="layout"><option value="auto">native pixel format (recommended)</option><option value="rgb">convert to RGB</option></select></label>
 <label>Frames <select id="frames"><option value="0">all</option><option value="60">first 60</option><option value="150">first 150</option><option value="300">first 300</option></select></label></div>
+<div id="d8row" class="hide"><label><input type="checkbox" id="depth8"> store the top 8 bits of each sample (not lossless: LOGOS stores 8 bits per sample today)</label></div>
 <div><label><input type="checkbox" id="cffv1"> compare with FFV1 (re-encodes the video)</label><label><input type="checkbox" id="cx264"> compare with x264 lossless (slow)</label></div>
 <div style="margin-top:10px"><button class="primary" id="go">Encode</button></div></div>
 
@@ -45,14 +48,32 @@ function upload(f){
   $('upmsg').textContent='Uploaded.';showSource(r)};
  x.onerror=()=>$('upmsg').innerHTML='<span class="err">Upload failed</span>';x.send(f);
 }
+const TAG=t=>t&&t!=='unknown'&&t!=='unspecified'?t:null;
 function showSource(j){
- job=j;const p=j.probe,raw=p.width*p.height*3*p.frames;
+ job=j;const p=j.probe,P=p.plan||{},T=P.tags||{},raw=p.width*p.height*3*p.frames;
  $('srccard').classList.remove('hide');$('srcname').textContent=decodeURIComponent(j.name);
- const kv=[['Codec',p.codec+(p.pix_fmt?' · '+p.pix_fmt:'')],['Size',`${p.width}×${p.height}`],['Frame rate',p.fps+' fps'],['Frames',p.frames.toLocaleString()],['Duration',p.duration+' s'],['File size',MB(p.size)],['As raw RGB',MB(raw)]];
+ const tags=[TAG(T.matrix),TAG(T.range)&&(T.range==='pc'?'full range':'limited range'),TAG(T.primaries)&&'primaries '+T.primaries,TAG(T.transfer)&&'transfer '+T.transfer].filter(Boolean);
+ const kv=[['Codec',p.codec],['Pixel format',(p.pix_fmt||'?')+(P.high_depth?' · more than 8 bits':'')],['Colour tags',tags.join(', ')||'none (defaults apply)'],
+  ['Size',`${p.width}×${p.height}`],['Frame rate',p.fps+' fps'],['Frames',p.frames.toLocaleString()],['Duration',p.duration+' s'],['File size',MB(p.size)],['As raw RGB',MB(raw)]];
  $('srcinfo').innerHTML=kv.map(([k,v])=>`<div class="kv"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+ $('d8row').classList.toggle('hide',!P.high_depth);$('depth8').checked=false;$('layout').value='auto';
+ showPlan();
 }
+function curPlan(){const P=(job&&job.probe.plan)||{},pl=P.plans||{};
+ return $('layout').value==='rgb'?pl.rgb:($('depth8').checked&&pl.auto_depth8)||pl.auto}
+function showPlan(){
+ const P=curPlan(),p=job.probe;
+ if(!P){$('plan').innerHTML='<span class="muted">The stored format will be decided at encode time.</span>';$('go').disabled=false;return}
+ if(P.refused){$('plan').innerHTML=`<b>Stored as:</b> <span class="err">not possible losslessly: ${p.pix_fmt} has more than 8 bits per sample. Tick the 8-bit option to encode anyway.</span>`;$('go').disabled=true;return}
+ const raw=P.frame_bytes*p.frames;
+ $('plan').innerHTML=`<b>Stored as:</b> ${P.pix_fmt} (${LAYOUT[P.layout]||P.layout}) · raw ${MB(raw)} · `+
+  (P.lossless?'<span class="ok">✓ lossless: every sample kept</span>':`<span class="err">not lossless: ${P.note}</span>`);
+ $('go').disabled=false;
+}
+const LAYOUT={rgb:'RGB',yuv444:'YUV 4:4:4',planar:'planar YUV',gray:'gray'};
+$('layout').onchange=$('depth8').onchange=()=>job&&showPlan();
 $('go').onclick=async()=>{
- if(!job)return;const o={key:$('key').value,fast:+$('fast').value,frames:+$('frames').value,compare:[...($('cffv1').checked?['ffv1']:[]),...($('cx264').checked?['x264']:[])]};
+ if(!job)return;const o={key:$('key').value,fast:+$('fast').value,frames:+$('frames').value,layout:$('layout').value,depth8:$('depth8').checked,compare:[...($('cffv1').checked?['ffv1']:[]),...($('cx264').checked?['x264']:[])]};
  $('go').disabled=true;$('progcard').classList.remove('hide');$('rescard').classList.add('hide');
  const r=await fetch('/api/encode/'+job.id,{method:'POST',body:JSON.stringify(o)});if(!r.ok){$('pmsg').textContent=(await r.json()).error;$('go').disabled=false;return}
  watch(job.id);
@@ -65,38 +86,44 @@ function watch(id){
   if(p.total){const f=Math.min(1,p.frame/p.total);$('pbar').style.width=(j.state==='encoding'?100*f:100)+'%';
    const eta=p.fps?Math.max(0,(p.total-p.frame)/p.fps):0;
    $('pmsg').textContent=j.state==='encoding'?`frame ${p.frame} of ${p.total} · ${p.fps||0} fps · ${MB(p.bytes||0)} so far · about ${Math.ceil(eta)} s left`:'';}
-  if(j.state==='error'){$('pmsg').innerHTML=`<span class="err">${j.error}</span>`;$('go').disabled=false;es.close()}
+  if(j.state==='error'){$('pbar').style.width='0%';$('pmsg').innerHTML=`<span class="err">${j.error}</span>`;$('go').disabled=false;es.close()}
   if(j.results&&j.results.lgf)showResults(j);
   if(j.state==='done'){$('go').disabled=false;es.close();loadJobs()}
  };
 }
 function showResults(j){
  const r=j.results,l=r.lgf,p=j.probe;$('rescard').classList.remove('hide');
- const t=[['LOGOS file',MB(l.lgf_bytes),`${l.frames} frames, ${l.keyframes} keyframes`],['Ratio vs raw RGB',l.ratio.toFixed(2)+'×',`raw ${MB(l.raw_bytes)}`],
+ const pf=l.pix_fmt||'rgb24',rgbB=l.rgb_bytes||l.raw_bytes,lossless=l.lossless!==false;
+ const t=[['LOGOS file',MB(l.lgf_bytes),`${l.frames} frames, ${l.keyframes} keyframes`],
+  ['Ratio vs raw',l.ratio.toFixed(2)+'×',`raw ${pf} ${MB(l.raw_bytes)}`],['Ratio vs raw RGB',(l.ratio_rgb||l.ratio).toFixed(2)+'×',`raw RGB ${MB(rgbB)}`],
+  ['Stored as',pf,lossless?(LAYOUT[l.layout]||'RGB')+' · lossless':l.note||'not lossless'],
   ['Encode speed',l.encode_fps.toFixed(1)+' fps',`${l.encode_s.toFixed(1)} s`],['Decode speed',l.decode_s?(l.frames/l.decode_s).toFixed(1)+' fps':'…',`native, ${l.decode_threads||1} thread${(l.decode_threads||1)>1?'s':''}`],
-  ['Lossless check',l.verified===undefined?'…':l.verified?'✓ identical':'✗ mismatch',l.verified===undefined?'running':l.verify_msg||'']];
- $('tiles').innerHTML=t.map(([k,v,n])=>`<div class="tile"><div class="k">${k}</div><div class="v ${k==='Lossless check'&&l.verified===false?'err':''}">${v}</div><div class="n">${n}</div></div>`).join('');
- const rows=[['LOGOS (.lgf)',l.lgf_bytes,l.encode_s,'var(--s1)']];
- if(r.ffv1&&r.ffv1.bytes)rows.push(['FFV1',r.ffv1.bytes,r.ffv1.encode_s,'var(--s2)']);
- if(r.x264&&r.x264.bytes)rows.push(['x264 lossless',r.x264.bytes,r.x264.encode_s,'var(--s3)']);
- cmpChart(rows,l,p);
+  ['Lossless check',l.verified===undefined?'…':l.verified?'✓ identical':'✗ mismatch',l.verified===undefined?'running':(l.verify_msg||'')+(l.verified&&!lossless?' (to the stored samples)':'')]];
+ $('tiles').innerHTML=t.map(([k,v,n])=>`<div class="tile"><div class="k">${k}</div><div class="v ${(k==='Lossless check'&&l.verified===false)||(k==='Stored as'&&!lossless)?'err':''}">${v}</div><div class="n">${n}</div></div>`).join('');
+ const rows=[['LOGOS (.lgf)',l.lgf_bytes,l.encode_s,'var(--s1)']],errs=[];
+ for(const [k,name,col] of [['ffv1','FFV1','var(--s2)'],['x264','x264 lossless','var(--s3)']]){const c=r[k];if(!c)continue;
+  if(c.bytes)rows.push([name,c.bytes,c.encode_s,col]);else if(c.error)errs.push(`${name}: ${c.error}`)}
+ cmpChart(rows,l,p,errs);
  $('dl').href=`/files/${j.id}/out.lgf?dl=1`;$('play').href=`/player?src=${encodeURIComponent('/files/'+j.id+'/out.lgf')}&name=${encodeURIComponent(decodeURIComponent(j.name))}`;
 }
-function cmpChart(rows,l,p){
+function cmpChart(rows,l,p,errs){
  const W=$('cmp').clientWidth||700,L=130,R=150,rh=30,H=rows.length*rh+40,mx=Math.max(...rows.map(r=>r[1]))*1.05;
- let s=`<svg width="${W}" height="${H}" role="img" aria-label="Lossless file sizes"><text x="0" y="14" class="lab" style="font-weight:600">Lossless file size, same frames (smaller is better)</text>`;
+ let s=`<svg width="${W}" height="${H}" role="img" aria-label="Lossless file sizes"><text x="0" y="14" class="lab" style="font-weight:600">Lossless file size, same ${l.pix_fmt||'rgb24'} samples (smaller is better; × = ratio vs raw)</text>`;
  rows.forEach((r,i)=>{const y=24+i*rh,w=Math.max(2,(W-L-R)*r[1]/mx);
   s+=`<text x="${L-8}" y="${y+rh/2+2}" text-anchor="end" class="lab">${r[0]}</text><rect x="${L}" y="${y+5}" width="${w}" height="${rh-12}" rx="4" fill="${r[3]}"><title>${r[0]}: ${r[1].toLocaleString()} bytes, encode ${r[2]} s</title></rect>`+
    `<text x="${L+w+6}" y="${y+rh/2+2}" class="lab">${MB(r[1])} · ${(l.raw_bytes/r[1]).toFixed(2)}×${i?` · LOGOS ${r[1]>l.lgf_bytes?((1-l.lgf_bytes/r[1])*100).toFixed(0)+'% smaller':((l.lgf_bytes/r[1]-1)*100).toFixed(0)+'% larger'}`:''}</text>`});
  s+='</svg>';
- const lossy=l.frames>=p.frames*0.98?`<p class="note">Your original file is ${MB(p.size)} (${p.codec}, lossy): the lossless files above keep every decoded pixel exactly, so they are larger.</p>`:'';
- $('cmp').innerHTML=s+(rows.length<2?'<p class="note">Tick a comparison codec to see how LOGOS ranks.</p>':'')+lossy;
+ const LL=['ffv1','ffvhuff','huffyuv','utvideo','magicyuv','rawvideo','png','apng','qtrle','zlib','lagarith','v210','v410','r210','yuv4','tiff','bmp'];
+ const whole=l.frames>=p.frames*0.98,ll=LL.includes(p.codec);
+ const lossy=!whole?'':ll&&l.lossless===false?`<p class="note">Your original file is ${MB(p.size)} (${p.codec}, a lossless codec) and keeps more than the LOGOS file does (see Stored as), so their sizes do not compare.</p>`:ll?`<p class="note">Your original file is ${MB(p.size)} (${p.codec}, a lossless codec): LOGOS is ${l.lgf_bytes<p.size?((1-l.lgf_bytes/p.size)*100).toFixed(0)+'% smaller':((l.lgf_bytes/p.size-1)*100).toFixed(0)+'% larger'} than it.</p>`
+  :`<p class="note">Your original file is ${MB(p.size)} (${p.codec}, usually lossy): the lossless files above keep every decoded sample exactly, so they are larger.</p>`;
+ $('cmp').innerHTML=s+(errs&&errs.length?`<p class="note err">${errs.join('<br>')}</p>`:'')+(rows.length<2&&!(errs&&errs.length)?'<p class="note">Tick a comparison codec to see how LOGOS ranks.</p>':'')+lossy;
 }
 async function loadJobs(){
  const js=await (await fetch('/api/jobs')).json();if(!js.length)return;
  $('jobs').classList.remove('muted');
- $('jobs').innerHTML='<table><tr><th>file</th><th>size</th><th>state</th><th>.lgf</th><th>ratio</th><th></th></tr>'+js.map(j=>{const l=(j.results||{}).lgf;
-  return `<tr><td>${decodeURIComponent(j.name)}</td><td>${j.probe.width}×${j.probe.height}</td><td>${j.state}</td><td>${l?MB(l.lgf_bytes):''}</td><td>${l?l.ratio.toFixed(2)+'×':''}</td>`+
+ $('jobs').innerHTML='<table><tr><th>file</th><th>size</th><th>stored as</th><th>state</th><th>.lgf</th><th>ratio</th><th></th></tr>'+js.map(j=>{const l=(j.results||{}).lgf;
+  return `<tr><td>${decodeURIComponent(j.name)}</td><td>${j.probe.width}×${j.probe.height}</td><td>${l?(l.pix_fmt||'rgb24')+(l.lossless===false?' (not lossless)':''):''}</td><td>${j.state}</td><td>${l?MB(l.lgf_bytes):''}</td><td>${l?l.ratio.toFixed(2)+'×':''}</td>`+
   `<td>${l?`<a href="/player?src=${encodeURIComponent('/files/'+j.id+'/out.lgf')}&name=${encodeURIComponent(decodeURIComponent(j.name))}">play</a> · <a href="/files/${j.id}/out.lgf?dl=1">download</a>`:`<a href="#" onclick="pick('${j.id}');return false">open</a>`}</td></tr>`}).join('')+'</table>';
 }
 async function pick(id){const j=await (await fetch('/api/job/'+id)).json();showSource(j);if(j.results&&j.results.lgf)showResults(j)}

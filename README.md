@@ -1,12 +1,12 @@
 # logos_pack
 
-Lossless RGB24 video codec in C11, archive-focused, with a fast decoder. Research codec: bitstream 10 is unreleased,
+Lossless 8-bit video codec in C11 (RGB, YUV 4:2:0 / 4:2:2 / 4:4:4, gray), archive-focused, with a fast decoder. Research codec: bitstream 10 is unreleased,
 so the format can still change.
 
 | path | what |
 |---|---|
 | [`logos_pack/`](logos_pack/README.md) | codec source, tests, benchmark scripts and results |
-| [`docs/LOGOS_core_spec.md`](docs/LOGOS_core_spec.md) | design notes and measurements (§1–69) |
+| [`docs/LOGOS_core_spec.md`](docs/LOGOS_core_spec.md) | design notes and measurements (§1–71) |
 | [`docs/bench/RESULTS.md`](docs/bench/RESULTS.md) | measured results; `docs/bench/dashboard.html` is the interactive view |
 | [`docs/AUDIT_V1.md`](docs/AUDIT_V1.md) | every feature: what, why, evidence, cost, verdict |
 | [`docs/PREFLIGHT.md`](docs/PREFLIGHT.md) | open items before release |

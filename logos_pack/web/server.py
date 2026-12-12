@@ -4,8 +4,9 @@
     python3 web/server.py [--port 8765] [--host 127.0.0.1] [--lgf build/lgf] [--work web/work] [--threads N]
 
 Then open http://127.0.0.1:8765/ (test window) or /player (streaming player).
-Jobs: upload -> probe -> encode to .lgf (live progress) -> verify + decode timing (one threaded pass) -> optional FFV1 / x264-lossless comparison on the
-same RGB frames. Files are served with HTTP Range support, so the player streams and seeks them.
+Jobs: upload -> probe (ffprobe, and `lgf probe` for what LOGOS will store: native layout, lossless or not) -> encode to .lgf
+(live progress) -> verify + decode timing (one threaded pass) -> optional FFV1 / x264-lossless comparison on exactly the
+samples LOGOS stored (decoded from the .lgf, in its native pixel format). Files are served with HTTP Range support, so the player streams and seeks them.
 """
 import argparse, json, mimetypes, os, re, shutil, subprocess, threading, time, uuid
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -64,7 +65,18 @@ def probe(path):
     nb = int(s.get("nb_frames") or 0) or int(round(dur * fps))
     return dict(codec=s.get("codec_name"), width=s.get("width"), height=s.get("height"), fps=round(fps, 3),
                 fps_str=s.get("r_frame_rate"), frames=nb, pix_fmt=s.get("pix_fmt"), duration=round(dur, 3),
-                size=int(fmt.get("size") or os.path.getsize(path)), container=fmt.get("format_name"))
+                size=int(fmt.get("size") or os.path.getsize(path)), container=fmt.get("format_name"), plan=lgf_probe(path))
+
+
+def lgf_probe(path):  # what `lgf encode` would store for this source (one copy of the presort rules: the CLI)
+    r = subprocess.run([A.lgf, "probe", path], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except ValueError:
+        return None
+
+
+X264 = {"yuv420p", "yuv422p", "yuv444p", "gray"}  # libx264 (lossless at -qp 0); RGB goes to libx264rgb
 
 
 def run_job(jid, opts):
@@ -83,7 +95,10 @@ def run_job(jid, opts):
     try:
         upd(state="encoding", progress=dict(frame=0, total=total, bytes=0), results={}, error=None)
         cmd = [A.lgf, "encode", src, out, "--progress", "--json", "--key", str(opts.get("key", "auto")),
-               "--fast", str(int(opts.get("fast", 0))), "--threads", str(int(opts.get("threads", 4)))]
+               "--fast", str(int(opts.get("fast", 0))), "--threads", str(int(opts.get("threads", 4))),
+               "--layout", "rgb" if opts.get("layout") == "rgb" else "auto"]
+        if opts.get("depth8"):
+            cmd.append("--depth8")
         if frames:
             cmd += ["--frames", str(frames)]
         t0 = time.time()
@@ -98,7 +113,10 @@ def run_job(jid, opts):
             else:
                 err.append(line.strip())
         outj = p.stdout.read()
-        if p.wait() != 0:
+        rc = p.wait()
+        if rc == 3:   # refused: more than 8 bits per sample without the 8-bit option
+            raise RuntimeError(" ".join(err).replace("lgf: ", "").replace("--depth8", "The \u201cstore the top 8 bits\u201d option"))
+        if rc != 0:
             raise RuntimeError("encode failed: " + " ".join(err)[-400:])
         res = json.loads(outj)
         res["source_bytes"] = job["probe"]["size"]
@@ -119,18 +137,31 @@ def run_job(jid, opts):
         if comps:
             upd(state="comparing")
             results = dict(lgf=res)
+            # the same samples LOGOS stored: decoded from the .lgf (verified identical above) in its native pixel format
+            pf = res["pix_fmt"].replace("yuvj", "yuv")   # same bytes; the j names only mean full range
             for c in comps:
                 o = os.path.join(d, "cmp_" + c + ".mkv")
-                enc = ["-c:v", "ffv1", "-level", "3", "-threads", "4"] if c == "ffv1" else ["-c:v", "libx264rgb", "-qp", "0", "-preset", "medium", "-threads", "4"]
-                cmd = ["ffmpeg", "-v", "error", "-y", "-nostdin", "-noautorotate", "-i", src, "-map", "0:v:0", "-fps_mode", "passthrough"]
-                cmd += (["-frames:v", str(frames)] if frames else []) + ["-vf", "format=rgb24"] + enc + [o]
+                if c == "ffv1":
+                    enc = ["-c:v", "ffv1", "-level", "3", "-slices", "4", "-threads", "4"]
+                elif pf == "rgb24":
+                    enc = ["-c:v", "libx264rgb", "-qp", "0", "-preset", "medium", "-threads", "4"]
+                elif pf in X264:
+                    enc = ["-c:v", "libx264", "-qp", "0", "-preset", "medium", "-threads", "4"]
+                else:
+                    results[c] = dict(error=f"x264 cannot store {pf} without converting it")
+                    upd(results=results)
+                    continue
+                dec = subprocess.Popen([A.lgf, "decode", out, "-", "--threads", str(A.threads)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                cmd = ["ffmpeg", "-v", "error", "-y", "-nostdin", "-f", "rawvideo", "-pix_fmt", pf, "-s", f"{res['width']}x{res['height']}",
+                       "-framerate", res["fps"], "-i", "-"] + enc + [o]
                 t = time.time()
-                cr = subprocess.run(cmd, capture_output=True, text=True)
-                if cr.returncode == 0:
-                    results[c] = dict(bytes=os.path.getsize(o), encode_s=round(time.time() - t, 3))
+                cr = subprocess.run(cmd, stdin=dec.stdout, capture_output=True, text=True)
+                dec.stdout.close(); dec.wait()
+                if cr.returncode == 0 and dec.returncode == 0:
+                    results[c] = dict(bytes=os.path.getsize(o), encode_s=round(time.time() - t, 3), pix_fmt=pf, codec=enc[1])
                     os.remove(o)
                 else:
-                    results[c] = dict(error=cr.stderr.strip()[-200:])
+                    results[c] = dict(error=(cr.stderr.strip() or "decode of the .lgf failed")[-200:])
                 upd(results=results)
         upd(state="done")
     except Exception as e:  # report every failure to the page

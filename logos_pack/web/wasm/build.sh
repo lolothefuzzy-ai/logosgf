@@ -4,7 +4,7 @@
 #   lgfdec_mt.js + lgfdec_mt.wasm  slice threads (pthreads; the page must be cross-origin isolated: COOP + COEP headers)
 set -e
 cd "$(dirname "$0")/../.."
-COMMON="-O3 -msimd128 -std=c11 -D_GNU_SOURCE -Iinclude src/logos_pack.c web/wasm/lgf_wasm.c -sALLOW_MEMORY_GROWTH=1
+COMMON="-O3 -msimd128 -std=c11 -D_GNU_SOURCE -Iinclude src/logos_pack.c src/lgf.c web/wasm/lgf_wasm.c -sALLOW_MEMORY_GROWTH=1
   -sMAXIMUM_MEMORY=4GB -sMODULARIZE=1 -sFILESYSTEM=0 -sEXPORTED_RUNTIME_METHODS=HEAPU8,wasmMemory"
 emcc $COMMON -o web/static/lgfdec.js -sEXPORT_NAME=LgfDecoder -sENVIRONMENT=web,worker,node
 # pool: up to 7 helper threads, started with the module (the decoding worker is the 8th)

@@ -21,10 +21,20 @@ export function crc32(d) {
 export async function openLgf(src) {
   const h = await src.read(0, 64);
   const magic = String.fromCharCode(...h.subarray(0, 7));
-  if (magic !== 'LOGOSGF' || h[7] || (h[8] | h[9] << 8) !== 1 || u32(h, 60) !== crc32(h.subarray(0, 60))) throw new Error('not an .lgf file');
-  const hdr = { width: u32(h, 12), height: u32(h, 16), fpsNum: u32(h, 20), fpsDen: u32(h, 24), frames: u32(h, 28),
-    indexOffset: u64(h, 32), flags: u32(h, 40), maxFrame: u32(h, 44) };
+  const ver = h[8] | h[9] << 8;
+  if (magic !== 'LOGOSGF' || h[7] || ver < 1 || ver > 2 || u32(h, 60) !== crc32(h.subarray(0, 60))) throw new Error('not an .lgf file');
+  const hdr = { version: ver, raw: h.slice(0, 64), width: u32(h, 12), height: u32(h, 16), fpsNum: u32(h, 20), fpsDen: u32(h, 24),
+    frames: u32(h, 28), indexOffset: u64(h, 32), flags: u32(h, 40), maxFrame: u32(h, 44),
+    // version 2: layout and colour (include/lgf.h); version 1 files are RGB with unknown colour
+    layout: ver >= 2 ? h[48] : 0, csx: ver >= 2 ? h[49] : 0, csy: ver >= 2 ? h[50] : 0, matrix: ver >= 2 ? h[51] : 2,
+    primaries: ver >= 2 ? h[52] : 2, transfer: ver >= 2 ? h[53] : 2, range: ver >= 2 ? h[54] : 2, chromaLoc: ver >= 2 ? h[55] : 0,
+    depth: ver >= 2 ? h[56] : 8 };
+  if (hdr.layout > 3) throw new Error('unknown layout in the .lgf header (newer file version?)');
   hdr.fps = hdr.fpsNum / hdr.fpsDen;
+  hdr.layoutName = ['RGB', 'YUV 4:4:4', 'planar YUV', 'gray'][hdr.layout];
+  hdr.pixFmt = hdr.layout === 0 ? 'rgb24' : hdr.layout === 1 ? 'yuv444p' : hdr.layout === 3 ? 'gray'
+    : ({ '1,1': 'yuv420p', '1,0': 'yuv422p', '0,1': 'yuv440p', '2,0': 'yuv411p' })[hdr.csx + ',' + hdr.csy] || 'yuv';
+  hdr.lossless = !(hdr.flags & 6);
   const size = await src.size();
   let keys = [];
   if (size >= 64 + 16) { // index via the trailer: one small ranged read, then the entries

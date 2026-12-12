@@ -284,6 +284,51 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## Native colour layouts built (Dec 2026; spec §71, P5)
+
+`lgf encode` with the automatic layout (planar yuv420p: luma as (128, Y, 128), chroma as (U, V, 128) at its own
+size), 30 frames, the 10 stream test files; every file verified identical to ffmpeg's native decode.
+`results/planar_bench.jsonl`, `scripts/planar_bench.py`.
+
+| clip | LOGOS MB | vs RGB path | vs FFV1 4:2:0 | vs plane estimate (§68) | verify |
+|---|---|---|---|---|---|
+| bbb | 1.75 | −48.2% | 0.11× | +0.6% | ✓ |
+| clip | 0.45 | −39.8% | 0.06× | +2.5% | ✓ |
+| csgo | 25.29 | −38.6% | 0.79× | +0.1% | ✓ |
+| ducks | 12.58 | −52.7% | 0.95× | −0.1% | ✓ |
+| hgame | 1.28 | −42.6% | 0.09× | +0.9% | ✓ |
+| hui | 0.57 | −37.6% | 0.04× | +1.8% | ✓ |
+| mc3 | 3.80 | −59.2% | 0.17× | −1.3% | ✓ |
+| pan | 0.60 | −40.7% | 0.16× | +1.3% | ✓ |
+| sc | 4.05 | −57.5% | 0.45× | 0.0% | ✓ |
+| scroll | 0.53 | −40.6% | 0.07× | +2.1% | ✓ |
+| **total** | 50.9 | −46.9% | 0.36× | | |
+
+- Luma packed as three bands across the channels instead of (128, Y, 128): larger on all 10 files (+0.3 … +115%)
+  though 41% faster to encode; rejected (`results/luma_bands.jsonl`).
+- Speed, 10 files × 30 frames: encode RGB 16.4 s → planar 21.8 s (+32%, the constant channels; PREFLIGHT C12),
+  decode 2.33 s → 2.48 s (+6%).
+- Every presort route verified (yuv420p, yuvj420p, nv12, nv21, yuv422p, yuvj422p, yuyv422, uyvy422, yuv440p,
+  yuv411p, yuv444p, yuvj444p, gray, rgb24, bgr24, gbrp; alpha formats flagged; yuv410p, pal8 → RGB, flagged;
+  > 8 bits refused, or `--depth8`: exactly the top 8 bits).
+- Player colour: within 1 level of zimg on every layout and siting (`results/player_colour.txt`).
+
+## Complement-collapsed contexts for the low pair (Dec 2026; spec §70, rejected)
+
+Low bits coded with their 3 neighbours as context; 6 states = 000 ≡ 111, 010 ≡ 101. Bits per low pair, adaptive
+cost (`results/gf8_collapse.jsonl`, `scripts/gf8_collapse.py`):
+
+| clip | 8 patterns | 6 states | 8 + relative state | 6 + relative state | 4-symbol pair, relative state, 64×64 statistics |
+|---|---|---|---|---|---|
+| nocturne | 1.579 | 1.638 | 1.385 | 1.408 | **1.365** |
+| neon | 1.605 | 1.641 | 1.328 | 1.383 | **1.288** |
+| cosmos | 1.947 | 1.949 | 1.823 | 1.843 | 1.813 |
+| meridianshore | 1.991 | 1.991 | 1.838 | 1.881 | 1.846 |
+| grain (3 clips) | 2.000 | 2.000 | 1.958–1.998 | 1.976–1.999 | 1.964–2.014 |
+
+Collapsing loses 1–4% wherever the low bits have structure: inversion symmetry does not hold. P5c keeps the 4-symbol
+pair with per-block adaptation and needs a raw escape for grain (> 2.00 bits otherwise).
+
 ## 10-bit sources: low pair as a contextual 2-bit state (Dec 2026; spec §69, not built)
 
 8 AOM CTC 10-bit clips, all bits kept. Top 8 bits through LOGOS as today; low 2 bits as a 4-symbol state by context.
@@ -297,7 +342,7 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
 | smithy | 2.00 → 1.79 | 0.67× / 0.63× |
 | sparkselevator, crowdrun, cosmos, meridianshore | 2.00 → 1.84–2.00 | 1.00–1.12× / 0.99–1.09× |
 
-## Native colour layouts (Dec 2026; spec §68, not built)
+## Native colour layouts, measured (Dec 2026; spec §68; built: see above)
 
 Same codec, yuv420p sources (the 10 stream test files, 30 frames), coded in different layouts. MB for 30 frames.
 `results/native_layout.txt`, `scripts/native_layout.py`.

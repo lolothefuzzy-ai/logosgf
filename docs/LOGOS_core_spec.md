@@ -1899,7 +1899,7 @@ bit 0 = 0 could carry decoder-derived modes (average of A and B; causal per-pixe
 16×16 wait and bounds logic first.
 
 
-## 68. Native colour layouts (measured; not built)
+## 68. Native colour layouts (measured; built in P5, see §71)
 
 Uploads are almost always YUV 4:2:0 (all 14 test files; phones, streaming, H.264 / HEVC / AV1). Until now the CLI
 asked ffmpeg for rgb24, so LOGOS coded a converted picture: 3 samples per pixel instead of 1.5, plus conversion
@@ -1924,7 +1924,8 @@ so it should also be faster than the RGB path; the two-stream stand-in is 30–4
 
 Plan (APP_ROADMAP P5): `.lgf` records the layout and the source's colour tags; the CLI picks the layout from the
 probed pixel format (presort); the player converts YUV to RGB for display only (WebGL shader). 10-bit sources need
-more than 8 bits per sample: today they are cut to 8 bits on the way to rgb24.
+more than 8 bits per sample: today they are cut to 8 bits on the way to rgb24. Built: §71 (the built plane mode is
+within −1.3 … +2.5% of the estimate above on all 10 files).
 
 ## 69. 10-bit sources: the extra bits as a contextual 2-bit state (measured; not built)
 
@@ -1949,4 +1950,117 @@ Measured on 8 AOM CTC 10-bit 4:4:4 clips, all 10 bits kept (`results/tenbit_lsb.
 
 Design for P5c: a low-pair plane per channel coded after the top 8 bits of each tile, rANS over 4 symbols with
 contexts = relative-state bin × previous-frame pair (64 contexts); the decoder has the top 8 bits and the 10-bit
-reference when it reads the pair. 12-bit (ProRes, cinema) is the same with two pairs.
+reference when it reads the pair. 12-bit (ProRes, cinema) is the same with two pairs. Revised by §70: the pair
+stays one 4-symbol state (not 2 bits, not complement-collapsed), the statistics adapt per 64×64 block, and a raw
+escape per block is needed (on grain the adaptive cost exceeds 2 bits). The base layer is exactly the top 8 bits,
+as `--depth8` now stores (§71).
+
+## 70. Complement-collapsed states: 8 neighbour patterns → 6 (measured; rejected)
+
+Question: when a low bit is coded with its 3 neighbours (left, above, above-left) as context, are a pattern and its
+complement the same state? Collapsing 000 = 111 and 010 = 101 (the bit coded as "same as / different from the
+pattern") turns the 8 patterns into 6; collapsing every complement pair gives 4. Fewer contexts learn faster, and
+the collapse is free if bit statistics are symmetric under inversion. (The 6 states are a quotient of the 8 patterns
+under complement, not a field: there is no GF(6), 6 not being a prime power.)
+
+Measured on the 8 AOM 10-bit clips of §69 (`results/gf8_collapse.jsonl`), bits per low pair (2 bits raw), each low
+bit coded by context (b1 first, b0 also sees b1), adaptive cost including learning:
+
+| context | nocturne | neon | cosmos | meridianshore | grain clips (sparks, smithy, crowdrun) |
+|---|---|---|---|---|---|
+| 8 patterns | 1.579 | 1.605 | 1.947 | 1.991 | 2.000 |
+| 6 states (000=111, 010=101) | 1.638 (+3.7%) | 1.641 (+2.2%) | 1.949 | 1.991 | 2.000 |
+| 4 states (every complement) | 1.641 | 1.642 | 1.950 | 1.991 | 2.000 |
+| 8 patterns + relative state (§69) | 1.385 | 1.328 | 1.823 | 1.838 | 1.958–1.998 |
+| 6 states + relative state | 1.408 (+1.7%) | 1.383 (+4.1%) | 1.843 | 1.881 (+2.4%) | 1.976–1.999 |
+| **pair as one 4-symbol state, relative state, per-64×64 statistics** | **1.365** | **1.288** | 1.813 | 1.846 | 1.964–2.014 |
+
+- The collapse loses 1–4% on every structured clip and gains at most 0.2% on noise: low-bit statistics are not
+  symmetric under inversion (the relative state already says which way the sample leans inside its 8-bit cell, and
+  that direction is what complement folding throws away).
+- The 2^2 pair as a single state beats two binary decisions with any neighbour context. Local (64×64) statistics help
+  on gradients (neon 1.395 → 1.288) and hurt on grain (+0.01–0.08 bits of learning cost).
+- On grain every adaptive form costs more than raw 2.00: P5c needs a raw escape (one flag per block).
+
+Kept for P5c: 4-symbol pair, relative-state context, per-block adaptation, raw escape. Collapsed contexts: not used.
+
+## 71. P5: native layouts built (`.lgf` v2, presort, player colour)
+
+**Format** (`include/lgf.h`). Header version 2 adds, in bytes 48–56 of the 64-byte header: layout (0 RGB, 1 YUV 4:4:4,
+2 planar, 3 gray), chroma shifts csx / csy, the source's H.273 colour codes (matrix, primaries, transfer; 2 =
+unknown), range (0 limited, 1 full, 2 unknown), chroma siting (H.273 + 1; 0 unknown) and depth. Flags: bit 1 =
+samples truncated to 8 bits, bit 2 = converted from another pixel format (both: not lossless relative to the
+source). Version 1 files read as RGB with unknown colour; newer versions are refused. Planar frame record:
+`u32 luma_len | luma frame | chroma frame`. The codec itself is unchanged (three 8-bit channels per pixel):
+
+- planar: luma coded as (128, Y, 128) at W × H, chroma as (U, V, 128) at the subsampled size (4:2:0, 4:2:2, 4:4:0,
+  4:1:1); YUV 4:4:4 as (U, Y, V); gray as (128, Y, 128). A constant channel costs almost nothing (c_const: 8.7 KB for
+  30 frames at 1080p).
+- Rejected: packing luma as three horizontal or vertical bands across the channels (1/3 the pixels per frame). It is
+  faster (encode −41%) but larger on all 10 files: +0.3 … +115% (scroll: the bands break vertical motion). Totals,
+  10 files × 30 frames: RGB 95.8 MB, planar 50.9 MB (0.53×), luma bands 61.8 MB (`results/luma_bands.jsonl`).
+- Cost of the constant channels: planar encode is +32% against the RGB path (21.8 s vs 16.4 s in total), decode +6%
+  (2.48 s vs 2.33 s). Follow-up (PREFLIGHT C12): skip the search and residuals of constant channels in the encoder;
+  no bitstream change.
+
+**Presort** (`tools/lgf.c`). The CLI probes the source's pixel format and asks ffmpeg for that format, not rgb24:
+yuv420p / nv12 / nv21 → planar 4:2:0; yuv422p / nv16 / yuyv422 / uyvy422 → 4:2:2; yuv440p, yuv411p → planar; yuv444p /
+nv24 → 4:4:4; gray → gray; 8-bit RGB → RGB; yuvj* → the same with full range. Alpha formats are stored without alpha
+(flagged); formats with no layout (yuv410p, pal8, rgb565…) go to RGB (flagged). More than 8 bits: refused (exit 3)
+unless `--depth8`. `--layout rgb` forces the old path. `lgf probe` prints the plan for every option (the test window
+uses it, so the rules have one copy).
+
+- `--depth8` stores exactly the top 8 bits. ffmpeg's own 10 → 8 conversion dithers: 37% of samples differ from
+  `x >> 2` on cosmos, crowdrun and meridianshore. The CLI therefore reads 16-bit samples (9…16 → 16 bits is bit
+  replication, so the high byte is exactly the top 8 bits: checked on 4:4:4, 4:2:0, 4:2:2 and gray at 10 and 12
+  bits) and keeps the high byte. Deterministic, and the base layer of P5c.
+- Export (`lgf decode … out.mkv`) carries the colour tags; full range goes to ffmpeg as the plain format plus a
+  range tag (the yuvj names make FFV1 convert to limited range).
+
+**Results** (`results/planar_bench.jsonl`): `lgf encode`, 30 frames, the 10 stream files, every file verified
+identical to ffmpeg's native decode:
+
+| file | stored | vs RGB path | vs FFV1, native 4:2:0 | vs §68 estimate |
+|---|---|---|---|---|
+| bbb | yuv420p | 0.518× | 0.113× | 1.006 |
+| clip | yuv420p | 0.602× | 0.057× | 1.025 |
+| csgo | yuv420p | 0.614× | 0.787× | 1.001 |
+| ducks | yuv420p | 0.473× | **0.954×** | 0.999 |
+| hgame | yuv420p | 0.574× | 0.089× | 1.009 |
+| hui | yuv420p | 0.624× | 0.036× | 1.018 |
+| mc3 | yuv420p | 0.408× | 0.165× | 0.987 |
+| pan | yuv420p | 0.593× | 0.162× | 1.013 |
+| sc | yuv420p | 0.425× | 0.448× | 1.001 |
+| scroll | yuv420p | 0.594× | 0.067× | 1.021 |
+
+The camera gap closes: ducks was 1.41× FFV1 on RGB (PREFLIGHT C3) and is 0.95× in its own format. In the test window
+(x264 at -qp 0 on the same samples): ducks 12.3 MB vs FFV1 13.1 MB and x264 12.6 MB. RGB sources keep the old gap
+(an RGB crop of ducks: 1.46× FFV1; FFV1's RCT on chroma upsampled from 4:2:0).
+
+**Player colour** (`web/static/player.html`). The decoder returns the picture in its stored format; WebGL uploads Y,
+U, V as textures and converts in the shader (highp): the file's matrix and range, chroma interpolated bilinearly at
+the file's siting (four nearest fetches, clamped at the edges). Defaults when untagged: BT.709 from 720 lines, else
+BT.601; limited range (gray: full, as ffmpeg and real gray sources); left siting (H.264 / HEVC). No HDR tone mapping
+or gamut conversion: the player says so. The 2D-canvas fallback converts in WebAssembly with nearest chroma.
+
+Colour check (`results/player_colour.txt`): canvas pixels read back from headless Chromium (SwiftShader), 9 files, all
+layouts, 4:2:0 left and centre siting, BT.601 / 709 / 2020, limited and full range:
+
+- WebGL against zimg (zscale, bilinear, explicit matrix, range and siting; an independent implementation): max
+  difference 1 level, 100% of pixels within 1, on every file; 4:2:2, 4:4:0, 4:1:1, 4:4:4: identical.
+- 2D fallback against the same math with nearest chroma: max 1 level (≥ 99.95% identical).
+- ffmpeg's swscale is not a usable reference here: it ignores the siting options on this path (results unchanged
+  when they are set) and differs from both zimg and the player by up to 170 levels at chroma edges.
+
+**Threads.** Planar files use two codec contexts (luma, chroma), each with its own slice-thread pool. In WebAssembly
+only a preallocated set of threads starts at once; a thread created beyond it starts only after the creating worker
+yields to its event loop. The pool waited for every created thread at each frame, so the second pool deadlocked on
+its first frame (seen in the browser at 4 threads, depending on timing). Fix in `src/logos_pack.c`: a pool run waits
+only for threads that have started; a run with none started works alone. No output change; checked under TSan.
+
+**App.** The test window shows the source's pixel format, bit depth and colour tags, and what LOGOS will store (from
+`lgf probe`) with its lossless status, and has a layout option (native / RGB) and, for > 8-bit sources, the 8-bit
+option. FFV1 and x264 comparisons encode exactly the samples LOGOS stored (decoded from the `.lgf`, native pixel
+format; libx264 for YUV, libx264rgb for RGB; x264 cannot store 4:1:1 or 4:4:0 and the page says so). Ratios are shown
+against raw in the stored format and against raw RGB.
+

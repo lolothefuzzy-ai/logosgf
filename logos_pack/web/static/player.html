@@ -30,32 +30,92 @@ const $ = id => document.getElementById(id);
 const fmtT = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const AHEAD = 8;            // decoded + in-flight frames kept ahead of the display
 const Q0 = new URLSearchParams(location.search);
-// Frame drawing. WebGL: the decoder's RGB24 frame is uploaded as a texture (no RGBA conversion, 25% less to copy) and
-// drawn 1:1 with nearest sampling, so the pixels are the decoder's exactly. Fallback (no WebGL, or ?draw=2d): RGBA +
-// putImageData on a 2D canvas.
-function makeRenderer(cv, w, h) {
+let P = null;               // the open player
+// Frame drawing. WebGL: the decoder's picture is uploaded as is (rgb24 as one RGB texture; YUV as Y, U, V luminance
+// textures) and drawn 1:1. YUV is converted to RGB in the shader, for display only: the file's matrix and range
+// (unknown: BT.709 from 720 lines, else BT.601; limited range, full for gray as ffmpeg), chroma interpolated bilinearly in high precision at
+// the file's chroma siting (unknown: left, as H.264 / HEVC). No HDR tone mapping or gamut conversion. Fallback (no
+// WebGL, or ?draw=2d): RGBA from the decoder (nearest chroma) and putImageData.
+function colourParams(hdr) {
+  let m = hdr.matrix; const autoM = [0, 2, 3, 8].includes(m) || m > 10;
+  if (autoM) m = hdr.height >= 720 ? 1 : 6;
+  const K = { 1: [0.2126, 0.0722], 4: [0.30, 0.11], 5: [0.299, 0.114], 6: [0.299, 0.114], 7: [0.212, 0.087], 9: [0.2627, 0.0593], 10: [0.2627, 0.0593] }[m] || [0.299, 0.114];
+  const [kr, kb] = K, kg = 1 - kr - kb, full = hdr.range === 1 || (hdr.range === 2 && hdr.layout === 3);   // unknown-range gray: full, as ffmpeg
+  const site = { 0: ['l', 'c'], 1: ['l', 'c'], 2: ['c', 'c'], 3: ['l', 't'], 4: ['c', 't'], 5: ['l', 'b'], 6: ['c', 'b'] }[hdr.chromaLoc] || ['l', 'c'];
+  const off = (k, s) => s === 1 ? 0 : k === 'c' ? 0 : k === 'b' ? -0.5 + 0.5 / s : 0.5 - 0.5 / s;   // u = X / s + off
+  const sx = 1 << hdr.csx, sy = 1 << hdr.csy;
+  return { kr, kb, full, matrix: m, autoMatrix: autoM, autoRange: hdr.range === 2, site, sx, sy,
+    yo: full ? 0 : 16 / 255, ys: full ? 1 : 255 / 219, cs: full ? 1 : 255 / 224,
+    rv: 2 * (1 - kr), gu: -2 * kb * (1 - kb) / kg, gv: -2 * kr * (1 - kr) / kg, bu: 2 * (1 - kb), ox: off(site[0], sx), oy: off(site[1], sy) };
+}
+const MATRIX_NAME = { 1: 'BT.709', 4: 'FCC', 5: 'BT.601', 6: 'BT.601', 7: 'SMPTE 240M', 9: 'BT.2020', 10: 'BT.2020 (CL as NCL)' };
+function makeRenderer(cv, hdr) {
+  const w = hdr.width, h = hdr.height, yuv = hdr.layout !== 0, gray = hdr.layout === 3;
+  const cw = Math.ceil(w / (1 << hdr.csx)), ch = Math.ceil(h / (1 << hdr.csy)), C = colourParams(hdr);
   const gl = Q0.get('draw') !== '2d' && cv.getContext('webgl', { alpha: false, antialias: false, depth: false, preserveDrawingBuffer: true });
   if (gl && w <= gl.getParameter(gl.MAX_TEXTURE_SIZE) && h <= gl.getParameter(gl.MAX_TEXTURE_SIZE)) {
-    const sh = (t, src) => { const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); return o; };
+    const hp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT).precision > 0 ? 'highp' : 'mediump';
+    const sh = (t, src) => { const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o; };
+    const FS = yuv ? `precision ${hp} float;
+uniform sampler2D ty, tu, tv; uniform vec2 ls, csz, sub, off; uniform float yo, ys, cs, rv, gu, gv, bu, gray;
+float cfetch(sampler2D t, vec2 c) { // bilinear in chroma texel units (centre of texel j at j + 0.5), edges clamped
+  vec2 p = c - 0.5, i = floor(p), f = p - i;
+  vec2 a = clamp(i + 0.5, vec2(0.5), csz - 0.5), b = clamp(i + 1.5, vec2(0.5), csz - 0.5);
+  float s00 = texture2D(t, vec2(a.x, a.y) / csz).r, s10 = texture2D(t, vec2(b.x, a.y) / csz).r;
+  float s01 = texture2D(t, vec2(a.x, b.y) / csz).r, s11 = texture2D(t, vec2(b.x, b.y) / csz).r;
+  return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+void main() {
+  vec2 X = vec2(gl_FragCoord.x, ls.y - gl_FragCoord.y);          // luma pixel centre, rows from the top
+  float y = (texture2D(ty, X / ls).r - yo) * ys;
+  float u = 0.0, v = 0.0;
+  if (gray < 0.5) { vec2 c = X / sub + off; u = (cfetch(tu, c) - 128.0 / 255.0) * cs; v = (cfetch(tv, c) - 128.0 / 255.0) * cs; }
+  gl_FragColor = vec4(clamp(vec3(y + rv * v, y + gu * u + gv * v, y + bu * u), 0.0, 1.0), 1.0);
+}` : `precision ${hp} float; uniform sampler2D ty; uniform vec2 ls;
+void main() { gl_FragColor = vec4(texture2D(ty, vec2(gl_FragCoord.x, ls.y - gl_FragCoord.y) / ls).rgb, 1.0); }`;
     const pr = gl.createProgram();
-    gl.attachShader(pr, sh(gl.VERTEX_SHADER, 'attribute vec2 p;varying vec2 t;void main(){t=vec2(p.x*.5+.5,.5-p.y*.5);gl_Position=vec4(p,0.,1.);}'));
-    gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, 'precision mediump float;varying vec2 t;uniform sampler2D s;void main(){gl_FragColor=vec4(texture2D(s,t).rgb,1.);}'));
+    gl.attachShader(pr, sh(gl.VERTEX_SHADER, 'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}'));
+    gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS));
     gl.linkProgram(pr); gl.useProgram(pr);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
     const a = gl.getAttribLocation(pr, 'p'); gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
-    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
-    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, w, h, 0, gl.RGB, gl.UNSIGNED_BYTE, null);
+    const U = n => gl.getUniformLocation(pr, n);
+    const tex = (unit, fmt, tw, th, name) => {
+      gl.activeTexture(gl.TEXTURE0 + unit); const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+      for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+      gl.texImage2D(gl.TEXTURE_2D, 0, fmt, tw, th, 0, fmt, gl.UNSIGNED_BYTE, null); gl.uniform1i(U(name), unit);
+      return { t, unit, fmt, tw, th };
+    };
+    const T = yuv ? [tex(0, gl.LUMINANCE, w, h, 'ty')].concat(gray ? [] : [tex(1, gl.LUMINANCE, cw, ch, 'tu'), tex(2, gl.LUMINANCE, cw, ch, 'tv')]) : [tex(0, gl.RGB, w, h, 'ty')];
+    gl.uniform2f(U('ls'), w, h);
+    if (yuv) {
+      gl.uniform2f(U('csz'), cw, ch); gl.uniform2f(U('sub'), C.sx, C.sy); gl.uniform2f(U('off'), C.ox, C.oy);
+      for (const k of ['yo', 'ys', 'cs', 'rv', 'gu', 'gv', 'bu']) gl.uniform1f(U(k), C[k]);
+      gl.uniform1f(U('gray'), gray ? 1 : 0);
+    }
     gl.viewport(0, 0, w, h);
-    return { rgba: false, kind: 'WebGL', draw(buf) { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array(buf)); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); } };
+    const sizes = yuv ? [w * h, cw * ch, cw * ch] : [w * h * 3];
+    return { rgba: false, kind: `WebGL ${hp}`, colour: C, draw(buf) {
+      const b = new Uint8Array(buf); let o = 0;
+      T.forEach((x, i) => { gl.activeTexture(gl.TEXTURE0 + x.unit); gl.bindTexture(gl.TEXTURE_2D, x.t);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, x.tw, x.th, x.fmt, gl.UNSIGNED_BYTE, b.subarray(o, o + sizes[i])); o += sizes[i]; });
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    } };
   }
   const ctx = cv.getContext('2d');
-  return { rgba: true, kind: '2D canvas', draw(buf) { ctx.putImageData(new ImageData(new Uint8ClampedArray(buf), w, h), 0, 0); } };
+  return { rgba: true, kind: '2D canvas', colour: C, draw(buf) { ctx.putImageData(new ImageData(new Uint8ClampedArray(buf), w, h), 0, 0); } };
 }
-let P = null;               // current playback state
-
+function formatNote(hdr, C) {
+  const parts = [`${hdr.pixFmt} (${hdr.layoutName})`];
+  if (hdr.layout !== 0) parts.push(`${hdr.layout === 3 ? '' : (MATRIX_NAME[C.matrix] || 'BT.601') + (C.autoMatrix ? ' (assumed)' : '') + ', '}${C.full ? 'full' : 'limited'} range${C.autoRange ? ' (assumed)' : ''}`);
+  const warn = [];
+  if (!hdr.lossless) warn.push(hdr.flags & 2 ? 'samples truncated to 8 bits' : 'converted from another pixel format');
+  if (hdr.transfer === 16 || hdr.transfer === 18) warn.push('HDR (' + (hdr.transfer === 16 ? 'PQ' : 'HLG') + ') shown without tone mapping');
+  else if (hdr.primaries === 9) warn.push('BT.2020 primaries shown without gamut conversion');
+  return { text: parts.join(' · '), warn: warn.join('; ') };
+}
 async function open(src, name) {
   if (P) P.stop();
   $('msg').textContent = ''; $('pl').classList.remove('hide'); $('title').textContent = name || 'video';
@@ -64,12 +124,13 @@ async function open(src, name) {
   const h = file.hdr, total = h.frames || (file.keys.length ? 0 : 0);
   // a fresh canvas each time: a canvas keeps the context type (WebGL / 2D) it was first given
   const old = $('cv'), cv = old.cloneNode(false); old.replaceWith(cv); cv.width = h.width; cv.height = h.height;
-  const R = makeRenderer(cv, h.width, h.height);
+  const R = makeRenderer(cv, h);
   const worker = new Worker('/static/decoder_worker.js');
   const info = await new Promise((res, rej) => { worker.onmessage = e => e.data.type === 'ready' ? res(e.data) : rej(new Error('decoder init failed'));
-    worker.postMessage({ type: 'init', w: h.width, h: h.height, rgba: R.rgba, threads: +(Q0.get('threads') || 0) }); });
+    worker.postMessage({ type: 'init', hdr: h.raw, rgba: R.rgba, threads: +(Q0.get('threads') || 0) }); });
+  const FN = formatNote(h, R.colour);
   const st = { src, file, worker, gen: 0, queue: [], inflight: 0, playing: false, eof: false, shown: -1, target: 0, t0: 0, f0: 0,
-    decMs: [], drawMs: [], bytes: [], threads: info.threads, draw: R.kind, drawn: 0, drawT: performance.now(), behind: 0, reader: null, total, err: null, startAt: 0 };
+    decMs: [], drawMs: [], bytes: [], threads: info.threads, draw: R.kind, colour: R.colour, format: FN, drawn: 0, drawT: performance.now(), behind: 0, reader: null, total, err: null, startAt: 0 };
   P = st; window.lgfPlayer = st; // test and debug hook
   st.stop = () => { st.dead = true; worker.terminate(); };
   worker.onmessage = e => {
@@ -153,7 +214,8 @@ async function open(src, name) {
       ['Shown', (st.fpsShown || 0).toFixed(1) + ' fps', st.behind ? st.behind + ' stalls (decoder behind real time)' : 'on time'],
       ['Bitrate', bpf ? (bpf * h.fps * 8 / 1e6).toFixed(1) + ' Mbit/s' : '…', `file ${(file.size / 1e6).toFixed(1)} MB · ${file.keys.length} keyframes`]];
     $('stats').innerHTML = tiles.map(([k, v, n]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="n">${n}</div></div>`).join('');
-    $('msg').innerHTML = st.err ? `<span class="err">${st.err}</span>` : st.note ? `<span class="err">${st.note}</span>` : '';
+    const fmt = `<span class="fmt">${st.format.text}</span>` + (st.format.warn ? ` <span class="err">${st.format.warn}</span>` : '');
+    $('msg').innerHTML = fmt + (st.err ? `<br><span class="err">${st.err}</span>` : st.note ? `<br><span class="err">${st.note}</span>` : '');
   }
   const now = () => performance.now();
 }
