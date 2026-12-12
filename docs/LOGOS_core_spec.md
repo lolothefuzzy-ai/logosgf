@@ -2064,3 +2064,50 @@ option. FFV1 and x264 comparisons encode exactly the samples LOGOS stored (decod
 format; libx264 for YUV, libx264rgb for RGB; x264 cannot store 4:1:1 or 4:4:0 and the page says so). Ratios are shown
 against raw in the stored format and against raw RGB.
 
+## 72. Low pair by section: correlation first, activity second (measured; P5c design)
+
+Question (P5c caveat): code the low pair by section only if it correlates across sections; if it does not, test the
+variance and see whether weight can still be lost. Sections are 64×64 blocks per channel; the activity of a section is
+the mean |top-8 MED residual| in it, which the decoder has before it reads the low bits (8 classes). Adaptive cost
+with learning, bits per sample (raw 2.00), 8 AOM 10-bit clips, 10 frames (4K: 3) (`results/lowpair_sections.jsonl`,
+`scripts/lowpair_sections.py`):
+
+| clip | per section, fresh | seeded from the same section, previous frame | seeded from the left section (32 samples) | activity class × relative state, shared | + previous-frame pair | two modes (best of cols 3, 6) | r(activity, section cost) |
+|---|---|---|---|---|---|---|---|
+| carmixed | 0.014 | 0.003 | 0.006 | 0.000 | 0.000 | **0.000** | 0.61 |
+| nocturne | 1.365 | 1.351 | 1.361 | 1.406 | 1.370 | **1.351** | 0.79 |
+| neon | 1.288 | 1.286 | 1.280 | 1.349 | 1.320 | **1.286** | 0.70 |
+| cosmos | 1.813 | 1.799 | 1.802 | 1.822 | 1.820 | **1.799** | 0.66 |
+| meridianshore | 1.846 | 1.835 | 1.834 | 1.833 | 1.833 | **1.833** | 0.86 |
+| sparkselevator | 1.964 | 1.948 | 1.952 | 1.947 | 1.949 | **1.948** | 0.65 |
+| smithy | 1.984 | 1.970 | 1.973 | 1.970 | 1.909 | **1.909** | 0.53 |
+| crowdrun | 2.014 | 2.005 | 2.003 | 1.998 | 1.998 | **1.998** | 0.24 |
+
+- **Sections correlate, weakly.** Seeding a section from its neighbour beats a fresh start on all 8 clips, by 0.5–1.0%
+  (carmixed: 0.014 → 0.003). The temporal neighbour (the same section in the previous frame) is the better seed on 5 clips. A full-trust seed
+  from the left section is worse than fresh on gradients (nocturne 1.400): neighbouring sections are similar, not
+  equal, so the seed has to be damped.
+- **Activity explains the rest.** Section cost tracks activity (r = 0.53–0.86; crowdrun 0.24, all noise). Flat
+  sections are cheap even inside grain clips, and active sections are at raw:
+
+| clip | class 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| nocturne | 0.84 | 1.81 | 1.90 | 1.90 | 1.99 | — |
+| neon | 0.94 | 1.82 | 1.93 | 1.97 | 1.99 | 2.00 |
+| cosmos | 1.23 | 1.80 | 1.92 | 1.97 | 1.98 | 1.99 |
+| meridianshore | 1.61 | 1.94 | 2.00 | 2.01 | 2.01 | 2.02 |
+| sparkselevator | 1.79 | 1.95 | 2.00 | 2.01 | 2.02 | 2.02 |
+| smithy | 1.73 | 1.93 | 1.99 | 2.01 | 2.01 | 2.02 |
+| crowdrun | — | — | 2.01 | 2.01 | 2.02 | 2.02 |
+
+- **Weight is lost without correlation.** Activity as context takes sparkselevator to 1.947 and smithy to 1.909
+  (−2.7%, −4.6% vs raw), where section-local forms stay at 1.95–1.98. Crowdrun (pure grain) stays at 1.998: the
+  shared activity model never pays more than raw, while the per-section forms pay 2.003–2.014 (learning cost). The
+  activity classes decide the raw escape without a flag.
+- The section question is second order. The large lever stays the relative state (§69: −30% on gradients), which
+  works per sample whatever the sections do.
+
+P5c design (replaces §69/§70): two modes per frame and channel, chosen by the encoder (1 bit): (a) relative state ×
+4-symbol pair, adapted per section and seeded from the same section of the previous frame; (b) activity class ×
+relative state × previous-frame pair, shared over the frame. Activity classes whose model is at raw are sent raw.
+Within 0.6% of the best single form on every clip; never above raw.

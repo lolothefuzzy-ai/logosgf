@@ -284,6 +284,25 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## Low pair by section (Dec 2026; spec §72, P5c design)
+
+Bits per sample of the 10-bit low pair (raw 2.00). Sections are 64×64 blocks; activity is the decoder-visible
+top-8 residual per section. `results/lowpair_sections.jsonl`, `scripts/lowpair_sections.py`.
+
+| clip | per section, fresh | seeded from the previous frame | activity × relative state | + previous-frame pair | two modes |
+|---|---|---|---|---|---|
+| carmixed | 0.014 | 0.003 | 0.000 | 0.000 | 0.000 |
+| nocturne | 1.365 | 1.351 | 1.406 | 1.370 | 1.351 |
+| neon | 1.288 | 1.286 | 1.349 | 1.320 | 1.286 |
+| cosmos | 1.813 | 1.799 | 1.822 | 1.820 | 1.799 |
+| meridianshore | 1.846 | 1.835 | 1.833 | 1.833 | 1.833 |
+| sparkselevator | 1.964 | 1.948 | 1.947 | 1.949 | 1.948 |
+| smithy | 1.984 | 1.970 | 1.970 | 1.909 | 1.909 |
+| crowdrun | 2.014 | 2.005 | 1.998 | 1.998 | 1.998 |
+
+Sections correlate weakly (seeding −0.5…−1.0%); activity explains the section cost (r 0.53–0.86) and keeps grain at or
+below raw.
+
 ## Native colour layouts built (Dec 2026; spec §71, P5)
 
 `lgf encode` with the automatic layout (planar yuv420p: luma as (128, Y, 128), chroma as (U, V, 128) at its own

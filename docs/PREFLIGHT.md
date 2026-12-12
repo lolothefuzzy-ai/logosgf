@@ -1,6 +1,6 @@
 # Pre-flight: open items before release
 
-State: v10gc, bitstream 10 (unreleased), `.lgf` v2, spec §1–71. V1 ships at ≤ 1080p with the preset in RESULTS.md § V1.
+State: v10gc, bitstream 10 (unreleased), `.lgf` v2, spec §1–72. V1 ships at ≤ 1080p with the preset in RESULTS.md § V1.
 Item letters match the first pre-flight list (Dec 2026); its full text is in git history.
 
 ## Open
@@ -12,7 +12,7 @@ Item letters match the first pre-flight list (Dec 2026); its full text is in git
 | 5.3 | Batch path | `lp_encode_frames` / `lp_decode_frames` never run with the default history and panel. Make them reachable, or replace them with GOP-parallel decode once keyframe intervals exist (AUDIT_V1 5.3). With panel off they work, but the encoded bytes depend on the thread count (decisions from the frame threads + 4 back; −0.45…+0.94%, fixed per count); decoding is exact. Accepted |
 | C2 | Field comparison | Still v0.10 numbers: 8 of 10 wins against the best of 16 codecs. Re-run after the freeze |
 | C3 | Camera gap | Closed for YUV sources by the native layouts (spec §71): ducks is 0.95× FFV1 in its own 4:2:0 (1.41× on rgb24). Remaining: RGB sources (an RGB crop of ducks is 1.46× FFV1: FFV1's RCT on chroma upsampled from 4:2:0) and camera noise (raw low bits 26% of the bytes; VP9 wins on entropy coding) |
-| C11 | Bit depth | 10-bit sources (phone HDR, ProRes, AV1 10-bit) are refused (exit 3) unless `--depth8`, which stores exactly the top 8 bits, flagged as truncated (spec §71; ffmpeg's own 10 → 8 conversion dithers). Measured (spec §69, §70): the low pair as one context-coded 4-symbol state projects to 0.63–1.11× FFV1 10-bit; needs per-block adaptation and a raw escape. Build in P5c |
+| C11 | Bit depth | 10-bit sources (phone HDR, ProRes, AV1 10-bit) are refused (exit 3) unless `--depth8`, which stores exactly the top 8 bits, flagged as truncated (spec §71; ffmpeg's own 10 → 8 conversion dithers). Measured (spec §69, §70, §72): the low pair as one context-coded 4-symbol state projects to 0.63–1.11× FFV1 10-bit. P5c design (§72): two modes per frame and channel (per-section model seeded from the previous frame; activity class × relative state × previous pair, shared), raw for activity classes at raw. Build in P5c |
 | C12 | Encoder speed, planar files | The constant channels of the planar layout (spec §71) cost +32% encode time against the RGB path (decode +6%). Skip their search and residuals in the encoder; no bitstream change |
 | C6 | Robustness | ASan+UBSan, TSan, clang -Werror, thread determinism and mutation fuzz (starcraft, sparkselevator; mask split: parallax3, sprites, text_scroll) are clean. `.lgf` v2 layouts (spec §71): ASan+UBSan damage fuzz of planar / 4:4:4 / gray / RGB / truncated files at 1 and 4 threads (606 runs) and TSan (threaded damaged decode, CLI decode / verify / encode, unit tests) are clean. Sustained fuzzing is still needed |
 | C8 | Encoder reproducibility | Encoder decisions use doubles. Bytes are identical across thread counts and gcc/clang on x86; other platforms are untested (any output still decodes exactly) |
