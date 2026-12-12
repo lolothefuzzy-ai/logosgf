@@ -2175,3 +2175,79 @@ low-pair coder. The coarse prior above is a blend, so it is replaced (cold start
 - Chosen: **switch at 64 samples** (one compare per lookup; coarse and fine counts both updated).
 - Mode (a) seeds a section with a full copy of the previous frame's section table (already deterministic); the
   32-sample scaled seed measured earlier is dropped.
+
+**Nested pair: two binary entry points instead of one 4-symbol state** (`results/lowpair_binary.jsonl`,
+`scripts/lowpair_binary.py`). Key = 64 activity bins × relative state; the high bit b1 is coded by (key), the low bit
+b0 by (key, b1). Bits per pair:
+
+| clip | cold: 4-symbol | binary | b0 by relative state only | b0 raw | warm: 4-symbol | binary | b0 cost (cold) |
+|---|---|---|---|---|---|---|---|
+| carmixed | 0.053 | 0.053 | 0.041 | 1.027 | 0.005 | 0.005 | 0.03 |
+| nocturne | 1.387 | 1.387 | 1.431 | 1.636 | 1.348 | 1.348 | 0.75 |
+| neon | 1.272 | 1.272 | 1.336 | 1.581 | 1.264 | 1.264 | 0.69 |
+| cosmos | 1.810 | 1.810 | 1.829 | 1.880 | 1.800 | 1.800 | 0.93 |
+| meridianshore | 1.830 | 1.830 | 1.833 | 1.874 | 1.828 | 1.828 | 0.96 |
+| sparkselevator | 1.946 | 1.946 | 1.948 | 1.957 | 1.943 | 1.943 | 0.99 |
+| smithy | 1.966 | 1.966 | 1.969 | 1.973 | 1.964 | 1.964 | 0.99 |
+| crowdrun | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 | 1.00 |
+
+- The binary split is the same model written as a chain (p(b1) · p(b0 | b1)): equal to 4 decimals on every clip, warm
+  and cold. No compression gain and no loss.
+- The low bit carries real structure on gradients (b0 at 0.69–0.75 bits on neon and nocturne): a coarser key for b0
+  costs up to 5%, raw b0 up to 24%, and a per-frame raw gate for b0 never fires. Both bits keep the full key
+  (carmixed, 8-bit content, is the one clip where the coarser b0 key wins: 0.053 → 0.041 cold, 0.005 → 0.004 warm).
+- The choice is decode speed only: one 4-symbol rANS step against two binary steps. To be timed in the P5c build.
+
+**Nested keys: a prefix tree over the key bits** (`results/lowpair_tree.jsonl`, `results/lowpair_flat_prev.jsonl`,
+`scripts/lowpair_tree.py`, `scripts/lowpair_flat_prev.py`). Level d holds the key's top d bits; a sample is coded
+with the deepest node on its path holding ≥ N samples (a count compare per level: enumeration, no weighting); every
+node on the path is updated. Two trees: activity only (8 levels), and activity interleaved with the previous-frame
+pair (a1 p1 a2 p2 a3 a4 a5 a6; Morton order). N = 64 / 256 / 1024; 256 is best. The fair reference is a flat key
+with the same information: 64 activity bins × previous pair, coarse (8 bins × previous pair) until the entry holds
+64 samples. Bits per pair, relative state in every table:
+
+| clip | cold: 8 × 8 (no previous pair) | activity tree | 8 bins × previous pair | flat 64 × previous pair | Morton tree | warm: flat 64 × previous pair | Morton tree |
+|---|---|---|---|---|---|---|---|
+| carmixed | 0.034 | 0.031 | 0.033 | 0.034 | **0.030** | 0.003 | 0.003 |
+| nocturne | 1.382 | 1.382 | 1.391 | 1.367 | **1.365** | 1.334 | **1.332** |
+| neon | 1.272 | 1.269 | 1.324 | **1.265** | **1.265** | 1.258 | **1.257** |
+| cosmos | 1.809 | 1.810 | 1.818 | 1.810 | 1.809 | 1.799 | 1.799 |
+| meridianshore | 1.829 | 1.829 | 1.834 | 1.830 | 1.830 | 1.829 | 1.829 |
+| sparkselevator | 1.945 | 1.946 | 1.949 | 1.948 | 1.946 | 1.943 | 1.943 |
+| smithy | 1.965 | 1.966 | 1.906 | 1.905 | **1.904** | 1.911 | 1.911 |
+| crowdrun | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 |
+
+- A deeper activity key alone gains nothing: the activity tree equals 8 × 8 within 0.003 (carmixed aside).
+- The gain is the previous-frame pair, not the nesting: smithy −3.1%, nocturne −1.1%, neon −0.5% over 8 × 8, the
+  same with a flat key or the Morton tree (within 0.2%; carmixed 0.034 → 0.030, a 0.004-bit difference). Smithy
+  needs only the previous pair (8 bins are enough); neon needs the fine activity bins (8 bins × previous pair: 1.324).
+- Decode cost decides: the tree updates 9 nodes per sample, the flat key 2 tables. Chosen: **flat 64 activity bins ×
+  previous pair × relative state, coarse 8 bins × previous pair until the fine entry holds 64** (8,192 + 1,024
+  counts per channel).
+
+**One mode is enough** (`results/lowpair_modes.jsonl`, `scripts/lowpair_modes.py`). Same harness; mode (a) = per
+64×64 section, relative state × pair, table carried from the same section of the previous frame (warm) or fresh
+(cold); mode (b) = the flat key above; "best" = better of the two per frame and channel, +1 bit:
+
+| clip | warm: (a) | (b) | best | cold: (a) | (b) | best |
+|---|---|---|---|---|---|---|
+| carmixed | 0.051 | 0.003 | 0.003 | 0.508 | 0.034 | 0.034 |
+| nocturne | 1.367 | 1.334 | 1.333 | 1.534 | 1.367 | 1.367 |
+| neon | 1.320 | 1.258 | 1.258 | 1.475 | 1.265 | 1.265 |
+| cosmos | 1.806 | 1.799 | 1.798 | 1.867 | 1.810 | 1.810 |
+| meridianshore | 1.847 | 1.829 | 1.828 | 1.880 | 1.830 | 1.830 |
+| sparkselevator | 1.947 | 1.943 | 1.943 | 1.967 | 1.948 | 1.948 |
+| smithy | 1.969 | 1.911 | 1.911 | 1.984 | 1.905 | 1.905 |
+| crowdrun | 2.002 | 1.998 | 1.998 | 2.006 | 1.998 | 1.998 |
+
+- With the previous pair and 64 bins in its key, mode (b) beats or ties mode (a) on every clip, warm and cold. Choosing per
+  frame saves at most 0.001 bits. Mode (a) won earlier only against the 8-class key. Mode (a) and the mode bit are
+  dropped.
+
+**P5c design (final, replaces the two-mode design above).** Per channel, one shared table set: 64 activity bins (16×16
+tiles, activity = log2(1 + mean |top-8 MED residual|), decoder-visible) × previous-frame co-located pair (4) ×
+relative state (8) → 4-symbol pair. Coarse table 8 bins × previous pair × relative state, used until the fine entry
+holds 64 samples. Both are updated, carried across frames and reset at keyframes. Count entries are integers,
+renormalised by halving, with no weighting. On top: the skip-linked "low pair unchanged" flag for tiles whose top 8 bits are
+unchanged. Entry point (one 4-symbol step or two binary steps) is chosen by decode timing in the build. Projected
+bits per pair (warm): nocturne 1.33, neon 1.26, cosmos 1.80, smithy 1.91, grain clips 1.94–2.00, never above raw.

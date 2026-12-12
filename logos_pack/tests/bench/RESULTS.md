@@ -303,6 +303,25 @@ top-8 residual per section. `results/lowpair_sections.jsonl`, `scripts/lowpair_s
 Sections correlate weakly (seeding −0.5…−1.0%); activity explains the section cost (r 0.53–0.86) and keeps grain at or
 below raw.
 
+Final P5c key (spec §72 addenda), bits per pair, warm models: 64 activity bins (16×16 tiles) × previous-frame pair ×
+relative state, coarse 8 bins × previous pair until an entry holds 64 samples. `results/lowpair_flat_prev.jsonl`,
+`results/lowpair_tree.jsonl`, `results/lowpair_binary.jsonl`, `results/lowpair_modes.jsonl`.
+
+| clip | 8 × 8, no previous pair | final key | nested (Morton) tree | per-section mode (a) |
+|---|---|---|---|---|
+| carmixed | 0.003 | 0.003 | 0.003 | 0.051 |
+| nocturne | 1.347 | 1.334 | 1.332 | 1.367 |
+| neon | 1.264 | 1.258 | 1.257 | 1.320 |
+| cosmos | 1.799 | 1.799 | 1.799 | 1.806 |
+| meridianshore | 1.828 | 1.829 | 1.829 | 1.847 |
+| sparkselevator | 1.942 | 1.943 | 1.943 | 1.947 |
+| smithy | 1.964 | 1.911 | 1.911 | 1.969 |
+| crowdrun | 1.998 | 1.998 | 1.998 | 2.002 |
+
+The gain is the previous-frame pair (smithy −2.7%, nocturne −1.0%), not the nesting: a flat key matches the tree
+within 0.2% at 2 table updates per sample instead of 9. The per-section mode never wins once the key carries the
+previous pair, so it is dropped. Binary entry points (b1, then b0 given b1) code the same bits as one 4-symbol step.
+
 ## Native colour layouts built (Dec 2026; spec §71, P5)
 
 `lgf encode` with the automatic layout (planar yuv420p: luma as (128, Y, 128), chroma as (U, V, 128) at its own

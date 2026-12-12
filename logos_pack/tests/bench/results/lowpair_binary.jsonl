@@ -1,0 +1,16 @@
+{"clip": "nocturne", "mode": "cold", "frames": 10, "pair4": 1.387, "bin": 1.3873, "bin_lo": 1.431, "bin_raw0": 1.6356, "bin_gate": 1.3873, "b1_share": 0.6356}
+{"clip": "neon", "mode": "cold", "frames": 10, "pair4": 1.2722, "bin": 1.2722, "bin_lo": 1.3363, "bin_raw0": 1.5812, "bin_gate": 1.2723, "b1_share": 0.5812}
+{"clip": "cosmos", "mode": "cold", "frames": 10, "pair4": 1.8096, "bin": 1.8096, "bin_lo": 1.8291, "bin_raw0": 1.8799, "bin_gate": 1.8096, "b1_share": 0.8799}
+{"clip": "meridianshore", "mode": "cold", "frames": 3, "pair4": 1.8295, "bin": 1.8295, "bin_lo": 1.8325, "bin_raw0": 1.8735, "bin_gate": 1.8295, "b1_share": 0.8735}
+{"clip": "sparkselevator", "mode": "cold", "frames": 10, "pair4": 1.9457, "bin": 1.9457, "bin_lo": 1.9475, "bin_raw0": 1.9565, "bin_gate": 1.9457, "b1_share": 0.9565}
+{"clip": "smithy", "mode": "cold", "frames": 10, "pair4": 1.9662, "bin": 1.9662, "bin_lo": 1.9691, "bin_raw0": 1.9731, "bin_gate": 1.9661, "b1_share": 0.9731}
+{"clip": "crowdrun", "mode": "cold", "frames": 3, "pair4": 1.9979, "bin": 1.9979, "bin_lo": 1.9977, "bin_raw0": 1.9981, "bin_gate": 1.9979, "b1_share": 0.9981}
+{"clip": "carmixed", "mode": "cold", "frames": 10, "pair4": 0.0533, "bin": 0.053, "bin_lo": 0.0413, "bin_raw0": 1.0265, "bin_gate": 0.053, "b1_share": 0.0265}
+{"clip": "nocturne", "mode": "warm", "frames": 10, "pair4": 1.3479, "bin": 1.3479, "bin_lo": 1.4011, "bin_raw0": 1.614, "bin_gate": 1.3479, "b1_share": 0.614}
+{"clip": "neon", "mode": "warm", "frames": 10, "pair4": 1.2642, "bin": 1.2642, "bin_lo": 1.3312, "bin_raw0": 1.5762, "bin_gate": 1.2642, "b1_share": 0.5762}
+{"clip": "cosmos", "mode": "warm", "frames": 10, "pair4": 1.7995, "bin": 1.7995, "bin_lo": 1.821, "bin_raw0": 1.8744, "bin_gate": 1.7995, "b1_share": 0.8744}
+{"clip": "meridianshore", "mode": "warm", "frames": 3, "pair4": 1.8284, "bin": 1.8284, "bin_lo": 1.8316, "bin_raw0": 1.8728, "bin_gate": 1.8284, "b1_share": 0.8728}
+{"clip": "sparkselevator", "mode": "warm", "frames": 10, "pair4": 1.9425, "bin": 1.9425, "bin_lo": 1.9457, "bin_raw0": 1.9548, "bin_gate": 1.9425, "b1_share": 0.9548}
+{"clip": "smithy", "mode": "warm", "frames": 10, "pair4": 1.9638, "bin": 1.9638, "bin_lo": 1.968, "bin_raw0": 1.972, "bin_gate": 1.9638, "b1_share": 0.972}
+{"clip": "crowdrun", "mode": "warm", "frames": 3, "pair4": 1.9976, "bin": 1.9976, "bin_lo": 1.9976, "bin_raw0": 1.998, "bin_gate": 1.9976, "b1_share": 0.998}
+{"clip": "carmixed", "mode": "warm", "frames": 10, "pair4": 0.0054, "bin": 0.0053, "bin_lo": 0.0042, "bin_raw0": 1.0027, "bin_gate": 0.0053, "b1_share": 0.0027}

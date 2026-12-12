@@ -1,0 +1,16 @@
+{"clip": "nocturne", "mode": "warm", "frames": 10, "a": 1.3674, "b": 1.3343, "ab": 1.3334}
+{"clip": "cosmos", "mode": "warm", "frames": 10, "a": 1.8061, "b": 1.7993, "ab": 1.7977}
+{"clip": "carmixed", "mode": "warm", "frames": 10, "a": 0.0513, "b": 0.0034, "ab": 0.0034}
+{"clip": "neon", "mode": "warm", "frames": 10, "a": 1.3203, "b": 1.2576, "ab": 1.2576}
+{"clip": "smithy", "mode": "warm", "frames": 10, "a": 1.9689, "b": 1.9111, "ab": 1.9111}
+{"clip": "nocturne", "mode": "cold", "frames": 10, "a": 1.5335, "b": 1.3668, "ab": 1.3668}
+{"clip": "sparkselevator", "mode": "warm", "frames": 10, "a": 1.9471, "b": 1.9431, "ab": 1.9431}
+{"clip": "neon", "mode": "cold", "frames": 10, "a": 1.4753, "b": 1.2647, "ab": 1.2647}
+{"clip": "meridianshore", "mode": "warm", "frames": 3, "a": 1.8466, "b": 1.8289, "ab": 1.8284}
+{"clip": "crowdrun", "mode": "warm", "frames": 3, "a": 2.0021, "b": 1.9978, "ab": 1.9978}
+{"clip": "smithy", "mode": "cold", "frames": 10, "a": 1.9842, "b": 1.905, "ab": 1.905}
+{"clip": "sparkselevator", "mode": "cold", "frames": 10, "a": 1.9669, "b": 1.9478, "ab": 1.9478}
+{"clip": "cosmos", "mode": "cold", "frames": 10, "a": 1.8668, "b": 1.8101, "ab": 1.8101}
+{"clip": "carmixed", "mode": "cold", "frames": 10, "a": 0.5082, "b": 0.0336, "ab": 0.0336}
+{"clip": "meridianshore", "mode": "cold", "frames": 3, "a": 1.8796, "b": 1.8297, "ab": 1.8297}
+{"clip": "crowdrun", "mode": "cold", "frames": 3, "a": 2.0061, "b": 1.9982, "ab": 1.9982}
