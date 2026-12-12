@@ -2111,3 +2111,18 @@ P5c design (replaces §69/§70): two modes per frame and channel, chosen by the 
 4-symbol pair, adapted per section and seeded from the same section of the previous frame; (b) activity class ×
 relative state × previous-frame pair, shared over the frame. Activity classes whose model is at raw are sent raw.
 Within 0.6% of the best single form on every clip; never above raw.
+
+**Activity as a hash instead of a prediction** (`results/lowpair_hash.jsonl`, `scripts/lowpair_hash.py`):
+
+- Identity (hash a tile's top 8 bits; on a match, copy the stored low pair): matches exist only where the top 8 bits
+  repeat exactly. That means dark flat areas (nocturne, neon: 15–26% of 8×8 / 16×16 tiles; low pair then equal in
+  40–90%) and 8-bit content (carmixed, already 0 bits). On cosmos and every grain clip there are 0–6% matches and the
+  low pair never matches. As a skip-linked copy (top-8 tile unchanged from the previous frame, which the decoder
+  knows from the skip map, plus one flag "low pair unchanged"): neon −2.9%, nocturne −0.9%, cosmos 0 (static
+  estimate against the same per-frame model).
+- Key (activity quantized into 8 / 32 / 128 buckets as context): finer buckets help on gradients (neon 1.352 →
+  1.296, nocturne 1.409 → 1.372) but stay behind the per-section mode (a) (1.286, 1.351) and change nothing on grain
+  (±0.003). Mode (b) can take 32 buckets; more is noise.
+
+Kept for P5c: the skip-linked copy flag on top of the two modes (cheap: one flag per unchanged tile, decoder-known
+trigger). A content-addressed store for low pairs: not worth it (identity only finds what the skip map already finds).
