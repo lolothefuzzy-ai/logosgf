@@ -2150,5 +2150,28 @@ frame, as at a keyframe, learned band by band. Fine model's prior = its coarse b
 - Interpolating between neighbouring bucket models instead of keying the position recovers little (neon 1.351 vs
   1.277): the relation between activity and the low pair is not linear between bucket centres.
 
-P5c mode (b) uses this key: 8 activity buckets × 8 positions (16×16 tiles) × relative state, fine models seeded from
-their bucket, carried across frames and reset at keyframes.
+P5c mode (b) uses this key: 8 activity buckets × 8 positions (16×16 tiles) × relative state, fine models backed by
+their bucket (deterministic switch, below), carried across frames and reset at keyframes.
+
+**Rule: no weighting.** Tables are selected by enumeration; their entries are integers derived deterministically
+(copied, renormalised by integer halving). No probability mixing, interpolation or weighted blends anywhere in the
+low-pair coder. The coarse prior above is a blend, so it is replaced (cold start, same setup;
+`results/lowpair_deterministic.jsonl`, `scripts/lowpair_deterministic.py`):
+
+| clip | 64 plain | copy coarse entry on first use | copy, halved to ≤ 64 | coarse until 16 samples | coarse until 64 samples | blended (reference) |
+|---|---|---|---|---|---|---|
+| carmixed | 0.053 | 0.034 | 0.034 | 0.034 | **0.034** | 0.033 |
+| nocturne | 1.387 | 1.384 | 1.383 | 1.384 | **1.382** | 1.379 |
+| neon | 1.272 | 1.283 | 1.272 | 1.272 | **1.272** | 1.271 |
+| cosmos | 1.810 | 1.810 | 1.809 | 1.809 | **1.809** | 1.808 |
+| meridianshore | 1.829 | 1.829 | 1.829 | 1.829 | **1.829** | 1.829 |
+| sparkselevator | 1.946 | 1.945 | 1.945 | 1.945 | **1.945** | 1.945 |
+| smithy | 1.966 | 1.967 | 1.966 | 1.966 | **1.965** | 1.965 |
+| crowdrun | 1.998 | 1.998 | 1.998 | 1.998 | **1.998** | 1.998 |
+
+- Switching from the coarse entry to the fine entry once the fine one holds 64 samples is within 0.003 of the blend
+  on every clip and never worse than 64 plain tables (carmixed 0.053 → 0.034). Copy plus halving is equal; a plain
+  copy is too sticky (neon 1.283).
+- Chosen: **switch at 64 samples** (one compare per lookup; coarse and fine counts both updated).
+- Mode (a) seeds a section with a full copy of the previous frame's section table (already deterministic); the
+  32-sample scaled seed measured earlier is dropped.

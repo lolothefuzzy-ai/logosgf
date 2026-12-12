@@ -1,0 +1,8 @@
+{"clip": "nocturne", "frames": 10, "flat8": 1.4279, "flat64": 1.387, "copy": 1.3841, "copycap": 1.3831, "switch16": 1.3841, "switch64": 1.3816}
+{"clip": "neon", "frames": 10, "flat8": 1.3561, "flat64": 1.2722, "copy": 1.2831, "copycap": 1.2717, "switch16": 1.2718, "switch64": 1.2716}
+{"clip": "cosmos", "frames": 10, "flat8": 1.8188, "flat64": 1.8096, "copy": 1.8095, "copycap": 1.8088, "switch16": 1.809, "switch64": 1.8086}
+{"clip": "meridianshore", "frames": 3, "flat8": 1.834, "flat64": 1.8295, "copy": 1.8295, "copycap": 1.8294, "switch16": 1.8294, "switch64": 1.8294}
+{"clip": "sparkselevator", "frames": 10, "flat8": 1.9477, "flat64": 1.9457, "copy": 1.9454, "copycap": 1.9453, "switch16": 1.9454, "switch64": 1.945}
+{"clip": "smithy", "frames": 10, "flat8": 1.9675, "flat64": 1.9662, "copy": 1.9667, "copycap": 1.9657, "switch16": 1.9657, "switch64": 1.9654}
+{"clip": "crowdrun", "frames": 3, "flat8": 1.9976, "flat64": 1.9979, "copy": 1.9978, "copycap": 1.9978, "switch16": 1.9978, "switch64": 1.9978}
+{"clip": "carmixed", "frames": 10, "flat8": 0.033, "flat64": 0.0533, "copy": 0.0335, "copycap": 0.0341, "switch16": 0.0337, "switch64": 0.0336}
