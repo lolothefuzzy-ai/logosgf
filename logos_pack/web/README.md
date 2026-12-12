@@ -4,8 +4,9 @@ A local web app for trying LOGOS on your own videos.
 
 - **Test window** (`/`): drop any video or image ffmpeg reads. The page shows its pixel format, bit depth and colour
   tags, and what LOGOS will store (from `lgf probe`): its own pixel format (YUV 4:2:0 for most video, 4:2:2, 4:4:4,
-  gray, RGB…) and whether that is lossless. Options: layout (native, or convert to RGB) and, for sources above 8 bits,
-  storing the top 8 bits (not lossless; refused otherwise). It is encoded to `.lgf` with live progress, verified
+  gray, RGB…) and whether that is lossless. 10-bit YUV and gray are stored losslessly at 10 bits (spec §73). Options:
+  layout (native, or convert to RGB) and, for sources above 8 bits, storing only the top 8 bits (not lossless; other
+  depths above 8 bits, such as 12-bit or 10-bit RGB, are refused without it). It is encoded to `.lgf` with live progress, verified
   frame by frame against the source (the same pass times the decoder, with slice threads), and optionally compared
   with FFV1 and x264 lossless on exactly the samples LOGOS stored (off by default). Ratios are shown against raw
   frames in the stored format and against raw RGB. Download the `.lgf` or open it in the player.
@@ -13,7 +14,8 @@ A local web app for trying LOGOS on your own videos.
   compiled to WebAssembly, in a Worker, with slice threads when the page is cross-origin isolated) and drawn with
   WebGL: RGB files as one texture, 1:1 (the decoder's pixels exactly); YUV files as Y, U, V textures converted in the
   shader with the file's matrix, range and chroma siting (display only; within 1 level of zimg); the format and any
-  warning (truncated, converted, HDR shown without tone mapping) is shown under the video. Seeking jumps to the nearest keyframe; a
+  warning (truncated, converted, HDR shown without tone mapping) is shown under the video. 10-bit files are decoded in
+  full (the low pairs are checked like everything else) and shown rounded to 8 bits per sample. Seeking jumps to the nearest keyframe; a
   damaged frame skips to the next keyframe. Shows decode and draw time, decode capacity against real time, stalls
   and bitrate. URL switches for comparisons: `?threads=N`, `?draw=2d`.
 
@@ -41,7 +43,7 @@ The same pipeline without the browser:
 ```bash
 build/lgf probe input.mp4                          # what encode would store (JSON)
 build/lgf encode input.mp4 output.lgf --progress   # any ffmpeg input, stored in its own pixel format;
-                                                   # --layout rgb, --depth8 (> 8 bits), --key auto|0|N, --fast 1, --frames N
+                                                   # --layout rgb, --depth8 (top 8 bits only), --key auto|0|N, --fast 1, --frames N
 build/lgf info output.lgf
 build/lgf verify output.lgf input.mp4              # decode and compare every frame with the source; decode speed
                                                    # (decode and verify use 4 slice threads: --threads N)

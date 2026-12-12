@@ -76,7 +76,8 @@ def lgf_probe(path):  # what `lgf encode` would store for this source (one copy 
         return None
 
 
-X264 = {"yuv420p", "yuv422p", "yuv444p", "gray"}  # libx264 (lossless at -qp 0); RGB goes to libx264rgb
+X264 = {"yuv420p", "yuv422p", "yuv444p", "gray", "yuv420p10le", "yuv422p10le", "yuv444p10le", "gray10le"}  # libx264 (lossless at -qp 0, 10-bit
+# builds); RGB goes to libx264rgb
 
 
 def run_job(jid, opts):
@@ -114,7 +115,7 @@ def run_job(jid, opts):
                 err.append(line.strip())
         outj = p.stdout.read()
         rc = p.wait()
-        if rc == 3:   # refused: more than 8 bits per sample without the 8-bit option
+        if rc == 3:   # refused: a bit depth not stored (12-bit, 10-bit RGB...) without the 8-bit option
             raise RuntimeError(" ".join(err).replace("lgf: ", "").replace("--depth8", "The \u201cstore the top 8 bits\u201d option"))
         if rc != 0:
             raise RuntimeError("encode failed: " + " ".join(err)[-400:])

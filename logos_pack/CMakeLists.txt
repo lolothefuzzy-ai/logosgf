@@ -25,7 +25,7 @@ function(lp_opts t)
     endif()
 endfunction()
 
-add_library(logos_pack STATIC src/logos_pack.c src/lgf.c)
+add_library(logos_pack STATIC src/logos_pack.c src/lgf.c src/lowpair.c)
 target_include_directories(logos_pack PUBLIC include)
 if(NOT MSVC)
     target_link_libraries(logos_pack PUBLIC m)

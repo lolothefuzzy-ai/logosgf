@@ -7,7 +7,11 @@
 #endif
 #include "lgf.h"
 #include "logos_pack.h"
+#include "lowpair.h"
 #include <stdlib.h>
+#ifdef LP_THREADS
+#include <pthread.h>
+#endif
 #include <string.h>
 
 #ifdef _WIN32
@@ -39,7 +43,7 @@ static uint64_t g64(const uint8_t *p) { return (uint64_t)g32(p) | (uint64_t)g32(
 
 void lgf_put_header(uint8_t o[LGF_HDR], const lgf_header *h) {
     memset(o, 0, LGF_HDR);
-    memcpy(o, MAGIC, 8); p16(o + 8, LGF_VERSION); p16(o + 10, LGF_HDR);
+    memcpy(o, MAGIC, 8); p16(o + 8, h->depth > 8 ? 3 : 2);   /* 8-bit files stay readable by version-2 readers */ p16(o + 10, LGF_HDR);
     p32(o + 12, h->width); p32(o + 16, h->height); p32(o + 20, h->fps_num); p32(o + 24, h->fps_den);
     p32(o + 28, h->frames); p64(o + 32, h->index_offset); p32(o + 40, h->flags); p32(o + 44, h->max_frame);
     o[48] = h->layout; o[49] = h->csx; o[50] = h->csy; o[51] = h->matrix; o[52] = h->primaries; o[53] = h->transfer;
@@ -56,6 +60,7 @@ int lgf_get_header(const uint8_t in[LGF_HDR], lgf_header *h) {
                     h->transfer = in[53]; h->range = in[54]; h->chroma_loc = in[55]; h->depth = in[56]; }
     else { h->matrix = h->primaries = h->transfer = 2; h->range = 2; h->depth = 8; } /* v1: RGB, colour unknown */
     if (!h->width || !h->height || h->width > LGF_MAX_DIM || h->height > LGF_MAX_DIM || !h->fps_num || !h->fps_den) return 0;
+    if ((h->depth > 8) != (ver >= 3)) return 0;
     return lgf_layout_valid(h);
 }
 
@@ -189,6 +194,9 @@ void lgf_close_read(lgf_reader *rd) { free(rd->buf); free(rd->keys); free(rd); }
 /* ---------------- layouts: picture geometry and the codec for each ---------------- */
 static uint32_t cdiv(uint32_t a, unsigned sh) { return (a + (1u << sh) - 1) >> sh; }
 int lgf_layout_valid(const lgf_header *h) {
+    const int d = h->depth ? h->depth : 8;
+    if (d != 8 && d != 10) return 0;
+    if (d == 10 && (h->layout == LGF_RGB || (h->layout == LGF_PLANAR && h->csx > 1))) return 0; /* no 10-bit RGB / 4:1:1 / 4:1:0 */
     switch (h->layout) {
     case LGF_RGB: case LGF_YUV444: case LGF_GRAY: return h->csx == 0 && h->csy == 0;
     case LGF_PLANAR: return h->csx <= 2 && h->csy <= 1 && (h->csx || h->csy);
@@ -196,6 +204,11 @@ int lgf_layout_valid(const lgf_header *h) {
     }
 }
 const char *lgf_pix_fmt(const lgf_header *h) {
+    if (h->depth > 8) switch (h->layout) {
+        case LGF_YUV444: return "yuv444p10le";
+        case LGF_GRAY: return "gray10le";
+        default: return h->csx == 1 && h->csy == 1 ? "yuv420p10le" : h->csx == 1 ? "yuv422p10le" : "yuv440p10le";
+    }
     switch (h->layout) {
     case LGF_RGB: return "rgb24";
     case LGF_YUV444: return h->range == 1 ? "yuvj444p" : "yuv444p";
@@ -217,12 +230,15 @@ size_t lgf_picture_bytes(const lgf_header *h) {
     if (h->layout == LGF_RGB) return (size_t)h->width * h->height * 3;
     size_t n = 0; uint32_t w, ht;
     for (int p = 0; p < lgf_planes(h); p++) { lgf_plane_dims(h, p, &w, &ht); n += (size_t)w * ht; }
-    return n;
+    return h->depth > 8 ? 2 * n : n;
 }
 static size_t record_cap(const lgf_header *h) {
-    if (h->layout == LGF_RGB || h->layout == LGF_YUV444) return lp_max_frame_bytes((int)h->width, (int)h->height);
     size_t n = lp_max_frame_bytes((int)h->width, (int)h->height);
     if (h->layout == LGF_PLANAR) n += 4 + lp_max_frame_bytes((int)cdiv(h->width, h->csx), (int)cdiv(h->height, h->csy));
+    if (h->depth > 8) { /* u32 base length, base, u8 section flags, one low-pair record per plane */
+        uint32_t w, ht; n += 5;
+        for (int p = 0; p < lgf_planes(h); p++) { lgf_plane_dims(h, p, &w, &ht); n += lowpair_cap(w, ht); }
+    }
     return n;
 }
 
@@ -232,12 +248,16 @@ struct lgf_codec {
     uint32_t w[2], ht[2];         /* stream frame sizes */
     uint8_t *buf[2];              /* packed stream frames (rgb24 layout) */
     int err;
+    /* 10-bit: the top 8 bits as an 8-bit picture of the same layout, the low pairs, one low-pair coder per plane */
+    uint8_t *hi, *lo; lowpair *lp[3]; int np; size_t poff[3]; uint32_t pw[3], ph[3];
+    uint8_t *pout[3];             /* encoder: each plane's record before they are joined */
+    int threads;                  /* > 1: planes coded in parallel */
 };
 lgf_codec *lgf_codec_create(const lgf_header *h, const lp_config *cfg) {
     if (!lgf_layout_valid(h)) return NULL;
     lgf_codec *k = (lgf_codec *)calloc(1, sizeof *k);
     if (!k) return NULL;
-    k->h = *h;
+    k->h = *h; k->threads = cfg ? cfg->threads : 1;
     if (h->layout == LGF_RGB || h->layout == LGF_YUV444) { k->ns = 1; k->w[0] = h->width; k->ht[0] = h->height; }
     else {
         k->ns = h->layout == LGF_PLANAR ? 2 : 1;
@@ -249,17 +269,34 @@ lgf_codec *lgf_codec_create(const lgf_header *h, const lp_config *cfg) {
         k->buf[i] = (uint8_t *)malloc((size_t)k->w[i] * k->ht[i] * 3);
         if (!k->c[i] || !k->buf[i]) { lgf_codec_destroy(k); return NULL; }
     }
+    if (h->depth > 8) {
+        lgf_header h8 = *h; h8.depth = 8;
+        const size_t n = lgf_picture_bytes(&h8);
+        k->hi = (uint8_t *)malloc(n); k->lo = (uint8_t *)malloc(n); k->np = lgf_planes(h);
+        if (!k->hi || !k->lo) { lgf_codec_destroy(k); return NULL; }
+        size_t off = 0;
+        for (int p = 0; p < k->np; p++) {
+            lgf_plane_dims(h, p, &k->pw[p], &k->ph[p]); k->poff[p] = off; off += (size_t)k->pw[p] * k->ph[p];
+            if (!(k->lp[p] = lowpair_create(k->pw[p], k->ph[p]))) { lgf_codec_destroy(k); return NULL; }
+        }
+    }
     return k;
 }
 void lgf_codec_destroy(lgf_codec *k) {
     if (!k) return;
     for (int i = 0; i < 2; i++) { if (k->c[i]) lp_destroy(k->c[i]); free(k->buf[i]); }
-    free(k);
+    for (int p = 0; p < 3; p++) { lowpair_destroy(k->lp[p]); free(k->pout[p]); }
+    free(k->hi); free(k->lo); free(k);
 }
 size_t lgf_codec_frame_cap(const lgf_codec *k) { return record_cap(&k->h); }
-void lgf_codec_reset(lgf_codec *k) { for (int i = 0; i < k->ns; i++) lp_reset(k->c[i]); }
+void lgf_codec_reset(lgf_codec *k) { for (int i = 0; i < k->ns; i++) lp_reset(k->c[i]); for (int p = 0; p < k->np; p++) lowpair_reset(k->lp[p]); }
 int lgf_codec_error(const lgf_codec *k) { return k->err; }
-size_t lgf_codec_mem(const lgf_codec *k) { size_t n = 0; for (int i = 0; i < k->ns; i++) n += lp_mem_used(k->c[i]); return n; }
+size_t lgf_codec_mem(const lgf_codec *k) {
+    size_t n = 0;
+    for (int i = 0; i < k->ns; i++) n += lp_mem_used(k->c[i]);
+    for (int p = 0; p < k->np; p++) n += lowpair_mem(k->lp[p]);
+    return n;
+}
 
 /* luma: Y in the middle channel, the outer two constant 128 (they cost almost nothing; spec §70: three horizontal
    bands of Y in the three channels cost 5-40% more, because one tile decision must serve three regions) */
@@ -271,9 +308,8 @@ static void deinter3(const uint8_t *s, size_t n, uint8_t *a, uint8_t *b, uint8_t
 }
 static void w32le(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> 8 * i); }
 
-size_t lgf_codec_encode(lgf_codec *k, const uint8_t *pic, int key, uint8_t *out) {
+static size_t encode8(lgf_codec *k, const uint8_t *pic, uint8_t *out) {
     const lgf_header *h = &k->h; const size_t np = (size_t)h->width * h->height;
-    if (key) lgf_codec_reset(k);
     switch (h->layout) {
     case LGF_RGB: return lp_encode(k->c[0], pic, out, NULL);
     case LGF_YUV444: inter3(pic + np, pic, pic + 2 * np, np, k->buf[0]); return lp_encode(k->c[0], k->buf[0], out, NULL); /* U,Y,V */
@@ -291,9 +327,8 @@ size_t lgf_codec_encode(lgf_codec *k, const uint8_t *pic, int key, uint8_t *out)
     }
     }
 }
-int lgf_codec_decode(lgf_codec *k, const uint8_t *in, size_t len, uint8_t *pic) {
+static int decode8(lgf_codec *k, const uint8_t *in, size_t len, uint8_t *pic) {
     const lgf_header *h = &k->h; const size_t np = (size_t)h->width * h->height;
-    k->err = 0;
     switch (h->layout) {
     case LGF_RGB:
         if (lp_decode(k->c[0], in, len, pic) != len) { k->err = lp_error(k->c[0]); return 0; }
@@ -316,4 +351,113 @@ int lgf_codec_decode(lgf_codec *k, const uint8_t *in, size_t len, uint8_t *pic) 
         return 1;
     }
     }
+}
+
+/* 10-bit: record = u32 base length | base (the 8-bit record of the top 8 bits) | u8 flags (bit 0: key) | per plane a
+   low-pair record (include/lowpair.h). Pictures: 16-bit little-endian samples, 0..1023. The planes' low pairs are
+   independent: with threads they are coded in parallel (output identical). */
+typedef struct { lgf_codec *k; int p, key, enc; const uint8_t *in; size_t len; size_t res; } lpjob;
+static void *lp_job(void *a) {
+    lpjob *j = (lpjob *)a; lgf_codec *k = j->k; const int p = j->p;
+    j->res = j->enc ? lowpair_encode(k->lp[p], k->hi + k->poff[p], k->lo + k->poff[p], j->key, k->pout[p])
+                    : lowpair_decode(k->lp[p], k->hi + k->poff[p], j->in, j->len, j->key, k->lo + k->poff[p]);
+    return NULL;
+}
+#ifdef LP_THREADS
+/* Plane jobs are claimed, never waited for unstarted: the caller codes every plane no thread has claimed yet and waits
+   only for planes a running thread claimed. A thread that starts late (WASM: threads beyond the preallocated pool start
+   when the worker yields) finds nothing left and exits. Shared state is reference counted; threads are detached. */
+typedef struct prun { pthread_mutex_t m; pthread_cond_t c; int refs, claimed[3], done; lpjob jb[3]; struct parg { struct prun *r; int p; } a[3]; } prun;
+static void prun_drop(prun *r) {
+    pthread_mutex_lock(&r->m); const int last = --r->refs == 0; pthread_mutex_unlock(&r->m);
+    if (last) { pthread_mutex_destroy(&r->m); pthread_cond_destroy(&r->c); free(r); }
+}
+static void *plane_thread(void *v) {
+    struct parg *a = (struct parg *)v; prun *r = a->r; const int p = a->p;
+    pthread_mutex_lock(&r->m); const int mine = !r->claimed[p]; r->claimed[p] = 1; pthread_mutex_unlock(&r->m);
+    if (mine) { lp_job(&r->jb[p]); pthread_mutex_lock(&r->m); r->done++; pthread_cond_signal(&r->c); pthread_mutex_unlock(&r->m); }
+    prun_drop(r);
+    return NULL;
+}
+#endif
+static void run_planes(lgf_codec *k, lpjob *jb) {
+#ifdef LP_THREADS
+    prun *r = k->threads > 1 && k->np > 1 ? (prun *)calloc(1, sizeof *r) : NULL;
+    if (r && !pthread_mutex_init(&r->m, NULL)) {
+        if (pthread_cond_init(&r->c, NULL)) { pthread_mutex_destroy(&r->m); free(r); r = NULL; }
+    } else { free(r); r = NULL; }
+    if (r) {
+        memcpy(r->jb, jb, sizeof r->jb); r->refs = 1; r->claimed[0] = 1;
+        for (int p = 1; p < k->np; p++) {
+            pthread_t t; pthread_attr_t at; r->a[p].r = r; r->a[p].p = p;
+            pthread_mutex_lock(&r->m); r->refs++; pthread_mutex_unlock(&r->m);
+            int ok = !pthread_attr_init(&at);
+            if (ok) { pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); ok = !pthread_create(&t, &at, plane_thread, &r->a[p]); pthread_attr_destroy(&at); }
+            if (!ok) { pthread_mutex_lock(&r->m); r->refs--; pthread_mutex_unlock(&r->m); }
+        }
+        lp_job(&r->jb[0]);
+        int own = 1;
+        for (int p = 1; p < k->np; p++) {
+            pthread_mutex_lock(&r->m); const int mine = !r->claimed[p]; r->claimed[p] = 1; pthread_mutex_unlock(&r->m);
+            if (mine) { lp_job(&r->jb[p]); own++; }
+        }
+        pthread_mutex_lock(&r->m);
+        while (r->done + own < k->np) pthread_cond_wait(&r->c, &r->m);
+        pthread_mutex_unlock(&r->m);
+        memcpy(jb, r->jb, sizeof r->jb);
+        prun_drop(r);
+        return;
+    }
+#endif
+    for (int p = 0; p < k->np; p++) lp_job(&jb[p]);
+}
+size_t lgf_codec_encode(lgf_codec *k, const uint8_t *pic, int key, uint8_t *out) {
+    if (key) lgf_codec_reset(k);
+    if (k->h.depth <= 8) return encode8(k, pic, out);
+    const size_t n = k->poff[k->np - 1] + (size_t)k->pw[k->np - 1] * k->ph[k->np - 1];
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t v = (uint32_t)pic[2 * i] | (uint32_t)pic[2 * i + 1] << 8;
+        if (v > 1023) return 0;
+        k->hi[i] = (uint8_t)(v >> 2); k->lo[i] = (uint8_t)(v & 3);
+    }
+    lpjob jb[3];
+    for (int p = 0; p < k->np; p++) {
+        if (!k->pout[p] && !(k->pout[p] = (uint8_t *)malloc(lowpair_cap(k->pw[p], k->ph[p])))) return 0;
+        jb[p] = (lpjob){k, p, key, 1, NULL, 0, 0};
+    }
+    const size_t a = encode8(k, k->hi, out + 4);
+    if (!a) return 0;
+    w32le(out, (uint32_t)a);
+    run_planes(k, jb);
+    size_t o = 4 + a;
+    out[o++] = (uint8_t)(key ? 1 : 0);
+    for (int p = 0; p < k->np; p++) {
+        if (!jb[p].res) return 0;
+        memcpy(out + o, k->pout[p], jb[p].res); o += jb[p].res;
+    }
+    return o;
+}
+int lgf_codec_decode(lgf_codec *k, const uint8_t *in, size_t len, uint8_t *pic) {
+    k->err = 0;
+    if (k->h.depth <= 8) return decode8(k, in, len, pic);
+    if (len < 5) { k->err = -1; return 0; }
+    const size_t a = g32(in);
+    if (a == 0 || a > len - 5) { k->err = -1; return 0; }
+    if (!decode8(k, in + 4, a, k->hi)) return 0;
+    size_t o = 4 + a;
+    const int key = in[o++];
+    if (key & ~1) { k->err = -1; return 0; }
+    lpjob jb[3];
+    for (int p = 0; p < k->np; p++) { /* each plane record: u8 mode, u32 payload bytes, payload */
+        if (len - o < 5 || g32(in + o + 1) > len - o - 5) { k->err = -1; return 0; }
+        const size_t b = 5 + (size_t)g32(in + o + 1);
+        jb[p] = (lpjob){k, p, key, 0, in + o, b, 0};
+        o += b;
+    }
+    if (o != len) { k->err = -1; return 0; }
+    run_planes(k, jb);
+    for (int p = 0; p < k->np; p++) if (jb[p].res != jb[p].len) { k->err = -1; return 0; }
+    const size_t n = k->poff[k->np - 1] + (size_t)k->pw[k->np - 1] * k->ph[k->np - 1];
+    for (size_t i = 0; i < n; i++) { const uint32_t v = (uint32_t)k->hi[i] << 2 | k->lo[i]; pic[2 * i] = (uint8_t)v; pic[2 * i + 1] = (uint8_t)(v >> 8); }
+    return 1;
 }

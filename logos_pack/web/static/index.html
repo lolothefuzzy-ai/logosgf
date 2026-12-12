@@ -16,7 +16,7 @@
 <label>Speed <select id="fast"><option value="0">best compression</option><option value="1">fast</option></select></label>
 <label>Layout <select id="layout"><option value="auto">native pixel format (recommended)</option><option value="rgb">convert to RGB</option></select></label>
 <label>Frames <select id="frames"><option value="0">all</option><option value="60">first 60</option><option value="150">first 150</option><option value="300">first 300</option></select></label></div>
-<div id="d8row" class="hide"><label><input type="checkbox" id="depth8"> store the top 8 bits of each sample (not lossless: LOGOS stores 8 bits per sample today)</label></div>
+<div id="d8row" class="hide"><label><input type="checkbox" id="depth8"> store only the top 8 bits of each sample (not lossless; LOGOS stores 10-bit YUV and gray losslessly without this)</label></div>
 <div><label><input type="checkbox" id="cffv1"> compare with FFV1 (re-encodes the video)</label><label><input type="checkbox" id="cx264"> compare with x264 lossless (slow)</label></div>
 <div style="margin-top:10px"><button class="primary" id="go">Encode</button></div></div>
 
@@ -64,9 +64,9 @@ function curPlan(){const P=(job&&job.probe.plan)||{},pl=P.plans||{};
 function showPlan(){
  const P=curPlan(),p=job.probe;
  if(!P){$('plan').innerHTML='<span class="muted">The stored format will be decided at encode time.</span>';$('go').disabled=false;return}
- if(P.refused){$('plan').innerHTML=`<b>Stored as:</b> <span class="err">not possible losslessly: ${p.pix_fmt} has more than 8 bits per sample. Tick the 8-bit option to encode anyway.</span>`;$('go').disabled=true;return}
+ if(P.refused){$('plan').innerHTML=`<b>Stored as:</b> <span class="err">not possible losslessly: ${p.pix_fmt} has a bit depth LOGOS does not store yet (it stores 8 bits, and 10 bits for YUV and gray). Tick the 8-bit option to encode anyway.</span>`;$('go').disabled=true;return}
  const raw=P.frame_bytes*p.frames;
- $('plan').innerHTML=`<b>Stored as:</b> ${P.pix_fmt} (${LAYOUT[P.layout]||P.layout}) · raw ${MB(raw)} · `+
+ $('plan').innerHTML=`<b>Stored as:</b> ${P.pix_fmt} (${LAYOUT[P.layout]||P.layout}${P.depth>8?', 10 bits':''}) · raw ${MB(raw)} · `+
   (P.lossless?'<span class="ok">✓ lossless: every sample kept</span>':`<span class="err">not lossless: ${P.note}</span>`);
  $('go').disabled=false;
 }

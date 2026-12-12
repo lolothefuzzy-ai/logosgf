@@ -1,7 +1,7 @@
 /* lgf: the .lgf container for logos_pack streams (little-endian throughout).
  *
  * Header, 64 bytes:
- *   0  "LOGOSGF\0"      8  u16 version (1)      10 u16 header size (64)
+ *   0  "LOGOSGF\0"      8  u16 version (1, 2; 3 for 10-bit files)      10 u16 header size (64)
  *   12 u32 width        16 u32 height           20 u32 fps numerator     24 u32 fps denominator
  *   28 u32 frame count (0 = unknown: written while streaming, or the writer stopped early)
  *   32 u64 index offset (0 = no index)          40 u32 flags (bit 0: index present)
@@ -15,12 +15,16 @@
  *   49 u8 chroma shift x (csx)   50 u8 chroma shift y (csy)   (PLANAR: 1,1 = 4:2:0; 1,0 = 4:2:2)
  *   51 u8 matrix coefficients  52 u8 colour primaries  53 u8 transfer characteristics  (ITU-T H.273 codes, 2 = unknown)
  *   54 u8 range (0 limited, 1 full, 2 unknown)  55 u8 chroma location (H.273 chroma_sample_loc_type + 1; 0 unknown)
- *   56 u8 bits per sample of the source (8; a source with more bits is refused or marked truncated: flag bit 1)
+ *   56 u8 bits per sample stored: 8, or 10 (version 3; not RGB, 4:1:1 or 4:1:0). A source with other depths above 8 is
+ *        refused or stored truncated to its top 8 bits (flag bit 1)
  *   57..59 reserved (0)      60 u32 CRC-32 of bytes 0..59
  * flags: bit 0 index present; bit 1 samples truncated to 8 bits (not lossless against the source); bit 2 converted
  *   to RGB from another pixel format (not lossless against the source's own samples).
  * Frame record: u32 size | key << 31, then size bytes: one logos_pack frame (it carries its own CRC), or for PLANAR
  *   u32 luma length, the luma frame, the chroma frame.
+ *   10 bits: u32 base length, the base (the 8-bit record above, of the top 8 bits of every sample), u8 flags (bit 0:
+ *   key: the low-pair tables reset), then per plane (Y, U, V; GRAY: Y) its low-pair record (include/lowpair.h,
+ *   spec §72-73).
  * Index (optional, after the last frame): "LGFI", u32 n, n x { u32 frame number, u64 byte offset of its record } for
  *   every keyframe, u32 CRC-32 of the entries; then a 16-byte trailer at the very end of the file:
  *   u64 index offset, u32 n, "LGFX". A player reads the trailer with one ranged read to seek; a file without an index
@@ -34,7 +38,7 @@
 #include "logos_pack.h"
 
 #define LGF_HDR 64
-#define LGF_VERSION 2
+#define LGF_VERSION 3
 #define LGF_TRAILER 16
 
 enum { LGF_RGB = 0, LGF_YUV444 = 1, LGF_PLANAR = 2, LGF_GRAY = 3 };
@@ -70,7 +74,7 @@ void lgf_close_read(lgf_reader *rd);                        /* frees rd, not f *
 
 /* Pictures as the tools exchange them: ffmpeg's rawvideo layout for the header's pixel format, planes back to back,
  * no padding: RGB rgb24; YUV444 yuv444p (Y, U, V planes); PLANAR yuv420p / yuv422p (chroma ceil(W / 2^csx) x
- * ceil(H / 2^csy)); GRAY gray. lgf_picture_bytes gives its size; lgf_plane_dims the size of plane p (0 Y, 1 U, 2 V). */
+ * ceil(H / 2^csy)); GRAY gray. 10 bits: the same planes with 16-bit little-endian samples (yuv420p10le, gray10le ...). lgf_picture_bytes gives its size; lgf_plane_dims the size of plane p (0 Y, 1 U, 2 V). */
 const char *lgf_pix_fmt(const lgf_header *h);  /* ffmpeg name of the picture format ("rgb24", "yuv420p", ...) */
 size_t lgf_picture_bytes(const lgf_header *h);
 int    lgf_planes(const lgf_header *h);       /* 1 (RGB: one interleaved plane; GRAY) or 3 */

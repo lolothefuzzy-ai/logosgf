@@ -108,7 +108,7 @@ void main() { gl_FragColor = vec4(texture2D(ty, vec2(gl_FragCoord.x, ls.y - gl_F
   return { rgba: true, kind: '2D canvas', colour: C, draw(buf) { ctx.putImageData(new ImageData(new Uint8ClampedArray(buf), w, h), 0, 0); } };
 }
 function formatNote(hdr, C) {
-  const parts = [`${hdr.pixFmt} (${hdr.layoutName})`];
+  const parts = [`${hdr.pixFmt} (${hdr.layoutName}${hdr.depth > 8 ? ', 10 bits decoded, shown rounded to 8' : ''})`];
   if (hdr.layout !== 0) parts.push(`${hdr.layout === 3 ? '' : (MATRIX_NAME[C.matrix] || 'BT.601') + (C.autoMatrix ? ' (assumed)' : '') + ', '}${C.full ? 'full' : 'limited'} range${C.autoRange ? ' (assumed)' : ''}`);
   const warn = [];
   if (!hdr.lossless) warn.push(hdr.flags & 2 ? 'samples truncated to 8 bits' : 'converted from another pixel format');

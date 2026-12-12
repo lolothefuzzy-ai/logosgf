@@ -2251,3 +2251,123 @@ holds 64 samples. Both are updated, carried across frames and reset at keyframes
 renormalised by halving, with no weighting. On top: the skip-linked "low pair unchanged" flag for tiles whose top 8 bits are
 unchanged. Entry point (one 4-symbol step or two binary steps) is chosen by decode timing in the build. Projected
 bits per pair (warm): nocturne 1.33, neon 1.26, cosmos 1.80, smithy 1.91, grain clips 1.94–2.00, never above raw.
+
+## 73. P5c: 10-bit sources stored losslessly (built)
+
+10-bit YUV and gray sources (yuv420p10, p010, yuv422p10, v210, yuv440p10, yuv444p10, gray10, ...) are now stored at 10
+bits, losslessly, without `--depth8`. Other depths above 8 bits (12-bit, 10-bit RGB) and 10-bit 4:1:1 are still refused
+unless `--depth8`. Code: `src/lowpair.c`, `include/lowpair.h`, `src/lgf.c`, `tools/lgf.c`.
+
+**Format.**
+- `.lgf` version 3 is written only for 10-bit files, with header byte 56 = 10. 8-bit files stay version 2, so existing
+  readers keep working.
+- Pictures are exchanged as ffmpeg's 10-bit planar formats (16-bit little-endian samples).
+- Frame record: `u32 base length | base | u8 flags (bit 0 key) | one low-pair record per plane`. The base is exactly
+  the 8-bit record of the top 8 bits (the `--depth8` file).
+- Plane record: `u8 mode (0 coded, 1 raw, +4 tile flags) | u32 bytes | payload`.
+
+**Low-pair coder (the §72 final design, integers only).**
+- One 4-symbol state per sample, with an adaptive range coder: 32-bit range, carry propagation.
+- Table chosen by enumeration:
+  - fine table: 64 activity bins (16×16 tiles, from the top-8 MED residual) × previous-frame pair × relative state;
+  - coarse table: 8 bins × previous pair × relative state, used until the fine entry holds 64 samples.
+- Entries start at 1 and gain +2 per symbol in both tables. When a total passes 4096, every entry is halved:
+  (e + 1) >> 1.
+- Tables carry across frames and reset on keyframes.
+- `range / total` is computed as `(range × ⌊2^32 / total⌋) >> 32`. The reciprocal table is per coder instance.
+- Skip-linked copy: tiles whose top 8 bits equal the previous frame's carry a "low pair unchanged" flag. The encoder
+  codes such a plane both with and without flags and keeps the smaller.
+- A plane that would code above 2 bits per pair is sent raw and leaves the tables unchanged.
+- Planes are coded in parallel. Plane jobs are claimed, never waited on unstarted, so WASM threads that start late
+  cannot deadlock.
+- The output is identical with any thread count, gcc or clang.
+
+**Halving limit**, bits per pair (`results/lowpair_limit.jsonl`, `scripts/lowpair_limit.sh`):
+
+| clip | 1024 | **4096** | 8192 | 32768 | 65000 |
+|---|---|---|---|---|---|
+| nocturne | 1.3251 | **1.3255** | 1.3260 | 1.3268 | 1.3271 |
+| neon | 1.2471 | **1.2478** | 1.2486 | 1.2498 | 1.2502 |
+| cosmos | 1.7969 | **1.7975** | 1.7977 | 1.7980 | 1.7981 |
+| sparkselevator | 1.9455 | **1.9435** | 1.9433 | 1.9432 | 1.9433 |
+| smithy | 1.9028 | **1.9041** | 1.9060 | 1.9097 | 1.9109 |
+| meridianshore | 1.8304 | **1.8284** | 1.8281 | 1.8282 | 1.8284 |
+| crowdrun | 2.0000 | **1.9985** | 1.9982 | 1.9981 | 1.9982 |
+
+Gradients and smithy prefer faster adaptation; grain prefers slower. 4096 is within 0.1% of the best on every clip.
+
+**Measured** (`results/p5c_bench.jsonl`, `scripts/p5c_bench.py`):
+- 8 AOM CTC 10-bit clips, as delivered (4:4:4) and converted to 4:2:0. 10 frames (4K: 3).
+- Every file was verified identical to its source.
+- FFV1 level 3 and x264 `-qp 0 -preset medium` were run on the same samples.
+- Decode speed is from `lgf verify` (4 threads); the top-8 column is the `--depth8` file.
+
+| clip | format | low pair, bits | LOGOS / raw 10-bit | / FFV1 | / x264 | decode fps (10-bit / top 8) |
+|---|---|---|---|---|---|---|
+| carmixed | 4:4:4 | 0.001 | 0.215 | 0.940 | **0.609** | 14.4 / 38.5 |
+| carmixed | 4:2:0 | 0.458 | 0.255 | 0.919 | 0.729 | 16.8 / 43.3 |
+| nocturne | 4:4:4 | 1.325 | 0.260 | 0.886 | 0.984 | 90.8 / 211.0 |
+| nocturne | 4:2:0 | 1.241 | 0.238 | 0.854 | 1.032 | 103.8 / 215.8 |
+| neon | 4:4:4 | 1.248 | 0.259 | 1.068 | 0.912 | 13.0 / 33.2 |
+| neon | 4:2:0 | 1.481 | 0.337 | 1.041 | 0.940 | 14.1 / 36.3 |
+| cosmos | 4:4:4 | 1.798 | 0.429 | 1.001 | 0.941 | 13.5 / 35.4 |
+| cosmos | 4:2:0 | 1.887 | 0.496 | 1.011 | 0.953 | 15.1 / 36.0 |
+| sparkselevator | 4:4:4 | 1.944 | 0.455 | 0.986 | 0.973 | 24.6 / 66.0 |
+| sparkselevator | 4:2:0 | 1.963 | 0.469 | 0.925 | 0.984 | 27.1 / 64.9 |
+| smithy | 4:4:4 | 1.904 | 0.381 | **0.650** | 1.046 | 10.8 / 34.2 |
+| smithy | 4:2:0 | 1.896 | 0.406 | **0.631** | 1.021 | 13.0 / 31.8 |
+| meridianshore | 4:4:4 | 1.828 | 0.424 | 1.076 | 0.958 | 2.5 / 7.1 |
+| meridianshore | 4:2:0 | 1.936 | 0.474 | 1.041 | 0.959 | 3.1 / 7.9 |
+| crowdrun | 4:4:4 | 1.998 | 0.631 | 1.012 | 0.891 | 3.0 / 7.4 |
+| crowdrun | 4:2:0 | 1.998 | 0.616 | 1.007 | 0.910 | 3.0 / 7.1 |
+
+- **Compression, total bytes:** 4:4:4 is **0.943× FFV1** and **0.903× x264**; 4:2:0 is **0.926× FFV1** and
+  **0.928× x264**. Per clip: 0.63–1.08× FFV1 and 0.61–1.05× x264. The §69 projection was 0.63–1.11× FFV1.
+- **Low pair against the §72 projection** (4:4:4, warm): equal or better on every clip.
+
+  | clip | built | projected |
+  |---|---|---|
+  | nocturne | 1.325 | 1.334 |
+  | neon | 1.248 | 1.258 |
+  | smithy | 1.904 | 1.911 |
+  | cosmos | 1.798 | 1.799 |
+  | meridianshore | 1.828 | 1.829 |
+  | sparkselevator | 1.944 | 1.943 |
+  | crowdrun | 1.998 | 1.998 |
+  | carmixed | 0.001 | 0.003 |
+
+  The build adapts per sample; the probe learned band by band. Grain stays at or below 2.00 bits per pair.
+- **4:2:0 chroma:** ffmpeg's downsampling averages samples, which creates real low bits even in carmixed (0.46 bits
+  per pair). The low pair costs more on 4:2:0 chroma than on 4:4:4 (neon 1.48 vs 1.25).
+- **Encode:** 8–36% more time than the top 8 bits alone (neon 0.25 vs 0.19 s per frame; 4K 1.6 vs 1.5 s).
+- **Decode is the open cost:** 0.35–0.45× the speed of the top 8 bits (neon 1080p 4:4:4: 13.0 vs 33.2 fps; 4:2:0:
+  14.1 vs 36.3).
+  - The low pair costs about 17–19 ns per sample on one thread here, against about 12 ns per sample for the whole
+    8-bit layer.
+  - Ablation per sample: fixed per-frame work (activity, tile compare, copies) 2 ns, loop 1 ns, contexts and table
+    updates 6 ns, range decoding 10 ns.
+  - Tried and rejected, with no speed gain, output unchanged or within 0.01%:
+    - four interleaved row coders on a diagonal;
+    - table updates delayed by 8 samples;
+    - one 64-bit word per table (kept: it is simpler);
+    - conditional-move symbol selection (slower).
+  - The reciprocal instead of a division gave about 10%.
+  - The adaptive coder is serial per plane: one division-free multiply chain per sample, with table reads that depend
+    on the last update.
+
+**Checks.**
+- Unit tests cover every 10-bit layout at odd sizes: keyframes and seeking, static and low-pair-only regions,
+  identical bytes at 1 and 4 threads, samples above 1023 refused, damaged and cut records, and version rules.
+- ASan+UBSan damage fuzz includes mutations of the low-pair section alone. TSan covers threaded encode and decode.
+  Results in PREFLIGHT C6.
+- The browser decoder (WASM, one thread) matches the CLI on 4:2:0, 4:2:2, 4:4:0, 4:4:4, gray and p010 files: the
+  player shows 10-bit samples rounded to 8, min(255, (v + 2) >> 2).
+- Test-window end to end: 10-bit 4:4:4, 4:2:0 and 4:4:0 sources are lossless, verified and played (threaded decoder);
+  10-bit RGB is refused without the 8-bit option; 0 page errors.
+
+**Next (decode speed, PREFLIGHT C13):**
+- (a) Pipeline the low pair of frame t with the base layer of frame t+1, which are independent: throughput up to the
+  slower of the two.
+- (b) Per-frame static tables from the carried counts with interleaved rANS, like the 8-bit layer. This loses
+  within-frame adaptation; measure first (§72: cold vs warm 1–3% on gradients).
+- (c) Slices within a plane, each starting from the frame's tables. This changes the model; measure first.

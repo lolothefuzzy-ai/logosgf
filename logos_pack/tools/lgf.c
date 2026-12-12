@@ -5,8 +5,10 @@
  *       OUT "-" = stdout.
  *       Layout (presort, --layout auto): the source's pixel format decides how it is stored, without conversion:
  *         yuv420p / nv12 / yuv422p / yuv440p / yuv411p (and yuvj*) -> PLANAR; yuv444p -> YUV444; gray -> GRAY;
- *         8-bit RGB formats -> RGB. More than 8 bits per sample: refused (--depth8 stores the top 8 bits, marked as
- *         truncated). Alpha or other formats: converted to RGB, marked as converted. --layout rgb: always rgb24.
+ *         8-bit RGB formats -> RGB. 10-bit YUV and gray (yuv420p10, p010, yuv422p10, v210, yuv444p10, gray10 ...) ->
+ *         the same layouts at 10 bits, lossless (spec §73). Other depths above 8 bits (12-bit, 10-bit RGB): refused
+ *         (--depth8 stores the top 8 bits of any of these, marked as truncated). Alpha or other formats: converted to
+ *         RGB, marked as converted. --layout rgb: always rgb24.
  *       --key auto (default): keyframe once the bytes since the last one reach 10x its size, at least 1 s and at
  *       most 10 s apart; 0 = first frame only; N = every N frames.
  *   lgf decode IN.lgf OUT [--frames N] [--threads N]   OUT: "-" or .rgb / .yuv / .raw: raw pictures in the file's pixel
@@ -143,6 +145,24 @@ static int high_depth(const char *pf) { /* more than 8 bits per sample */
     }
     return 0;
 }
+/* 10-bit formats stored natively (spec §73): the 10-bit planar format requested from ffmpeg (exact: p010 / v210 ... only
+   repack or shift) and the layout */
+static const route ROUTES10[] = {
+    {"yuv420p10", "yuv420p10le", LGF_PLANAR, 1, 1, 0, 0, NULL}, {"p010", "yuv420p10le", LGF_PLANAR, 1, 1, 0, 0, NULL},
+    {"yuv422p10", "yuv422p10le", LGF_PLANAR, 1, 0, 0, 0, NULL}, {"p210", "yuv422p10le", LGF_PLANAR, 1, 0, 0, 0, NULL},
+    {"y210", "yuv422p10le", LGF_PLANAR, 1, 0, 0, 0, NULL}, {"v210", "yuv422p10le", LGF_PLANAR, 1, 0, 0, 0, NULL},
+    {"yuv440p10", "yuv440p10le", LGF_PLANAR, 0, 1, 0, 0, NULL},
+    {"yuv444p10", "yuv444p10le", LGF_YUV444, 0, 0, 0, 0, NULL}, {"p410", "yuv444p10le", LGF_YUV444, 0, 0, 0, 0, NULL},
+    {"xv30", "yuv444p10le", LGF_YUV444, 0, 0, 0, 0, NULL},
+    {"gray10", "gray10le", LGF_GRAY, 0, 0, 0, 0, NULL},
+    {NULL, NULL, 0, 0, 0, 0, 0, NULL}};
+static const route *route10(const char *pf) { /* exact name, or the name + "le" / "be" */
+    for (const route *r = ROUTES10; r->src; r++) {
+        const size_t n = strlen(r->src);
+        if (!strncmp(pf, r->src, n) && (!pf[n] || !strcmp(pf + n, "le") || !strcmp(pf + n, "be"))) return r;
+    }
+    return NULL;
+}
 static int is_rgb(const char *pf) { return strstr(pf, "rgb") || strstr(pf, "bgr") || !strncmp(pf, "gbr", 3); }
 static const route *find_route(const char *pf) { for (const route *r = ROUTES; r->src; r++) if (!strcmp(r->src, pf)) return r; return NULL; }
 /* 8-bit version of a high-depth format (for --depth8) */
@@ -184,7 +204,11 @@ static const route *presort(const vinfo *v, const char *lo, int depth8, lgf_head
         rt = find_route("rgb24");
         if (strcmp(v->pix, "rgb24") && strcmp(v->pix, "bgr24") && strcmp(v->pix, "gbrp")) { h->flags |= LGF_F_CONVERTED; *note = "converted to RGB (--layout rgb)"; }
     } else if (lo && strcmp(lo, "auto")) die("--layout must be auto or rgb");
-    else if (high_depth(v->pix)) {
+    else if (high_depth(v->pix) && !depth8 && (rt = route10(v->pix))) {
+        h->layout = (uint8_t)rt->layout; h->csx = (uint8_t)rt->csx; h->csy = (uint8_t)rt->csy;
+        set_colour(h, v, rt->full); h->depth = 10;
+        return rt;
+    } else if (high_depth(v->pix)) {
         if (!depth8) return &REFUSE_DEPTH;
         rt = route8(v->pix);
         h->flags |= LGF_F_TRUNCATED; snprintf(why, 160, "%s truncated to 8 bits per sample (the top 8 bits)", v->pix);
@@ -252,8 +276,8 @@ static int cmd_encode(int argc, char **argv) {
     char why[160] = ""; const char *note = NULL;
     const route *rt = presort(&v, lo, flag(argc, argv, "--depth8"), &hd, &note, why);
     if (rt == &REFUSE_DEPTH) {
-        fprintf(stderr, "lgf: the source has more than 8 bits per sample (%s); LOGOS stores 8 bits today, so it would not be "
-                        "lossless. --depth8 stores the top 8 bits anyway (marked as truncated).\n", v.pix);
+        fprintf(stderr, "lgf: the source has more than 8 bits per sample (%s); LOGOS stores 8 bits, and 10 bits for YUV and gray, so "
+                        "it would not be lossless. --depth8 stores the top 8 bits anyway (marked as truncated).\n", v.pix);
         return 3;
     }
     if (raw && strcmp(rt->req, v.pix)) die("raw input: --pix-fmt must be one of the stored formats (rgb24, yuv420p, yuv422p, yuv444p, gray, ...)");
@@ -308,9 +332,9 @@ static int cmd_encode(int argc, char **argv) {
     const uint64_t rgb_bytes = (uint64_t)v.w * v.h * 3 * (uint64_t)n;
     if (flag(argc, argv, "--json")) {
         printf("{\"frames\":%ld,\"width\":%d,\"height\":%d,\"fps\":\"%u/%u\",\"keyframes\":%ld,\"raw_bytes\":%llu,\"rgb_bytes\":%llu,\"lgf_bytes\":%llu,"
-               "\"ratio\":%.4f,\"ratio_rgb\":%.4f,\"encode_s\":%.3f,\"wall_s\":%.3f,\"encode_fps\":%.2f,\"layout\":\"%s\",\"pix_fmt\":\"%s\",\"source_pix_fmt\":",
+               "\"ratio\":%.4f,\"ratio_rgb\":%.4f,\"encode_s\":%.3f,\"wall_s\":%.3f,\"encode_fps\":%.2f,\"layout\":\"%s\",\"depth\":%d,\"pix_fmt\":\"%s\",\"source_pix_fmt\":",
                n, v.w, v.h, v.fn, v.fd, keys, (unsigned long long)raw_bytes, (unsigned long long)rgb_bytes, (unsigned long long)ctr,
-               (double)raw_bytes / ctr, (double)rgb_bytes / ctr, tenc, tall, n / tenc, layout_name(hd.layout), lgf_pix_fmt(&hd));
+               (double)raw_bytes / ctr, (double)rgb_bytes / ctr, tenc, tall, n / tenc, layout_name(hd.layout), hd.depth, lgf_pix_fmt(&hd));
         json_str(stdout, v.pix);
         printf(",\"lossless\":%s,\"note\":", hd.flags & (LGF_F_TRUNCATED | LGF_F_CONVERTED) ? "false" : "true");
         if (note) json_str(stdout, note); else printf("null");
@@ -472,11 +496,11 @@ static int cmd_probe(int argc, char **argv) {
         char why[160] = ""; const char *note = NULL;
         const route *rt = presort(&v, P[i].lo, P[i].d8, &h, &note, why);
         fprintf(o, "%s\"%s\":", first ? "" : ",", P[i].key); first = 0;
-        if (rt == &REFUSE_DEPTH) { fputs("{\"refused\":true,\"note\":\"more than 8 bits per sample: not stored losslessly yet (use the 8-bit option)\"}", o); continue; }
+        if (rt == &REFUSE_DEPTH) { fputs("{\"refused\":true,\"note\":\"this bit depth is not stored losslessly yet (8 bits, and 10 bits for YUV and gray; use the 8-bit option)\"}", o); continue; }
         fprintf(o, "{\"refused\":false,\"layout\":\"%s\",\"pix_fmt\":\"%s\",\"frame_bytes\":%llu,\"lossless\":%s,\"note\":", layout_name(h.layout),
                 lgf_pix_fmt(&h), (unsigned long long)lgf_picture_bytes(&h), h.flags & (LGF_F_TRUNCATED | LGF_F_CONVERTED) ? "false" : "true");
         if (note) json_str(o, note); else fputs("null", o);
-        fprintf(o, ",\"matrix\":%d,\"range\":%d,\"primaries\":%d,\"transfer\":%d,\"chroma_loc\":%d}", h.matrix, h.range, h.primaries, h.transfer, h.chroma_loc);
+        fprintf(o, ",\"matrix\":%d,\"range\":%d,\"primaries\":%d,\"transfer\":%d,\"chroma_loc\":%d,\"depth\":%d}", h.matrix, h.range, h.primaries, h.transfer, h.chroma_loc, h.depth);
     }
     fputs("}}\n", o);
     return 0;

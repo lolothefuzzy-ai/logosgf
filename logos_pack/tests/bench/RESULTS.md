@@ -284,6 +284,43 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## P5c built: 10-bit sources stored losslessly (Dec 2026; spec §73)
+
+`lgf encode` now keeps all 10 bits of 10-bit YUV and gray sources: the top 8 bits through the 8-bit codec, the low
+pair through `src/lowpair.c` (the §72 final key, adaptive range coder). `.lgf` version 3, 10-bit files only.
+8 AOM CTC 10-bit clips, as delivered (4:4:4) and converted to 4:2:0, 10 frames (4K: 3), every file verified identical
+to its source. FFV1 level 3 and x264 `-qp 0 -preset medium` on the same samples. Decode fps from `lgf verify`
+(4 threads); the top-8 column is the `--depth8` file. `results/p5c_bench.jsonl`, `scripts/p5c_bench.py`.
+
+| clip | format | low pair, bits | LOGOS / raw 10-bit | / FFV1 | / x264 | decode fps (10-bit / top 8) |
+|---|---|---|---|---|---|---|
+| carmixed | 4:4:4 | 0.001 | 0.215 | 0.940 | **0.609** | 14.4 / 38.5 |
+| carmixed | 4:2:0 | 0.458 | 0.255 | 0.919 | 0.729 | 16.8 / 43.3 |
+| nocturne | 4:4:4 | 1.325 | 0.260 | 0.886 | 0.984 | 90.8 / 211.0 |
+| nocturne | 4:2:0 | 1.241 | 0.238 | 0.854 | 1.032 | 103.8 / 215.8 |
+| neon | 4:4:4 | 1.248 | 0.259 | 1.068 | 0.912 | 13.0 / 33.2 |
+| neon | 4:2:0 | 1.481 | 0.337 | 1.041 | 0.940 | 14.1 / 36.3 |
+| cosmos | 4:4:4 | 1.798 | 0.429 | 1.001 | 0.941 | 13.5 / 35.4 |
+| cosmos | 4:2:0 | 1.887 | 0.496 | 1.011 | 0.953 | 15.1 / 36.0 |
+| sparkselevator | 4:4:4 | 1.944 | 0.455 | 0.986 | 0.973 | 24.6 / 66.0 |
+| sparkselevator | 4:2:0 | 1.963 | 0.469 | 0.925 | 0.984 | 27.1 / 64.9 |
+| smithy | 4:4:4 | 1.904 | 0.381 | **0.650** | 1.046 | 10.8 / 34.2 |
+| smithy | 4:2:0 | 1.896 | 0.406 | **0.631** | 1.021 | 13.0 / 31.8 |
+| meridianshore | 4:4:4 | 1.828 | 0.424 | 1.076 | 0.958 | 2.5 / 7.1 |
+| meridianshore | 4:2:0 | 1.936 | 0.474 | 1.041 | 0.959 | 3.1 / 7.9 |
+| crowdrun | 4:4:4 | 1.998 | 0.631 | 1.012 | 0.891 | 3.0 / 7.4 |
+| crowdrun | 4:2:0 | 1.998 | 0.616 | 1.007 | 0.910 | 3.0 / 7.1 |
+
+- **Totals:** 4:4:4 **0.943× FFV1**, **0.903× x264**; 4:2:0 **0.926× FFV1**, **0.928× x264**. Per clip 0.63–1.08×
+  FFV1, 0.61–1.05× x264 (§69 projection: 0.63–1.11× FFV1).
+- **Low pair vs the §72 projection:** equal or better on every clip (nocturne 1.325 vs 1.334, neon 1.248 vs 1.258,
+  smithy 1.904 vs 1.911); grain stays at or below 2.00 bits per pair.
+- **Halving limit 4096:** within 0.1% of the best limit on every clip (`results/lowpair_limit.jsonl`,
+  `scripts/lowpair_limit.sh`).
+- **Encode:** +8–36% over the top 8 bits alone.
+- **Decode (open, PREFLIGHT C13):** 0.35–0.45× the top-8 speed. The low pair costs 17–19 ns per sample on one
+  thread (range decoding 10, contexts and updates 6, loop 1, per-frame work 2).
+
 ## Low pair by section (Dec 2026; spec §72, P5c design)
 
 Bits per sample of the 10-bit low pair (raw 2.00). Sections are 64×64 blocks; activity is the decoder-visible

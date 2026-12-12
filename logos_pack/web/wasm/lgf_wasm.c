@@ -1,5 +1,6 @@
 /* Browser decoder: one .lgf frame record in, the picture out in the file's own pixel format (lgf_picture_bytes:
- * rgb24, or Y / U / V planes), for WebGL upload; or RGBA for the 2D-canvas fallback. Built with web/wasm/build.sh in
+ * rgb24, or Y / U / V planes), for WebGL upload; or RGBA for the 2D-canvas fallback. 10-bit files are decoded in full
+ * (every frame verifies its low pairs) and shown at 8 bits: each sample rounded, min(255, (v + 2) >> 2). Built with web/wasm/build.sh in
  * two variants: lgfdec (one thread) and lgfdec_mt (pthreads: slice threads, needs a cross-origin isolated page).
  * Output is identical in both. */
 #include "lgf.h"
@@ -8,7 +9,7 @@
 #include <string.h>
 #include <emscripten.h>
 
-typedef struct { lgf_codec *k; lgf_header h; uint8_t *pic; size_t pb; } wdec;
+typedef struct { lgf_codec *k; lgf_header h; uint8_t *pic; size_t pb; uint8_t *wide; } wdec;  /* wide: 10-bit picture */
 
 /* hdr: the file's 64-byte header. Returns NULL if it is not a valid header or the decoder cannot be created. */
 EMSCRIPTEN_KEEPALIVE wdec *wd_open(const uint8_t *hdr, int threads) {
@@ -22,14 +23,19 @@ EMSCRIPTEN_KEEPALIVE wdec *wd_open(const uint8_t *hdr, int threads) {
 #else
     (void)threads;
 #endif
-    d->k = lgf_codec_create(&d->h, &cfg); d->pb = lgf_picture_bytes(&d->h); d->pic = (uint8_t *)malloc(d->pb);
-    if (!d->k || !d->pic) { lgf_codec_destroy(d->k); free(d->pic); free(d); return NULL; }
+    d->k = lgf_codec_create(&d->h, &cfg);
+    lgf_header h8 = d->h; h8.depth = 8; d->pb = lgf_picture_bytes(&h8); d->pic = (uint8_t *)malloc(d->pb);
+    if (d->h.depth > 8) d->wide = (uint8_t *)malloc(2 * d->pb);
+    if (!d->k || !d->pic || (d->h.depth > 8 && !d->wide)) { lgf_codec_destroy(d->k); free(d->pic); free(d->wide); free(d); return NULL; }
     return d;
 }
 EMSCRIPTEN_KEEPALIVE int wd_picture_bytes(wdec *d) { return (int)d->pb; }
 /* the picture (lgf_picture_bytes, the file's pixel format), or NULL if the frame is damaged */
 EMSCRIPTEN_KEEPALIVE const uint8_t *wd_decode(wdec *d, const uint8_t *in, int len) {
-    return lgf_codec_decode(d->k, in, (size_t)len, d->pic) ? d->pic : NULL;
+    if (!d->wide) return lgf_codec_decode(d->k, in, (size_t)len, d->pic) ? d->pic : NULL;
+    if (!lgf_codec_decode(d->k, in, (size_t)len, d->wide)) return NULL;
+    for (size_t i = 0; i < d->pb; i++) { const unsigned v = ((unsigned)d->wide[2 * i] | (unsigned)d->wide[2 * i + 1] << 8) + 2; d->pic[i] = (uint8_t)(v > 1023 ? 255 : v >> 2); }
+    return d->pic;
 }
 
 /* 2D-canvas fallback: the last picture as RGBA. YUV uses the file's matrix and range (unknown: BT.709 from 720 lines,
@@ -74,7 +80,7 @@ EMSCRIPTEN_KEEPALIVE void wd_rgba(wdec *d, uint8_t *o) {
 }
 EMSCRIPTEN_KEEPALIVE int wd_error(wdec *d) { return lgf_codec_error(d->k); }
 EMSCRIPTEN_KEEPALIVE void wd_reset(wdec *d) { lgf_codec_reset(d->k); }
-EMSCRIPTEN_KEEPALIVE void wd_destroy(wdec *d) { if (d) { lgf_codec_destroy(d->k); free(d->pic); free(d); } }
+EMSCRIPTEN_KEEPALIVE void wd_destroy(wdec *d) { if (d) { lgf_codec_destroy(d->k); free(d->pic); free(d->wide); free(d); } }
 EMSCRIPTEN_KEEPALIVE int wd_threads(void) {
 #ifdef LP_THREADS
     return 1;
