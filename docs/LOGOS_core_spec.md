@@ -2126,3 +2126,29 @@ Within 0.6% of the best single form on every clip; never above raw.
 
 Kept for P5c: the skip-linked copy flag on top of the two modes (cheap: one flag per unchanged tile, decoder-known
 trigger). A content-addressed store for low pairs: not worth it (identity only finds what the skip map already finds).
+
+**Coarse buckets + position within the bucket** (`results/lowpair_bucket_pos.jsonl`, `results/lowpair_cold.jsonl`,
+`scripts/lowpair_bucket_pos.py`, `scripts/lowpair_cold.py`). Key = activity bucket (3 bits) + position inside it
+(3 bits), activity per 16×16 tile. Warm: models carried across frames (learned from previous frames). Cold: reset every
+frame, as at a keyframe, learned band by band. Fine model's prior = its coarse bucket (64 pseudo-samples).
+
+| clip | warm: 8 buckets | 128 buckets | 8 × 8 positions | 8 interpolated | cold: 8 buckets | 64 buckets | 8 × 8, coarse prior |
+|---|---|---|---|---|---|---|---|
+| carmixed | 0.000 | 0.000 | 0.000 | 0.000 | 0.033 | 0.053 | **0.033** |
+| nocturne | 1.400 | 1.341 | 1.342 | 1.388 | 1.428 | 1.387 | **1.379** |
+| neon | 1.370 | 1.274 | 1.277 | 1.351 | 1.356 | 1.272 | **1.271** |
+| cosmos | 1.810 | 1.798 | 1.798 | 1.807 | 1.819 | 1.810 | **1.808** |
+| meridianshore | 1.833 | 1.828 | 1.828 | 1.832 | 1.834 | 1.829 | **1.829** |
+| sparkselevator | 1.946 | 1.942 | 1.942 | 1.946 | 1.948 | 1.946 | **1.945** |
+| smithy | 1.967 | 1.964 | 1.964 | 1.967 | 1.968 | 1.966 | **1.965** |
+| crowdrun | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 | **1.998** |
+
+- The position key carries the gain: 8 × 8 matches 128 plain buckets within 0.003 warm, and beats 8 buckets by up to
+  6% (neon 1.356 → 1.271 cold). 16×16 tiles beat 64×64 sections on gradients (neon 1.277 vs 1.315 warm).
+- The coarse prior is what the split adds over a flat 64-level key: at a cold start it is never worse and recovers
+  sparse buckets (nocturne −0.6%, carmixed 0.053 → 0.033). With warm models it changes nothing.
+- Interpolating between neighbouring bucket models instead of keying the position recovers little (neon 1.351 vs
+  1.277): the relation between activity and the low pair is not linear between bucket centres.
+
+P5c mode (b) uses this key: 8 activity buckets × 8 positions (16×16 tiles) × relative state, fine models seeded from
+their bucket, carried across frames and reset at keyframes.
