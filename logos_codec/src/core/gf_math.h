@@ -32,14 +32,8 @@ extern LOGOS_ALIGNAS(64) uint8_t LOGOS_GF16_BYTE_MUL[16][256];
 /* Thread-safe / idempotent initialization of all GF8 & GF16 tables */
 void logos_gf_init(void);
 
-/* 3-bit and 4-bit parity helpers */
+/* 3-bit parity helper */
 static inline uint8_t logos_parity3(uint8_t v) {
-    v ^= v >> 2;
-    v ^= v >> 1;
-    return (uint8_t)(v & 1u);
-}
-
-static inline uint8_t logos_parity4(uint8_t v) {
     v ^= v >> 2;
     v ^= v >> 1;
     return (uint8_t)(v & 1u);

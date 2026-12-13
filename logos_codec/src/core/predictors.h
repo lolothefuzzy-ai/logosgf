@@ -26,42 +26,38 @@ static inline uint8_t logos_zz8_dec(uint8_t z) {
     return (uint8_t)((z >> 1) ^ (uint8_t)(-(int8_t)(z & 1u)));
 }
 
-/* LOCO-I Median Edge Detector (MED) */
+/* LOCO-I Median Edge Detector (MED) — branchless clamp(L + T - TL, min(L,T), max(L,T)) */
 static inline uint8_t logos_med_p(uint8_t L, uint8_t T, uint8_t TL) {
-    uint8_t mx = (L > T) ? L : T;
-    uint8_t mn = (L < T) ? L : T;
-    if (TL >= mx) return mn;
-    if (TL <= mn) return mx;
-    return (uint8_t)(L + T - TL);
+    int l = (int)L, t = (int)T;
+    int mn = (l < t) ? l : t;
+    int mx = (l > t) ? l : t;
+    int p  = l + t - (int)TL;
+    if (p < mn) p = mn;
+    if (p > mx) p = mx;
+    return (uint8_t)p;
 }
 
-/* Encode/Decode an N x N 2D tile into/from ZigZag MED residuals */
+/* Encode/Decode an N x N 2D tile into/from ZigZag MED residuals (no branches inside inner loop) */
 static inline void logos_med_encode_tile(const uint8_t *src, uint8_t *res_out, int N) {
-    for (int r = 0; r < N; r++) {
-        const uint8_t *row = src + r * N;
-        uint8_t *out = res_out + r * N;
-        for (int c = 0; c < N; c++) {
-            uint8_t pred;
-            if (r == 0 && c == 0) pred = 0u;
-            else if (r == 0)      pred = row[c - 1];
-            else if (c == 0)      pred = src[(r - 1) * N];
-            else                  pred = logos_med_p(row[c - 1], src[(r - 1) * N + c], src[(r - 1) * N + c - 1]);
-            out[c] = logos_zz8_enc((uint8_t)(row[c] - pred));
+    res_out[0] = src[0];
+    for (int c = 1; c < N; c++) res_out[c] = logos_zz8_enc((uint8_t)(src[c] - src[c - 1]));
+    for (int r = 1; r < N; r++) {
+        int r0 = r * N, p0 = (r - 1) * N;
+        res_out[r0] = logos_zz8_enc((uint8_t)(src[r0] - src[p0]));
+        for (int c = 1; c < N; c++) {
+            res_out[r0 + c] = logos_zz8_enc((uint8_t)(src[r0 + c] - logos_med_p(src[r0 + c - 1], src[p0 + c], src[p0 + c - 1])));
         }
     }
 }
 
 static inline void logos_med_decode_tile(const uint8_t *res_in, uint8_t *dst, int N) {
-    for (int r = 0; r < N; r++) {
-        const uint8_t *in = res_in + r * N;
-        uint8_t *row = dst + r * N;
-        for (int c = 0; c < N; c++) {
-            uint8_t pred;
-            if (r == 0 && c == 0) pred = 0u;
-            else if (r == 0)      pred = row[c - 1];
-            else if (c == 0)      pred = dst[(r - 1) * N];
-            else                  pred = logos_med_p(row[c - 1], dst[(r - 1) * N + c], dst[(r - 1) * N + c - 1]);
-            row[c] = (uint8_t)(pred + logos_zz8_dec(in[c]));
+    dst[0] = res_in[0];
+    for (int c = 1; c < N; c++) dst[c] = (uint8_t)(dst[c - 1] + logos_zz8_dec(res_in[c]));
+    for (int r = 1; r < N; r++) {
+        int r0 = r * N, p0 = (r - 1) * N;
+        dst[r0] = (uint8_t)(dst[p0] + logos_zz8_dec(res_in[r0]));
+        for (int c = 1; c < N; c++) {
+            dst[r0 + c] = (uint8_t)(logos_med_p(dst[r0 + c - 1], dst[p0 + c], dst[p0 + c - 1]) + logos_zz8_dec(res_in[r0 + c]));
         }
     }
 }

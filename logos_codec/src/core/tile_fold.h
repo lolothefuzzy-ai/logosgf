@@ -23,11 +23,24 @@ void    logos_pred16_fwd(const uint8_t in_tile[256], uint8_t pred_id, uint8_t ou
 void    logos_pred16_inv(const uint8_t in_res[256], uint8_t pred_id, uint8_t out_tile[256]);
 uint8_t logos_select_pred16(const uint8_t in_tile[256], uint64_t *best_energy_out);
 
-/* Sectioned 16x16 CLZ Rice & RLE-Rice */
-size_t logos_enc_rice_256(const uint8_t d[256], uint8_t k, uint8_t *out, size_t cap);
-bool   logos_dec_rice_256(const uint8_t *in, size_t max_len, uint8_t k, uint8_t d[256], size_t *used);
-size_t logos_enc_rle_rice_256(const uint8_t d[256], uint8_t k, uint8_t *out, size_t cap);
-bool   logos_dec_rle_rice_256(const uint8_t *in, size_t max_len, uint8_t k, uint8_t d[256], size_t *used);
+/* Unified Sectioned CLZ Rice & RLE-Rice (N-generic: 64, 256, 1024) */
+size_t logos_enc_rice_n(const uint8_t *d, int n_sym, uint8_t k, uint8_t *out, size_t cap);
+bool   logos_dec_rice_n(const uint8_t *in, size_t max_len, int n_sym, uint8_t k, uint8_t *d, size_t *used);
+size_t logos_enc_rle_rice_n(const uint8_t *d, int n_sym, uint8_t k, uint8_t *out, size_t cap);
+bool   logos_dec_rle_rice_n(const uint8_t *in, size_t max_len, int n_sym, uint8_t k, uint8_t *d, size_t *used);
+
+static inline size_t logos_enc_rice_256(const uint8_t d[256], uint8_t k, uint8_t *out, size_t cap) {
+    return logos_enc_rice_n(d, 256, k, out, cap);
+}
+static inline bool logos_dec_rice_256(const uint8_t *in, size_t max_len, uint8_t k, uint8_t d[256], size_t *used) {
+    return logos_dec_rice_n(in, max_len, 256, k, d, used);
+}
+static inline size_t logos_enc_rle_rice_256(const uint8_t d[256], uint8_t k, uint8_t *out, size_t cap) {
+    return logos_enc_rle_rice_n(d, 256, k, out, cap);
+}
+static inline bool logos_dec_rle_rice_256(const uint8_t *in, size_t max_len, uint8_t k, uint8_t d[256], size_t *used) {
+    return logos_dec_rle_rice_n(in, max_len, 256, k, d, used);
+}
 
 /* Quad-Adaptive 16x16 -> 4x(8x8) GF(16) / GF(8) / SWAR GF(4) / SWAR GF(2) tile codec
  * `allow_gray = true` enables 1-bit Gray-code bitplane conditioning (strictly for raw 0xD1, NEVER post-MED) */

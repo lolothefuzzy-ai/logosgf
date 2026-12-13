@@ -266,6 +266,18 @@ void logos_simd_gmv_delta_ct_inv(
     }
 }
 
+void logos_simd_gmv_delta_1ch_inv(const uint8_t *p, const uint8_t *t, uint8_t *r, size_t n_sym) {
+    size_t i = 0;
+#if defined(__AVX2__)
+    for (; i + 32u <= n_sym; i += 32u) {
+        __m256i d = avx2_zz8_dec(_mm256_loadu_si256((const __m256i *)(t + i)));
+        __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+        _mm256_storeu_si256((__m256i *)(r + i), _mm256_add_epi8(v, d));
+    }
+#endif
+    for (; i < n_sym; i++) r[i] = (uint8_t)(p[i] + zz8_dec_s(t[i]));
+}
+
 /* ============================================================================
  * 3. AVX2 BGRA32 OPAQUE ALPHA SCAN & PLANAR EXTRACT / WRITE
  * ============================================================================ */

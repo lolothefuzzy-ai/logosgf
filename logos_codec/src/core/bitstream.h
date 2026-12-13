@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <string.h>
 
 /* ============================================================================
  * Unified Little-Endian Load/Store & Bounds-Checked 64-Bit CLZ Bitstream
@@ -68,11 +69,8 @@ static inline void logos_bw_drain(logos_bw_t *bw) {
             bw->overflow = true;
             return;
         }
-        uint32_t w = (uint32_t)(bw->acc >> bw->nbits);
-        bw->buf[bw->pos + 0] = (uint8_t)(w >> 24);
-        bw->buf[bw->pos + 1] = (uint8_t)(w >> 16);
-        bw->buf[bw->pos + 2] = (uint8_t)(w >> 8);
-        bw->buf[bw->pos + 3] = (uint8_t)(w);
+        uint32_t be = logos_bswap32((uint32_t)(bw->acc >> bw->nbits));
+        memcpy(bw->buf + bw->pos, &be, 4u);
         bw->pos += 4u;
     }
 }
@@ -81,6 +79,13 @@ static inline void logos_bw_put(logos_bw_t *bw, uint32_t val, int n) {
     if (n <= 0) return;
     uint64_t mask = (n >= 32) ? 0xFFFFFFFFULL : ((1ULL << n) - 1ULL);
     bw->acc = (bw->acc << n) | ((uint64_t)val & mask);
+    bw->nbits += n;
+    if (bw->nbits >= 32) logos_bw_drain(bw);
+}
+
+/* Fast masked put when caller guarantees 1 <= n <= 24 and val already fits in n bits */
+static inline void logos_bw_put_raw(logos_bw_t *bw, uint32_t val, int n) {
+    bw->acc = (bw->acc << n) | (uint64_t)val;
     bw->nbits += n;
     if (bw->nbits >= 32) logos_bw_drain(bw);
 }
@@ -123,6 +128,23 @@ typedef struct {
 } logos_br_t;
 
 static inline void logos_br_refill(logos_br_t *br) {
+    if (br->avail <= 56 && br->ptr + 8 <= br->end) {
+        uint64_t w;
+        memcpy(&w, br->ptr, 8u);
+        w = logos_bswap64(w);
+        if (br->avail == 0) {
+            br->bits  = w;
+            br->ptr  += 8;
+            br->avail = 64;
+        } else {
+            int bytes = (64 - br->avail) >> 3; /* 1..7 */
+            int drop  = 64 - (bytes << 3);     /* 8..56 */
+            br->bits |= (w >> drop) << (drop - br->avail);
+            br->ptr  += bytes;
+            br->avail += bytes << 3;
+        }
+        return;
+    }
     while (br->avail <= 56 && br->ptr < br->end) {
         br->bits |= ((uint64_t)(*br->ptr++)) << (56 - br->avail);
         br->avail += 8;

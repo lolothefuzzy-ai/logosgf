@@ -24,6 +24,7 @@ void logos_simd_gmv_delta_ct_inv(
     uint8_t *r0, uint8_t *r1, uint8_t *r2,
     size_t n_sym, uint8_t ct
 );
+void logos_simd_gmv_delta_1ch_inv(const uint8_t *p, const uint8_t *t, uint8_t *r, size_t n_sym);
 
 /* 3. AVX2 BGRA32 Opaque Alpha Scan & Planar Extract / Write (N = 8, 16, or 32) */
 bool logos_simd_bgra_is_opaque(const uint8_t *bgra, int width, int height, uint32_t stride);

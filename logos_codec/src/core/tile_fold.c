@@ -99,47 +99,71 @@ uint8_t logos_select_pred16(const uint8_t in[256], uint64_t *best_energy_out) {
 }
 
 /* ============================================================================
- * SECTIONED 16x16 CLZ RICE & RLE-RICE
+ * UNIFIED SECTIONED CLZ RICE & RLE-RICE (64, 256, 1024 SYMBOLS)
  * ============================================================================ */
 
-size_t logos_enc_rice_256(const uint8_t d[256], uint8_t k, uint8_t *out, size_t cap) {
+size_t logos_enc_rice_n(const uint8_t *d, int n_sym, uint8_t k, uint8_t *out, size_t cap) {
     if (cap < 2u) return cap + 1u;
     out[0] = d[0];
     logos_bw_t bw;
     logos_bw_init(&bw, out + 1, cap - 1u);
-    uint32_t mask = (1u << k) - 1u;
     if (k > 0u) {
-        for (int i = 1; i < 256; i++) logos_bw_put(&bw, d[i] & mask, (int)k);
+        uint32_t mask = (1u << k) - 1u;
+        int ki = (int)k;
+        for (int i = 1; i < n_sym; i++) logos_bw_put_raw(&bw, (uint32_t)d[i] & mask, ki);
     }
-    for (int i = 1; i < 256; i++) {
+    for (int i = 1; i < n_sym; i++) {
         uint8_t z = d[i], q = (uint8_t)(z >> k);
         if (q < 15u) {
-            if (q > 0u) logos_bw_put(&bw, (1u << q) - 1u, (int)q);
-            logos_bw_put(&bw, 0u, 1);
+            logos_bw_put_raw(&bw, ((1u << q) - 1u) << 1, (int)q + 1);
         } else {
-            logos_bw_put(&bw, 0x7FFFu, 15);
-            logos_bw_put(&bw, z, 8);
+            logos_bw_put_raw(&bw, 0x7FFFu, 15);
+            logos_bw_put_raw(&bw, z, 8);
         }
     }
     size_t n = 1u + logos_bw_flush(&bw);
     return bw.overflow ? (cap + 1u) : n;
 }
 
-bool logos_dec_rice_256(const uint8_t *in, size_t max_len, uint8_t k, uint8_t d[256], size_t *used) {
+bool logos_dec_rice_n(const uint8_t *in, size_t max_len, int n_sym, uint8_t k, uint8_t *d, size_t *used) {
     if (max_len < 1u) return false;
     d[0] = in[0];
     const uint8_t *sp = in + 1;
     logos_br_t br;
     logos_br_init(&br, sp, max_len - 1u);
-    if (k > 0u) {
-        for (int i = 1; i < 256; i++) d[i] = (uint8_t)logos_br_get(&br, (int)k);
+    if (k == 0u) {
+        for (int i = 1; i < n_sym; i++) {
+            uint32_t q = logos_br_unary15(&br);
+            d[i] = (q < 15u) ? (uint8_t)q : (uint8_t)logos_br_get(&br, 8);
+        }
     } else {
-        memset(d + 1, 0, 255);
-    }
-    for (int i = 1; i < 256; i++) {
-        uint32_t q = logos_br_unary15(&br);
-        if (q < 15u) d[i] = (uint8_t)((q << k) | d[i]);
-        else         d[i] = (uint8_t)logos_br_get(&br, 8);
+        int ki = (int)k;
+        int k8 = ki * 8;
+        int sh = 64 - ki;
+        int i = 1;
+        if (k8 <= 56) {
+            for (; i + 8 <= n_sym; i += 8) {
+                if (br.avail < k8) logos_br_refill(&br);
+                if (br.avail < k8) { br.underflow = true; break; }
+                uint64_t b = br.bits;
+                d[i + 0] = (uint8_t)(b >> sh); b <<= ki;
+                d[i + 1] = (uint8_t)(b >> sh); b <<= ki;
+                d[i + 2] = (uint8_t)(b >> sh); b <<= ki;
+                d[i + 3] = (uint8_t)(b >> sh); b <<= ki;
+                d[i + 4] = (uint8_t)(b >> sh); b <<= ki;
+                d[i + 5] = (uint8_t)(b >> sh); b <<= ki;
+                d[i + 6] = (uint8_t)(b >> sh); b <<= ki;
+                d[i + 7] = (uint8_t)(b >> sh); b <<= ki;
+                br.bits   = b;
+                br.avail -= k8;
+            }
+        }
+        for (; i < n_sym; i++) d[i] = (uint8_t)logos_br_get(&br, ki);
+        for (i = 1; i < n_sym; i++) {
+            uint32_t q = logos_br_unary15(&br);
+            if (q < 15u) d[i] = (uint8_t)((q << ki) | d[i]);
+            else         d[i] = (uint8_t)logos_br_get(&br, 8);
+        }
     }
     if (br.underflow) return false;
     size_t bits = (size_t)(br.ptr - sp) * 8u - (size_t)br.avail;
@@ -147,29 +171,28 @@ bool logos_dec_rice_256(const uint8_t *in, size_t max_len, uint8_t k, uint8_t d[
     return (*used <= max_len);
 }
 
-size_t logos_enc_rle_rice_256(const uint8_t d[256], uint8_t k, uint8_t *out, size_t cap) {
+size_t logos_enc_rle_rice_n(const uint8_t *d, int n_sym, uint8_t k, uint8_t *out, size_t cap) {
     if (cap < 2u) return cap + 1u;
     out[0] = d[0];
     logos_bw_t bw;
     logos_bw_init(&bw, out + 1, cap - 1u);
     uint32_t mask = (1u << k) - 1u;
+    int ki = (int)k;
     int i = 1;
-    while (i < 256) {
+    while (i < n_sym) {
         if (d[i] == 0u) {
             int r = 1;
-            while (i + r < 256 && d[i + r] == 0u && r < 64) r++;
-            logos_bw_put(&bw, (uint32_t)(r - 1), 7);
+            while (i + r < n_sym && d[i + r] == 0u && r < 64) r++;
+            logos_bw_put_raw(&bw, (uint32_t)(r - 1), 7);
             i += r;
         } else {
             uint8_t z = (uint8_t)(d[i] - 1u), q = (uint8_t)(z >> k);
-            logos_bw_put(&bw, 1u, 1);
             if (q < 15u) {
-                if (q > 0u) logos_bw_put(&bw, (1u << q) - 1u, (int)q);
-                logos_bw_put(&bw, 0u, 1);
-                if (k > 0u) logos_bw_put(&bw, z & mask, (int)k);
+                logos_bw_put_raw(&bw, ((1u << (q + 1u)) - 1u) << 1, (int)q + 2);
+                if (ki > 0) logos_bw_put_raw(&bw, (uint32_t)z & mask, ki);
             } else {
-                logos_bw_put(&bw, 0x7FFFu, 15);
-                logos_bw_put(&bw, z, 8);
+                logos_bw_put_raw(&bw, 0xFFFFu, 16);
+                logos_bw_put_raw(&bw, z, 8);
             }
             i++;
         }
@@ -178,26 +201,29 @@ size_t logos_enc_rle_rice_256(const uint8_t d[256], uint8_t k, uint8_t *out, siz
     return bw.overflow ? (cap + 1u) : n;
 }
 
-bool logos_dec_rle_rice_256(const uint8_t *in, size_t max_len, uint8_t k, uint8_t d[256], size_t *used) {
+bool logos_dec_rle_rice_n(const uint8_t *in, size_t max_len, int n_sym, uint8_t k, uint8_t *d, size_t *used) {
     if (max_len < 1u) return false;
     d[0] = in[0];
     const uint8_t *sp = in + 1;
     logos_br_t br;
     logos_br_init(&br, sp, max_len - 1u);
+    int ki = (int)k;
     int i = 1;
-    while (i < 256) {
-        uint32_t tag = logos_br_get(&br, 1);
-        if (br.underflow) return false;
-        if (tag == 0u) {
-            int r = (int)logos_br_get(&br, 6) + 1;
-            if (br.underflow) return false;
-            if (i + r > 256) r = 256 - i;
+    while (i < n_sym) {
+        if (br.avail < 24) logos_br_refill(&br);
+        if (br.avail == 0) { br.underflow = true; return false; }
+        if ((br.bits >> 63) == 0ULL) {
+            if (br.avail < 7) { br.underflow = true; return false; }
+            int r = (int)((br.bits >> 57) & 63ULL) + 1;
+            br.bits <<= 7; br.avail -= 7;
+            if (i + r > n_sym) r = n_sym - i;
             memset(d + i, 0, (size_t)r);
             i += r;
         } else {
+            br.bits <<= 1; br.avail -= 1;
             uint32_t q = logos_br_unary15(&br);
             uint8_t z = (q < 15u)
-                ? (uint8_t)((q << k) | (k > 0u ? logos_br_get(&br, (int)k) : 0u))
+                ? (uint8_t)((q << ki) | (ki > 0 ? logos_br_get(&br, ki) : 0u))
                 : (uint8_t)logos_br_get(&br, 8);
             if (br.underflow) return false;
             d[i++] = (uint8_t)(z + 1u);
@@ -519,6 +545,29 @@ static bool dec_gf8_plane(uint8_t mode, const uint8_t *in, size_t max_len, int N
     return false;
 }
 
+static void pack_nibble_rc(const uint8_t *R, const uint8_t *C, int N, uint8_t *dst) {
+    int half = N / 2;
+    for (int i = 0; i < half; i++) {
+        dst[i]        = (uint8_t)((R[2 * i] << 4) | R[2 * i + 1]);
+        dst[half + i] = (uint8_t)((C[2 * i] << 4) | C[2 * i + 1]);
+    }
+}
+
+static bool gf16_try_rank1_mul(const uint8_t *m, int N, uint8_t *R, uint8_t *C) {
+    int n = N * N, piv = -1;
+    for (int i = 0; i < n; i++) if (m[i]) { piv = i; break; }
+    if (piv < 0) return false;
+    int pr = piv / N, pc = piv % N;
+    uint8_t inv = LOGOS_GF16_INV[m[piv]];
+    for (int c = 0; c < N; c++) C[c] = m[pr * N + c];
+    for (int r = 0; r < N; r++) R[r] = LOGOS_GF16_MUL[m[r * N + pc]][inv];
+    for (int r = 0; r < N; r++) {
+        const uint8_t *mr = LOGOS_GF16_MUL[R[r]];
+        for (int c = 0; c < N; c++) if (mr[C[c]] != m[r * N + c]) return false;
+    }
+    return true;
+}
+
 static size_t enc_gf16_nibble_plane(const uint8_t *nib, int N, uint8_t *out) {
     int n = N * N, raw_b = n / 2;
     bool ok = true;
@@ -530,8 +579,7 @@ static size_t enc_gf16_nibble_plane(const uint8_t *nib, int N, uint8_t *out) {
     best_buf[0] = 9u;
     for (int g = 0; g < raw_b; g++) best_buf[1 + g] = (uint8_t)((nib[2 * g] << 4) | nib[2 * g + 1]);
 
-    uint8_t tmp[160];
-    uint8_t R[16], C[16];
+    uint8_t tmp[160], R[16], C[16];
     for (int c = 0; c < N; c++) C[c] = nib[c];
     R[0] = 0; ok = true;
     for (int r = 1; r < N && ok; r++) {
@@ -540,37 +588,15 @@ static size_t enc_gf16_nibble_plane(const uint8_t *nib, int N, uint8_t *out) {
         for (int c = 1; c < N; c++) if ((uint8_t)(nib[r * N + c] ^ nib[c]) != d) { ok = false; break; }
     }
     if (ok && (size_t)(1 + N) < best_len) {
-        best_buf[0] = 1u;
-        for (int i = 0; i < N / 2; i++) {
-            best_buf[1 + i]         = (uint8_t)((R[2 * i] << 4) | R[2 * i + 1]);
-            best_buf[1 + N / 2 + i] = (uint8_t)((C[2 * i] << 4) | C[2 * i + 1]);
-        }
-        best_len = (size_t)(1 + N);
-        memcpy(out, best_buf, best_len);
-        return best_len;
+        out[0] = 1u;
+        pack_nibble_rc(R, C, N, out + 1);
+        return (size_t)(1 + N);
     }
 
-    int piv = -1;
-    for (int i = 0; i < n; i++) if (nib[i]) { piv = i; break; }
-    if (piv >= 0) {
-        int pr = piv / N, pc = piv % N;
-        uint8_t inv = LOGOS_GF16_INV[nib[piv]];
-        for (int c = 0; c < N; c++) C[c] = nib[pr * N + c];
-        for (int r = 0; r < N; r++) R[r] = LOGOS_GF16_MUL[nib[r * N + pc]][inv];
-        ok = true;
-        for (int r = 0; r < N && ok; r++) {
-            for (int c = 0; c < N; c++) if (LOGOS_GF16_MUL[R[r]][C[c]] != nib[r * N + c]) { ok = false; break; }
-        }
-        if (ok && (size_t)(1 + N) < best_len) {
-            best_buf[0] = 2u;
-            for (int i = 0; i < N / 2; i++) {
-                best_buf[1 + i]         = (uint8_t)((R[2 * i] << 4) | R[2 * i + 1]);
-                best_buf[1 + N / 2 + i] = (uint8_t)((C[2 * i] << 4) | C[2 * i + 1]);
-            }
-            best_len = (size_t)(1 + N);
-            memcpy(out, best_buf, best_len);
-            return best_len;
-        }
+    if (gf16_try_rank1_mul(nib, N, R, C) && (size_t)(1 + N) < best_len) {
+        out[0] = 2u;
+        pack_nibble_rc(R, C, N, out + 1);
+        return (size_t)(1 + N);
     }
 
     uint8_t a = nib[0];
@@ -589,26 +615,11 @@ static size_t enc_gf16_nibble_plane(const uint8_t *nib, int N, uint8_t *out) {
     if (cand_B > 0) {
         uint8_t sh[256];
         for (int i = 0; i < n; i++) sh[i] = (uint8_t)(nib[i] ^ (uint8_t)cand_B);
-        piv = -1;
-        for (int i = 0; i < n; i++) if (sh[i]) { piv = i; break; }
-        if (piv >= 0) {
-            int pr = piv / N, pc = piv % N;
-            uint8_t inv = LOGOS_GF16_INV[sh[piv]];
-            for (int c = 0; c < N; c++) C[c] = sh[pr * N + c];
-            for (int r = 0; r < N; r++) R[r] = LOGOS_GF16_MUL[sh[r * N + pc]][inv];
-            ok = true;
-            for (int r = 0; r < N && ok; r++) {
-                for (int c = 0; c < N; c++) if (LOGOS_GF16_MUL[R[r]][C[c]] != sh[r * N + c]) { ok = false; break; }
-            }
-            if (ok && (size_t)(2 + N) < best_len) {
-                best_buf[0] = 3u;
-                best_buf[1] = (uint8_t)cand_B;
-                for (int i = 0; i < N / 2; i++) {
-                    best_buf[2 + i]         = (uint8_t)((R[2 * i] << 4) | R[2 * i + 1]);
-                    best_buf[2 + N / 2 + i] = (uint8_t)((C[2 * i] << 4) | C[2 * i + 1]);
-                }
-                best_len = (size_t)(2 + N);
-            }
+        if (gf16_try_rank1_mul(sh, N, R, C) && (size_t)(2 + N) < best_len) {
+            best_buf[0] = 3u;
+            best_buf[1] = (uint8_t)cand_B;
+            pack_nibble_rc(R, C, N, best_buf + 2);
+            best_len = (size_t)(2 + N);
         }
     }
 
@@ -873,6 +884,47 @@ bool logos_dec_quad_gf_tile16(const uint8_t *in, size_t max_len, uint8_t tile[25
  * UNIFIED 16x16 TILE STREAM COMPRESSOR & DECOMPRESSOR
  * ============================================================================ */
 
+static inline bool tile256_is_const(const uint8_t *p, uint8_t *val_out) {
+    uint8_t c0 = p[0];
+    uint64_t pat = (uint64_t)c0 * 0x0101010101010101ULL;
+    for (size_t i = 0; i < 256u; i += 8u) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        if (w != pat) return false;
+    }
+    *val_out = c0;
+    return true;
+}
+
+static size_t encode_best_rice_256(
+    const uint8_t res[256], uint8_t *out, size_t cap,
+    uint8_t *k_out, uint8_t *is_rle_out
+) {
+    uint64_t e = 0, nz_s = 0;
+    int nz = 0;
+    for (int i = 1; i < 256; i++) {
+        uint8_t v = res[i];
+        e += v;
+        if (v == 0u) nz++;
+        else nz_s += (uint64_t)(v - 1u);
+    }
+    if (nz * 100 >= 255 * 52) {
+        int n_nz = 255 - nz;
+        uint64_t sc = (n_nz > 0) ? ((nz_s * 7ULL) / ((uint64_t)n_nz * 10ULL)) : 0ULL;
+        uint8_t k = 0;
+        while (k < 5u && ((1ULL << k) <= sc)) k++;
+        *k_out = k;
+        *is_rle_out = 1u;
+        return logos_enc_rle_rice_256(res, k, out, cap);
+    }
+    uint64_t sc = (e * 7ULL) / (255ULL * 10ULL);
+    uint8_t k = 0;
+    while (k < 5u && ((1ULL << k) <= sc)) k++;
+    *k_out = k;
+    *is_rle_out = 0u;
+    return logos_enc_rice_256(res, k, out, cap);
+}
+
 size_t logos_compress_tiles16_stream_ex(
     const uint8_t *tiles, size_t n_tiles,
     const logos_codec_cfg_t *cfg,
@@ -881,9 +933,7 @@ size_t logos_compress_tiles16_stream_ex(
     logos_buffer_stats_t *st
 ) {
     logos_gf_init();
-    uint8_t prev[256];
-    memset(prev, 0, 256);
-    bool has_prev = false;
+    const uint8_t *prev = NULL;
     size_t pos = 0;
     int coal_type = 0, coal_cnt = 0;
     uint8_t coal_val = 0;
@@ -895,7 +945,7 @@ size_t logos_compress_tiles16_stream_ex(
         const uint8_t *cur = tiles + t * 256u;
 
         /* 1. Coalesced IDLE run (1..64 tiles -> 1 B) */
-        if (has_prev && memcmp(cur, prev, 256) == 0) {
+        if (prev && memcmp(cur, prev, 256) == 0) {
             if (coal_type == 1 && coal_cnt < 64) {
                 dst[coal_hdr] = (uint8_t)coal_cnt;
                 coal_cnt++;
@@ -911,10 +961,8 @@ size_t logos_compress_tiles16_stream_ex(
         }
 
         /* 2. Coalesced CONST run (1..64 tiles -> 2 B) */
-        uint8_t c0 = cur[0];
-        bool is_c = true;
-        for (int i = 1; i < 256; i++) if (cur[i] != c0) { is_c = false; break; }
-        if (is_c) {
+        uint8_t c0 = 0;
+        if (tile256_is_const(cur, &c0)) {
             if (coal_type == 2 && coal_val == c0 && coal_cnt < 64) {
                 dst[coal_hdr] = (uint8_t)(LOGOS_TAG_CONST_BASE | (uint8_t)coal_cnt);
                 coal_cnt++;
@@ -927,8 +975,7 @@ size_t logos_compress_tiles16_stream_ex(
                 coal_val = c0;
                 coal_cnt = 1;
             }
-            memset(prev, c0, 256);
-            has_prev = true;
+            prev = cur;
             if (st) st->idle_const_tiles++;
             continue;
         }
@@ -969,8 +1016,7 @@ size_t logos_compress_tiles16_stream_ex(
                 coal_type = 3;
                 coal_cnt = 1;
             }
-            memcpy(prev, cur, 256);
-            has_prev = true;
+            prev = cur;
             if (st) st->raw_shield_tiles++;
             continue;
         }
@@ -984,73 +1030,26 @@ size_t logos_compress_tiles16_stream_ex(
 
         /* 4. CLZ Rice / RLE-Rice */
         {
-            uint64_t e = 0, nz_s = 0;
-            int nz = 0;
-            for (int i = 1; i < 256; i++) {
-                e += res[i];
-                if (res[i] == 0u) nz++;
-                else nz_s += (uint64_t)(res[i] - 1u);
-            }
-            if (nz * 100 >= 255 * 52) {
-                int n_nz = 255 - nz;
-                uint64_t sc = (n_nz > 0) ? ((nz_s * 7ULL) / ((uint64_t)n_nz * 10ULL)) : 0ULL;
-                uint8_t k = 0;
-                while (k < 5u && ((1ULL << k) <= sc)) k++;
-                size_t l = logos_enc_rle_rice_256(res, k, tmp_r, sizeof(tmp_r));
-                if (l < best_len) {
-                    best_len = l;
-                    best_hdr = (uint8_t)(LOGOS_TAG_RICE_BASE | ((pred_id & 3u) << 4) | ((k & 7u) << 1) | 1u);
-                    best_ptr = tmp_r;
-                    best_kind = 1;
-                }
-            } else {
-                uint64_t sc = (e * 7ULL) / (255ULL * 10ULL);
-                uint8_t k = 0;
-                while (k < 5u && ((1ULL << k) <= sc)) k++;
-                size_t l = logos_enc_rice_256(res, k, tmp_r, sizeof(tmp_r));
-                if (l < best_len) {
-                    best_len = l;
-                    best_hdr = (uint8_t)(LOGOS_TAG_RICE_BASE | ((pred_id & 3u) << 4) | ((k & 7u) << 1) | 0u);
-                    best_ptr = tmp_r;
-                    best_kind = 1;
-                }
+            uint8_t k = 0, is_rle = 0;
+            size_t l = encode_best_rice_256(res, tmp_r, sizeof(tmp_r), &k, &is_rle);
+            if (l < best_len) {
+                best_len = l;
+                best_hdr = (uint8_t)(LOGOS_TAG_RICE_BASE | ((pred_id & 3u) << 4) | ((k & 7u) << 1) | is_rle);
+                best_ptr = tmp_r;
+                best_kind = 1;
             }
         }
 
         /* 4b. Higher-Order Delta2/Delta3 Ramp Rice / RLE-Rice (0xD5, 1D & Stride streams only) */
         if (allow_ho_ramp && best_ho_e * 100ULL < est_e * 88ULL) {
-            uint64_t e = 0, nz_s = 0;
-            int nz = 0;
-            for (int i = 1; i < 256; i++) {
-                e += ho_res[i];
-                if (ho_res[i] == 0u) nz++;
-                else nz_s += (uint64_t)(ho_res[i] - 1u);
-            }
-            if (nz * 100 >= 255 * 52) {
-                int n_nz = 255 - nz;
-                uint64_t sc = (n_nz > 0) ? ((nz_s * 7ULL) / ((uint64_t)n_nz * 10ULL)) : 0ULL;
-                uint8_t k = 0;
-                while (k < 5u && ((1ULL << k) <= sc)) k++;
-                size_t l = logos_enc_rle_rice_256(ho_res, k, tmp_ho + 1, sizeof(tmp_ho) - 1u);
-                if (1u + l < best_len) {
-                    tmp_ho[0] = (uint8_t)(((best_ho_id & 3u) << 4) | ((k & 7u) << 1) | 1u);
-                    best_len = 1u + l;
-                    best_hdr = LOGOS_TAG_RICE_HO;
-                    best_ptr = tmp_ho;
-                    best_kind = 1;
-                }
-            } else {
-                uint64_t sc = (e * 7ULL) / (255ULL * 10ULL);
-                uint8_t k = 0;
-                while (k < 5u && ((1ULL << k) <= sc)) k++;
-                size_t l = logos_enc_rice_256(ho_res, k, tmp_ho + 1, sizeof(tmp_ho) - 1u);
-                if (1u + l < best_len) {
-                    tmp_ho[0] = (uint8_t)(((best_ho_id & 3u) << 4) | ((k & 7u) << 1) | 0u);
-                    best_len = 1u + l;
-                    best_hdr = LOGOS_TAG_RICE_HO;
-                    best_ptr = tmp_ho;
-                    best_kind = 1;
-                }
+            uint8_t k = 0, is_rle = 0;
+            size_t l = encode_best_rice_256(ho_res, tmp_ho + 1, sizeof(tmp_ho) - 1u, &k, &is_rle);
+            if (1u + l < best_len) {
+                tmp_ho[0] = (uint8_t)(((best_ho_id & 3u) << 4) | ((k & 7u) << 1) | is_rle);
+                best_len = 1u + l;
+                best_hdr = LOGOS_TAG_RICE_HO;
+                best_ptr = tmp_ho;
+                best_kind = 1;
             }
         }
 
@@ -1149,8 +1148,7 @@ size_t logos_compress_tiles16_stream_ex(
             }
         }
 
-        memcpy(prev, cur, 256);
-        has_prev = true;
+        prev = cur;
     }
     return pos;
 }
@@ -1168,9 +1166,10 @@ bool logos_decompress_tiles16_stream(
     const uint8_t *src, size_t src_len,
     uint8_t *tiles_out, size_t n_tiles
 ) {
+    static const uint8_t ZERO256[256] = { 0 };
     logos_gf_init();
-    uint8_t prev[256], res[256];
-    memset(prev, 0, 256);
+    uint8_t res[256];
+    const uint8_t *prev = ZERO256;
     size_t pos = 0, t = 0;
 
     while (t < n_tiles && pos < src_len) {
@@ -1183,8 +1182,9 @@ bool logos_decompress_tiles16_stream(
             if (pos >= src_len) return false;
             int run = (int)(hdr & 0x3Fu) + 1;
             uint8_t c0 = src[pos++];
-            memset(prev, c0, 256);
+            size_t t0 = t;
             for (int r = 0; r < run && t < n_tiles; r++, t++) memset(tiles_out + t * 256u, c0, 256);
+            prev = tiles_out + t0 * 256u;
         } else if (top2 == 2u) {
             uint8_t pred_id = (hdr >> 4) & 3u, k = (hdr >> 1) & 7u, is_rle = hdr & 1u;
             size_t u = 0;
@@ -1195,7 +1195,7 @@ bool logos_decompress_tiles16_stream(
             pos += u;
             uint8_t *dst_t = tiles_out + t * 256u;
             logos_pred16_inv(res, pred_id, dst_t);
-            memcpy(prev, dst_t, 256);
+            prev = dst_t;
             t++;
         } else if ((hdr & 0xF0u) == LOGOS_TAG_RAW_SHIELD_BASE) {
             int run = (int)(hdr & 0x0Fu) + 1;
@@ -1204,14 +1204,14 @@ bool logos_decompress_tiles16_stream(
                 uint8_t *dst_t = tiles_out + t * 256u;
                 memcpy(dst_t, src + pos, 256);
                 pos += 256u;
-                memcpy(prev, dst_t, 256);
+                prev = dst_t;
             }
         } else if (hdr == LOGOS_TAG_QUAD_GF_RAW) {
             size_t u = 0;
             uint8_t *dst_t = tiles_out + t * 256u;
             if (!logos_dec_quad_gf_tile16(src + pos, src_len - pos, dst_t, &u)) return false;
             pos += u;
-            memcpy(prev, dst_t, 256);
+            prev = dst_t;
             t++;
         } else if (hdr == LOGOS_TAG_QUAD_GF_PRED) {
             if (pos >= src_len) return false;
@@ -1221,7 +1221,7 @@ bool logos_decompress_tiles16_stream(
             pos += u;
             uint8_t *dst_t = tiles_out + t * 256u;
             logos_pred16_inv(res, pred_id, dst_t);
-            memcpy(prev, dst_t, 256);
+            prev = dst_t;
             t++;
         } else if (hdr == LOGOS_TAG_PAL_GF2) {
             if (pos + 34u > src_len) return false;
@@ -1231,7 +1231,7 @@ bool logos_decompress_tiles16_stream(
                 uint8_t m = src[pos++];
                 for (int j = 0; j < 8; j++) dst_t[g * 8 + j] = ((m >> (7 - j)) & 1u) ? p1 : p0;
             }
-            memcpy(prev, dst_t, 256);
+            prev = dst_t;
             t++;
         } else if (hdr == LOGOS_TAG_PAL_GF4) {
             if (pos + 68u > src_len) return false;
@@ -1245,7 +1245,7 @@ bool logos_decompress_tiles16_stream(
                 dst_t[4 * g + 2] = pal[(b >> 2) & 3u];
                 dst_t[4 * g + 3] = pal[b & 3u];
             }
-            memcpy(prev, dst_t, 256);
+            prev = dst_t;
             t++;
         } else if (hdr == LOGOS_TAG_RICE_HO) {
             if (pos >= src_len) return false;
@@ -1259,7 +1259,7 @@ bool logos_decompress_tiles16_stream(
             pos += u;
             uint8_t *dst_t = tiles_out + t * 256u;
             logos_ho_pred16_inv(res, ho_id, dst_t);
-            memcpy(prev, dst_t, 256);
+            prev = dst_t;
             t++;
         } else {
             return false;

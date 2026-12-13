@@ -241,6 +241,96 @@ def build_gf32_bucket_svg(gf32: dict) -> str:
     return "\n".join(out)
 
 
+def build_gem_vs_main_svg(gvm: dict, cab: dict) -> str:
+    W, H = 980, 560
+    clips = gvm["clips"]
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" style="background:#0d1117;font-family:system-ui,Segoe UI,sans-serif">',
+        '<text x="20" y="25" fill="#e6edf3" font-size="15.5" font-weight="700">gem (logos_codec v6.3 Cleaned) vs. main (logos_pack / lgf) — 7 Public Clips (16f, 100% SHA-256 Exact)</text>',
+        '<text x="20" y="45" fill="#8b949e" font-size="11">Left: Ratio (log10, Higher = Smaller)  |  Mid: 1T Encode MB/s (log10)  |  Right: 1T Decode MB/s (log10, + gem 4T tick)</text>',
+    ]
+    y0 = 62
+    row_h = 46
+    # Three log-scaled panels
+    r_x, r_w, r_min, r_max = 155, 210, math.log10(1.2), math.log10(450.0)
+    e_x, e_w, e_min, e_max = 420, 225, math.log10(1.2), math.log10(1100.0)
+    d_x, d_w, d_min, d_max = 700, 225, math.log10(30.0), math.log10(1200.0)
+
+    def lbar(val, lo, hi, width):
+        t = (math.log10(max(val, 1e-3)) - lo) / (hi - lo)
+        return max(3.0, min(1.0, t) * width)
+
+    for i, c in enumerate(clips):
+        cy = y0 + i * row_h
+        md = c["codecs"]["main_lgf_def_1T"]
+        mf = c["codecs"]["main_lgf_fast2_1T"]
+        g1 = c["codecs"]["gem_v63_N32_1T"]
+        g4 = c["codecs"]["gem_v63_N32_4T"]
+        out.append(f'<text x="16" y="{cy+16}" fill="#e6edf3" font-size="10.5" font-weight="700">{html.escape(c["clip"])}</text>')
+        out.append(f'<text x="16" y="{cy+30}" fill="#8b949e" font-size="9">{html.escape(c["res"])} {html.escape(c["pix_fmt"])}</text>')
+
+        # Ratio panel: main def vs gem N32
+        w_mr = lbar(md["ratio"], r_min, r_max, r_w)
+        w_gr = lbar(g1["ratio"], r_min, r_max, r_w)
+        out.append(f'<rect x="{r_x}" y="{cy+4}" width="{w_mr:.1f}" height="12" rx="2" fill="#d2a8ff"/>')
+        out.append(f'<text x="{r_x+w_mr+4:.1f}" y="{cy+14}" fill="#d2a8ff" font-size="9.5">{md["ratio"]:.2f}x</text>')
+        out.append(f'<rect x="{r_x}" y="{cy+20}" width="{w_gr:.1f}" height="12" rx="2" fill="#56d364"/>')
+        out.append(f'<text x="{r_x+w_gr+4:.1f}" y="{cy+30}" fill="#56d364" font-size="9.5">{g1["ratio"]:.2f}x</text>')
+
+        # 1T Encode panel: main def, main fast2, gem N32 1T
+        w_me = lbar(md["enc_mbs"], e_min, e_max, e_w)
+        w_fe = lbar(mf["enc_mbs"], e_min, e_max, e_w)
+        w_ge = lbar(g1["enc_mbs"], e_min, e_max, e_w)
+        out.append(f'<rect x="{e_x}" y="{cy+2}" width="{w_me:.1f}" height="9" rx="2" fill="#d2a8ff"/>')
+        out.append(f'<text x="{e_x+w_me+4:.1f}" y="{cy+10}" fill="#c9d1d9" font-size="8.5">{md["enc_mbs"]:.1f}</text>')
+        out.append(f'<rect x="{e_x}" y="{cy+13}" width="{w_fe:.1f}" height="9" rx="2" fill="#ffa657"/>')
+        out.append(f'<text x="{e_x+w_fe+4:.1f}" y="{cy+21}" fill="#c9d1d9" font-size="8.5">{mf["enc_mbs"]:.1f}</text>')
+        out.append(f'<rect x="{e_x}" y="{cy+24}" width="{w_ge:.1f}" height="10" rx="2" fill="#56d364"/>')
+        out.append(f'<text x="{e_x+w_ge+4:.1f}" y="{cy+32.5}" fill="#56d364" font-size="9" font-weight="700">{g1["enc_mbs"]:.0f}</text>')
+
+        # Decode panel: main def 1T, gem N32 1T, gem N32 4T
+        w_md = lbar(md["dec_mbs"], d_min, d_max, d_w)
+        w_gd1 = lbar(g1["dec_mbs"], d_min, d_max, d_w)
+        w_gd4 = lbar(g4["dec_mbs"], d_min, d_max, d_w)
+        out.append(f'<rect x="{d_x}" y="{cy+2}" width="{w_md:.1f}" height="9" rx="2" fill="#d2a8ff"/>')
+        out.append(f'<text x="{d_x+w_md+4:.1f}" y="{cy+10}" fill="#c9d1d9" font-size="8.5">{md["dec_mbs"]:.0f}</text>')
+        out.append(f'<rect x="{d_x}" y="{cy+13}" width="{w_gd1:.1f}" height="10" rx="2" fill="#56d364"/>')
+        out.append(f'<text x="{d_x+w_gd1+4:.1f}" y="{cy+21.5}" fill="#56d364" font-size="9" font-weight="700">{g1["dec_mbs"]:.0f}</text>')
+        out.append(f'<rect x="{d_x}" y="{cy+25}" width="{w_gd4:.1f}" height="9" rx="2" fill="#79c0ff" opacity="0.88"/>')
+        out.append(f'<text x="{d_x+w_gd4+4:.1f}" y="{cy+33}" fill="#79c0ff" font-size="8.5">{g4["dec_mbs"]:.0f} (4T)</text>')
+
+        out.append(f'<line x1="16" y1="{cy+row_h-4}" x2="{W-16}" y2="{cy+row_h-4}" stroke="#21262d"/>')
+
+    # Bottom panel: Directive 9 Cleanup A/B Speedup (N32_1T decode BEFORE -> AFTER)
+    by0 = y0 + len(clips) * row_h + 10
+    n32_runs = [r for r in cab["runs"] if r["mode"] == "N32_1T"]
+    out.append(
+        f'<text x="20" y="{by0}" fill="#e6edf3" font-size="12.5" font-weight="700">'
+        f'Directive 9 Cleanup Run (In-Memory N32 1T): {cab["lines_before"]} → {cab["lines_after"]} C11 Lines ({cab["lines_delta"]}), '
+        f'15/15 Bit-Identical Sizes</text>'
+    )
+    cw_box = 180
+    for i, r in enumerate(n32_runs):
+        bx = 20 + i * (cw_box + 10)
+        by = by0 + 12
+        out.append(f'<rect x="{bx}" y="{by}" width="{cw_box}" height="74" rx="6" fill="#161b22" stroke="#30363d"/>')
+        out.append(f'<text x="{bx+10}" y="{by+18}" fill="#e6edf3" font-size="10.5" font-weight="700">{html.escape(r["clip"])}</text>')
+        out.append(f'<text x="{bx+10}" y="{by+37}" fill="#56d364" font-size="10">Dec: {r["dec_before_mbs"]:.0f} → {r["dec_after_mbs"]:.0f} MB/s (+{r["dec_gain_pct"]:.1f}%)</text>')
+        out.append(f'<text x="{bx+10}" y="{by+54}" fill="#79c0ff" font-size="10">Enc: {r["enc_before_mbs"]:.0f} → {r["enc_after_mbs"]:.0f} MB/s (+{r["enc_gain_pct"]:.1f}%)</text>')
+        out.append(f'<text x="{bx+10}" y="{by+68}" fill="#8b949e" font-size="8.5">Size: {r["comp_bytes"]:,} B (0 B delta)</text>')
+
+    # Legend bar
+    ly = H - 16
+    legend = [("#d2a8ff", "main lgf def (1T)"), ("#ffa657", "main lgf --fast 2 (1T)"), ("#56d364", "gem v6.3 N32 (1T)"), ("#79c0ff", "gem v6.3 N32 (4T OpenMP)")]
+    lx = 20
+    for col, lbl in legend:
+        out.append(f'<rect x="{lx}" y="{ly-10}" width="10" height="10" fill="{col}"/><text x="{lx+14}" y="{ly-1}" fill="#c9d1d9" font-size="10.5">{html.escape(lbl)}</text>')
+        lx += 175
+    out.append(f'<text x="{W-18}" y="{ly-1}" fill="#8b949e" font-size="9.5" text-anchor="end">Windows MSVC AVX2 · 1T vs 1T Wall-Clock CLI</text>')
+    out.append("</svg>")
+    return "\n".join(out)
+
+
 VIEWER_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -281,7 +371,8 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     <button class="tab" data-view="h2h">2. Frontier Head-to-Head</button>
     <button class="tab" data-view="rectgf">3. Rect vs. Square GF</button>
     <button class="tab" data-view="gf32">4. Odd-Width GF(8)/GF(32)</button>
-    <button class="tab" data-view="charts">5. Compare Charts Side-by-Side</button>
+    <button class="tab" data-view="gvm">5. Gem vs. Main &amp; Cleanup</button>
+    <button class="tab" data-view="charts">6. Compare Charts Side-by-Side</button>
   </div>
   <div id="kpis" class="mono" style="margin-left:auto;font-size:11.5px;color:var(--muted);"></div>
 </div>
@@ -339,7 +430,20 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- VIEW 5: SIDE-BY-SIDE SVG CHART GALLERY -->
+<!-- VIEW 5: GEM VS MAIN & CLEANUP A/B -->
+<div id="view-gvm" class="hidden">
+  <div class="bar" style="padding:6px 12px;">
+    <div class="ctl">Metric <select id="mMetric"><option value="ratio">Ratio (x)</option><option value="sav_pct">Savings %</option><option value="enc_mbs">Encode MB/s</option><option value="dec_mbs">Decode MB/s</option></select></div>
+    <div id="mKpi" class="mono" style="margin-left:auto;font-size:11.5px;color:#56d364;"></div>
+  </div>
+  <div class="grid2" style="margin-bottom:12px;">
+    <div class="panel"><h2>Gem N32 (1T) vs. Main lgf (1T) — Ratio &amp; Speed</h2><svg id="mBars" viewBox="0 0 580 265"></svg></div>
+    <div class="panel" style="overflow:auto;"><h2>Directive 9 Cleanup Run (BEFORE → AFTER, In-Memory)</h2><table class="hm" id="mCabTbl"></table></div>
+  </div>
+  <div class="panel" style="overflow:auto;"><h2>All 7 Public Clips × 6 Codec Modes (100% SHA-256 Exact)</h2><table class="hm" id="mTbl"></table></div>
+</div>
+
+<!-- VIEW 6: SIDE-BY-SIDE SVG CHART GALLERY -->
 <div id="view-charts" class="hidden">
   <div class="bar" style="padding:6px 12px;">
     <div class="ctl">Left Chart <select id="cLeft"></select></div>
@@ -357,6 +461,8 @@ VIEWER_HTML = r"""<!DOCTYPE html>
 const MATRIX = __MATRIX_JSON__;
 const H2H    = __H2H_JSON__;
 const GF32   = __GF32_JSON__;
+const GVM    = __GVM_JSON__;
+const CAB    = __CAB_JSON__;
 const SVGS   = __SVGS_JSON__;
 
 const CFG_COLS = {
@@ -377,7 +483,7 @@ document.querySelectorAll('.tab').forEach(btn => {
   btn.onclick = () => {
     document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
-    ['pareto','h2h','rectgf','gf32','charts'].forEach(v => document.getElementById('view-'+v).classList.toggle('hidden', btn.dataset.view !== v));
+    ['pareto','h2h','rectgf','gf32','gvm','charts'].forEach(v => document.getElementById('view-'+v).classList.toggle('hidden', btn.dataset.view !== v));
   };
 });
 
@@ -610,7 +716,53 @@ function renderGF32() {
 gMode.onchange = renderGF32;
 renderGF32();
 
-// ---- VIEW 5: SIDE-BY-SIDE STATIC SVG CHARTS ----
+// ---- VIEW 5: GEM VS MAIN & CLEANUP A/B ----
+const mMetric = document.getElementById('mMetric');
+document.getElementById('mKpi').textContent = `C11 Lines: ${CAB.lines_before} → ${CAB.lines_after} (${CAB.lines_delta}) · 42/42 Gem vs. Main SHA-256 Exact`;
+
+function renderGVM() {
+  const metric = mMetric.value;
+  const keys = ['main_lgf_def_1T','main_lgf_fast1_1T','main_lgf_fast2_1T','gem_v63_N32_1T','gem_v63_N16_GF_1T','gem_v63_N32_4T'];
+  const lbls = {'main_lgf_def_1T':'main def 1T','main_lgf_fast1_1T':'main f1 1T','main_lgf_fast2_1T':'main f2 1T','gem_v63_N32_1T':'gem N32 1T','gem_v63_N16_GF_1T':'gem N16 1T','gem_v63_N32_4T':'gem N32 4T'};
+  let bOut = '';
+  const mxV = Math.max(1, ...GVM.clips.flatMap(c => [c.codecs.main_lgf_def_1T[metric], c.codecs.gem_v63_N32_1T[metric]]));
+  GVM.clips.forEach((c, i) => {
+    const a = c.codecs.main_lgf_def_1T[metric], b = c.codecs.gem_v63_N32_1T[metric];
+    const y = 12 + i * 35;
+    const isLog = (metric === 'ratio' || metric === 'enc_mbs');
+    const sc = v => isLog ? (Math.log10(Math.max(1, v)) / Math.log10(Math.max(2, mxV))) * 340 : (v / mxV) * 340;
+    const wa = Math.max(3, sc(a)), wb = Math.max(3, sc(b));
+    const fmt = v => metric === 'ratio' ? v.toFixed(2)+'x' : metric === 'sav_pct' ? v.toFixed(2)+'%' : Math.round(v)+' MB/s';
+    bOut += `<text x="4" y="${y+13}" fill="#e6edf3" font-size="10">${c.clip.slice(0,18)}</text>`;
+    bOut += `<rect x="135" y="${y}" width="${wa}" height="10" rx="2" fill="#d2a8ff"/><text x="${139+wa}" y="${y+9}" fill="#c9d1d9" font-size="9">${fmt(a)} (main 1T)</text>`;
+    bOut += `<rect x="135" y="${y+12}" width="${wb}" height="10" rx="2" fill="#56d364"/><text x="${139+wb}" y="${y+21}" fill="#56d364" font-size="9">${fmt(b)} (gem 1T)</text>`;
+  });
+  document.getElementById('mBars').innerHTML = bOut;
+
+  const vals = GVM.clips.flatMap(c => keys.map(k => c.codecs[k][metric]));
+  const mn = Math.min(...vals), mx = Math.max(...vals);
+  let tH = `<thead><tr><th>Clip</th>${keys.map(k=>`<th style="text-align:right">${lbls[k]}</th>`).join('')}</tr></thead><tbody>`;
+  GVM.clips.forEach(c => {
+    tH += `<tr><td class="clip">${c.clip} <span style="color:var(--muted);font-size:10px">${c.res} ${c.pix_fmt}</span></td>`;
+    keys.forEach(k => {
+      const v = c.codecs[k][metric];
+      const txt = metric==='ratio'?v.toFixed(2)+'x':metric==='sav_pct'?v.toFixed(2)+'%':v.toFixed(1);
+      tH += `<td style="background:${heatCol(v,mn,mx)}">${txt}</td>`;
+    });
+    tH += '</tr>';
+  });
+  document.getElementById('mTbl').innerHTML = tH + '</tbody>';
+
+  let cH = '<thead><tr><th>Clip</th><th>Mode</th><th style="text-align:right">Enc B→A</th><th style="text-align:right">Enc Δ</th><th style="text-align:right">Dec B→A</th><th style="text-align:right">Dec Δ</th></tr></thead><tbody>';
+  CAB.runs.forEach(r => {
+    cH += `<tr><td class="clip">${r.clip}</td><td style="text-align:left;color:var(--muted)">${r.mode}</td><td>${r.enc_before_mbs}→${r.enc_after_mbs}</td><td style="color:#79c0ff">+${r.enc_gain_pct}%</td><td>${r.dec_before_mbs}→${r.dec_after_mbs}</td><td style="background:${heatCol(r.dec_gain_pct,0,55)};font-weight:700">+${r.dec_gain_pct}%</td></tr>`;
+  });
+  document.getElementById('mCabTbl').innerHTML = cH + '</tbody>';
+}
+mMetric.onchange = renderGVM;
+renderGVM();
+
+// ---- VIEW 6: SIDE-BY-SIDE STATIC SVG CHARTS ----
 const cL = document.getElementById('cLeft'), cR = document.getElementById('cRight');
 Object.keys(SVGS).forEach((name, idx) => {
   const o1=document.createElement('option'); o1.value=o1.textContent=name; cL.appendChild(o1);
@@ -634,6 +786,8 @@ def main():
     matrix = json.loads((DATA_DIR / "matrix_results.json").read_text(encoding="utf-8"))
     h2h = json.loads((DATA_DIR / "head_to_head_results.json").read_text(encoding="utf-8"))
     gf32 = json.loads((DATA_DIR / "gf32_bucket_results.json").read_text(encoding="utf-8"))
+    gvm = json.loads((DATA_DIR / "gem_vs_main_results.json").read_text(encoding="utf-8"))
+    cab = json.loads((DATA_DIR / "cleanup_ab_results.json").read_text(encoding="utf-8"))
 
     CHARTS_DIR.mkdir(parents=True, exist_ok=True)
     svgs = {
@@ -641,12 +795,14 @@ def main():
         "Frontier Head-to-Head (10 Codecs × 6 Public Clips)": build_h2h_svg(h2h),
         "Rectangular vs Square GF Partitions (16 Clips)": build_rect_gf_svg(matrix),
         "Odd-Width GF(8)/GF(32) & Can16+Maj Quotient Bucketing": build_gf32_bucket_svg(gf32),
+        "Gem (v6.3 Cleaned) vs. Main (logos_pack) + Cleanup A/B": build_gem_vs_main_svg(gvm, cab),
     }
     filenames = {
         "Pareto Speed vs Size (22 Clips)": "pareto_speed_vs_size.svg",
         "Frontier Head-to-Head (10 Codecs × 6 Public Clips)": "head_to_head_comparison.svg",
         "Rectangular vs Square GF Partitions (16 Clips)": "rect_vs_square_gf.svg",
         "Odd-Width GF(8)/GF(32) & Can16+Maj Quotient Bucketing": "odd_width_gf32_bucketing.svg",
+        "Gem (v6.3 Cleaned) vs. Main (logos_pack) + Cleanup A/B": "gem_vs_main_comparison.svg",
     }
     for title, svg in svgs.items():
         (CHARTS_DIR / filenames[title]).write_text(svg, encoding="utf-8")
@@ -655,10 +811,12 @@ def main():
         VIEWER_HTML.replace("__MATRIX_JSON__", json.dumps(matrix))
         .replace("__H2H_JSON__", json.dumps(h2h))
         .replace("__GF32_JSON__", json.dumps(gf32))
+        .replace("__GVM_JSON__", json.dumps(gvm))
+        .replace("__CAB_JSON__", json.dumps(cab))
         .replace("__SVGS_JSON__", json.dumps(svgs))
     )
     (BENCH_DIR / "viewer.html").write_text(viewer_html, encoding="utf-8")
-    print(f"Generated 4 SVG charts + viewer.html in {BENCH_DIR}")
+    print(f"Generated {len(svgs)} SVG charts + viewer.html in {BENCH_DIR}")
 
 
 if __name__ == "__main__":

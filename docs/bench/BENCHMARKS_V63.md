@@ -17,6 +17,9 @@
 ### Odd-Width Bit-Grid Subsampling (`3`-Bit `GF(8)` / `5`-Bit `GF(32)`) & Quotient Bucketing
 ![Odd-Width GF8/GF32 Bucketing](charts/odd_width_gf32_bucketing.svg)
 
+### `gem` (`logos_codec` v6.3 Cleaned) vs. `main` (`logos_pack` / `lgf`) & Cleanup A/B
+![Gem vs Main Comparison](charts/gem_vs_main_comparison.svg)
+
 ---
 
 ## 2. Frontier Lossless Codec Head-to-Head Summary (Uncompressed Sequences, 4 Threads)
@@ -62,3 +65,39 @@ Raw data: [data/gf32_bucket_results.json](data/gf32_bucket_results.json) (compil
 | **`NoiseOcean_Y`** (`1920×1080`) | 34.14% | 38.94% | 39.26% | **39.81%** (`1.66x`) | `35.61% → 45.23%` (**+9.62 pts**) | +69 B (`56.84%` / `2.32x`, +0.01 pts) |
 | **`DucksTakeOff_Y`** (`1280×720`) | 7.95% | 13.17% | 14.68% | **15.30%** (`1.18x`) | `7.89% → 20.87%` (**+12.98 pts**) | +0 B (`38.32%` / `1.62x`, +0.00 pts) |
 | **`telemetry_16b.bin`** (Vert col) | 25.67% (`R1`) | 34.38% (`4×1`) | 31.50% (`5×1`) | **36.12%** (`1.57x`) | — | **+10.45 pts** over `R1-BP` |
+
+---
+
+## 5. Directive 9 Cleanup Pass & Direct `gem` vs. `main` (`logos_pack`) Head-to-Head
+
+Raw data: [data/cleanup_ab_results.json](data/cleanup_ab_results.json) and [data/gem_vs_main_results.json](data/gem_vs_main_results.json) (reproducible via [bench_gem_vs_main.py](scripts_v63/bench_gem_vs_main.py)).
+
+### A. Code & Instruction Cleanup Run (BEFORE vs. AFTER, In-Memory Median of 3 Passes)
+Guided by the minimal-code / minimal-instruction directive (`7,319 → 7,121` C11 lines, **`-198` lines net**, `0` warnings under `/W4 /WX`, **15/15 bit-identical compressed sizes**):
+- **Unified & slimmed core paths:** Removed duplicated Rice/RLE-Rice/MED/bitstream definitions in `codec_v62.c` (single source in `bitstream.h`, `predictors.h`, `tile_fold.c`), removed `244` lines of dead legacy XOR-FEC (`lgs.c` / `logos_transport.h`, superseded by `ltp_rs.c` `rs_m=1`), deduplicated `enc_gf16_nibble_plane` and `best_ct_*`, and lazily allocated the optional tile ring so default `ws62_t` workspace shrinks from `~266 KB` to `< 128 B`.
+- **Instruction reduction on hot paths:** Replaced byte-at-a-time `logos_br_refill` with 64-bit `memcpy` + `bswap64`, added 8-symbol batched LSB Rice decode and branchless `logos_med_p` with hoisted border rows, eliminated per-tile `prev` `memcpy` in both `codec_v62.c` and `tile_fold.c`, added zero-unpack direct row-`memcmp`/`memcpy` for P-frame `SKIP` and interior `GMV_EXACT`, and wired AVX2 `logos_simd_gmv_delta_1ch_inv` on `4:2:0` / alpha `GMV_DELTA`.
+
+| Clip (`16f`, Uncompressed) | Config | Exact Size (`0 B` Δ) | Enc BEFORE → AFTER (`MB/s`) | Dec BEFORE → AFTER (`MB/s`) |
+| :--- | :--- | :---: | :---: | :---: |
+| **`Debugging_1080p`** (`I420`) | `N32_1T` / `N16_4T_GF` | `1,294,083` / `1,305,231 B` | `255.7 → 307.4` (**+20.2%**) / `349.3 → 414.5` (**+18.7%**) | `676.5 → 857.8` (**+26.8%**) / `1370.5 → 1834.0` (**+33.8%**) |
+| **`MobileScreen_1078p`** (`I420`) | `N32_1T` / `N16_4T_GF` | `2,513,340` / `2,506,452 B` | `150.4 → 159.7` (**+6.2%**) / `209.6 → 224.8` (**+7.3%**) | `449.4 → 524.0` (**+16.6%**) / `984.6 → 1219.5` (**+23.9%**) |
+| **`NoiseOcean_1080p`** (`I420`) | `N32_1T` / `N32_4T` | `9,014,126` / `9,014,785 B` | `80.8 → 103.9` (**+28.6%**) / `112.9 → 122.3` (**+8.3%**) | `308.2 → 435.3` (**+41.2%**) / `722.9 → 981.9` (**+35.8%**) |
+| **`MINECRAFT_1080p`** (`I420`) | `N32_1T` / `N16_4T_GF` | `21,724,162` / `21,739,048 B` | `31.1 → 36.4` (**+17.0%**) / `48.1 → 49.5` (**+2.9%**) | `96.4 → 126.8` (**+31.5%**) / `276.7 → 371.9` (**+34.4%**) |
+| **`DucksTakeOff_720p`** (`I444`) | `N32_1T` / `N16_4T_GF` | `25,370,033` / `25,424,349 B` | `27.8 → 35.0` (**+25.9%**) / `39.8 → 42.3` (**+6.3%**) | `83.7 → 127.6` (**+52.4%**) / `249.6 → 358.8` (**+43.8%**) |
+
+### B. Direct `gem` (`logos-cli` v6.3 Cleaned) vs. `main` (`logos_pack` / `lgf`, Spec §83) Head-to-Head
+Measured file-to-file (`.yuv → .lgs/.lgf → .yuv`, 16 frames, matched 1-keyframe GOP, median of 3 passes, **42/42 runs `SHA-256 EXACT`**) on Windows MSVC 2022 (`AVX2`). Because `logos_pack`'s CMake disables `LP_THREADS` when pthreads are absent on Windows, primary comparisons are **strictly apples-to-apples `1T vs 1T`**; `gem` `4T` (`OpenMP`) is listed separately (note Linux `Spec §83` with pthreads runs `lgf` at `4T` slice-decode).
+
+| Clip (`16f` Raw `.yuv`) | `main lgf def` (`1T`) | `main lgf --fast 2` (`1T`) | `gem v6.3 N32` (`1T`) | `gem v6.3 N16+GF` (`1T`) | `gem v6.3 N32` (`4T`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`Debugging_1080p`** (`yuv420p`) | **129.47x** (`99.23%`) · `45.4` / `406.0` | `127.15x` (`99.21%`) · `64.8` / `399.9` | `38.44x` (`97.40%`) · **353.1** / **546.6** | `38.19x` (`97.38%`) · `146.5` / **567.5** | `38.43x` · `481.7` / `723.3` |
+| **`MobileScreen_1078p`** (`yuv420p`) | **335.64x** (`99.70%`) · `48.5` / **418.6** | `316.52x` (`99.68%`) · `56.1` / `414.4` | `22.85x` (`95.62%`) · **193.1** / `388.6` | `22.93x` (`95.64%`) · `62.1` / `413.3` | `22.84x` · `299.1` / `646.6` |
+| **`Wikipedia_1080p`** (`yuv420p`) | **91.79x** (`98.91%`) · `58.3` / `366.4` | `91.79x` (`98.91%`) · `60.8` / `376.0` | `69.63x` (`98.56%`) · **658.7** / **672.5** | `65.87x` (`98.48%`) · `254.6` / **730.3** | `69.61x` · `937.3` / `934.4` |
+| **`NoiseOcean_1080p`** (`yuv420p`) | **7.72x** (`87.04%`) · `5.6` / `99.7` | `7.71x` (`87.04%`) · `13.8` / `100.5` | `5.52x` (`81.89%`) · **237.4** / **327.0** | `5.57x` (`82.04%`) · `22.0` / `301.7` | `5.52x` · `344.5` / `510.0` |
+| **`MINECRAFT_1080p`** (`yuv420p`) | **3.68x** (`72.82%`) · `2.0` / `52.6` | `3.51x` (`71.48%`) · `4.5` / `53.0` | `2.29x` (`56.35%`) · **78.4** / **115.3** | `2.30x` (`56.47%`) · `11.6` / **121.0** | `2.29x` · `147.9` / `235.6` |
+| **`DucksTakeOff_720p`** (`yuv444p`) | **1.90x** (`47.47%`) · `5.6` / `77.6` | `1.88x` (`46.92%`) · `9.7` / `83.2` | `1.74x` (`42.65%`) · **93.0** / **107.9** | `1.74x` (`42.53%`) · `6.8` / **116.1** | `1.74x` · `169.4` / `211.7` |
+| **`Johnny_720p`** (`yuv420p`) | **3.27x** (`69.43%`) · `1.7` / `49.9` | `3.22x` (`68.90%`) · `4.4` / `49.1` | `2.60x` (`61.58%`) · **101.0** / **167.1** | `2.57x` (`61.13%`) · `13.6` / `149.0` | `2.60x` · `180.6` / `265.3` |
+
+*(Throughput cells report `Enc / Dec` wall-clock `MB/s`.)*
+
+- **Honest Architectural Takeaway:** `main`'s `logos_pack` (`lgf`) dominates on **compression ratio (`7/7`)**—especially on scrolling UI (`335.6x` vs `22.9x` on `MobileScreen`, `129.5x` vs `38.4x` on `Debugging`) thanks to per-tile motion/history matching (`COPY(mv)`, `HIST`) and `rANS` entropy coding, narrowing to `1.09×–1.26×` on natural video (`DucksTakeOff`, `Johnny`). Conversely, the cleaned `gem` `N32` core dominates on **real-time encode throughput (`7/7`, `4.0×–59.4×` faster than `lgf` default and `3.4×–23.0×` faster than `--fast 2`)** and **`1T` decode throughput (`6/7`, `1.35×–3.35×` faster)** because its simple Rice + `GMV`/`SKIP` loop retires far fewer instructions per pixel. Notice also that `N16+GF` slows `1T` encode by `6×–14×` for `< 0.15%` gain on dense video, confirming that `N32` (`GF=OFF`) is the clear default for video while Quad-GF belongs strictly to isolated still/struct profiles.

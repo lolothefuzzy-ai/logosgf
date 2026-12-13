@@ -118,16 +118,6 @@ size_t logos62_compress_frame_ex(
     logos62_stats_t *stats_out
 );
 
-/* Convenience wrapper using default optimal LUT config */
-size_t logos62_compress_frame(
-    logos62_ctx_t *ctx,
-    const logos62_frame_view_t *curr,
-    const logos62_frame_view_t *prev,
-    int kernel_N, int num_threads,
-    uint8_t *dst, size_t dst_cap,
-    logos62_stats_t *stats_out
-);
-
 size_t logos62_decompress_frame(
     logos62_ctx_t *ctx,
     const uint8_t *src, size_t src_len,

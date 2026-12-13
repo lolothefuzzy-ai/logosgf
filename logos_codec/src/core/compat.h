@@ -40,6 +40,8 @@
       x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
       return (int)((((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
   }
+  static inline uint32_t logos_bswap32(uint32_t x) { return (uint32_t)_byteswap_ulong((unsigned long)x); }
+  static inline uint64_t logos_bswap64(uint64_t x) { return (uint64_t)_byteswap_uint64((unsigned __int64)x); }
 #else
   static inline int logos_clz64(uint64_t x) {
       return (x == 0ULL) ? 64 : __builtin_clzll(x);
@@ -47,6 +49,8 @@
   static inline int logos_popcount32(uint32_t x) {
       return __builtin_popcount(x);
   }
+  static inline uint32_t logos_bswap32(uint32_t x) { return __builtin_bswap32(x); }
+  static inline uint64_t logos_bswap64(uint64_t x) { return __builtin_bswap64(x); }
 #endif
 
 /* ---- Portable Monotonic Clock, Binary Stdio, and Threads ---- */

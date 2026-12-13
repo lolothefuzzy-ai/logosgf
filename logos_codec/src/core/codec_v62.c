@@ -25,24 +25,13 @@
 #define put_u16le  logos_put_u16le
 #define get_u16le  logos_get_u16le
 
-typedef logos_bw_t bw62_t;
-typedef logos_br_t br62_t;
-#define bw_init    logos_bw_init
-#define bw_drain   logos_bw_drain
-#define bw_put     logos_bw_put
-#define bw_flush   logos_bw_flush
-#define br_refill  logos_br_refill
-#define br_init    logos_br_init
-#define br_get     logos_br_get
-#define br_unary15 logos_br_unary15
-
 /* ============================================================================
- * PERSISTENT ZERO-ALLOCATION WORKSPACE (WITH CONFIGURABLE RING & IBC HTAB)
+ * PERSISTENT WORKSPACE (LAZY RING ALLOCATION — < 128 B STRUCT WHEN RING OFF!)
  * ============================================================================ */
 
 typedef struct {
-    LOGOS_ALIGNAS(64) uint8_t  ring_slots[LOGOS62_MAX_RING_SLOTS][1024]; /* Supports up to 256 slots */
-    int16_t               ring_htab[LOGOS62_MAX_RING_HTAB];
+    uint8_t              *ring_slots;   /* Lazily allocated ONLY if max_ring > 0 */
+    int16_t              *ring_htab;    /* Lazily allocated ONLY if max_ring > 0 */
     int32_t              *ibc_htab;     /* Up to 65536 entries (256 KB max) — ENCODER ONLY! */
     uint8_t              *ch_tiles;     /* Active N x N channel tiles */
     uint8_t              *sub8_tiles;   /* Active 8x8 missed sub-blocks from partial IBC tiles */
@@ -92,6 +81,7 @@ logos62_ctx_t *logos62_ctx_create(int max_width, int max_height, int max_threads
 void logos62_ctx_destroy(logos62_ctx_t *ctx) {
     if (!ctx) return;
     for (int t = 0; t < ctx->max_threads; t++) {
+        free(ctx->ws[t].ring_slots); free(ctx->ws[t].ring_htab);
         free(ctx->ws[t].ibc_htab);
         free(ctx->ws[t].ch_tiles);   free(ctx->ws[t].sub8_tiles);
         free(ctx->ws[t].sub8_cts);   free(ctx->ws[t].ibc_dists);
@@ -145,16 +135,21 @@ static inline uint32_t ring_htab_size_for(uint16_t max_slots) {
     return sz;
 }
 
-static inline void ring_reset(ws62_t *ws, uint16_t max_slots, uint16_t *h, uint16_t *c) {
+static inline bool ring_reset(ws62_t *ws, uint16_t max_slots, uint16_t *h, uint16_t *c) {
+    *h = 0; *c = 0;
+    if (max_slots == 0) return true;
+    if (!ws->ring_slots) ws->ring_slots = (uint8_t *)malloc((size_t)LOGOS62_MAX_RING_SLOTS * 1024u);
+    if (!ws->ring_htab)  ws->ring_htab  = (int16_t *)malloc((size_t)LOGOS62_MAX_RING_HTAB * sizeof(int16_t));
+    if (!ws->ring_slots || !ws->ring_htab) return false;
     uint32_t hsz = ring_htab_size_for(max_slots);
     for (uint32_t i = 0; i < hsz; i++) ws->ring_htab[i] = -1;
-    *h = 0; *c = 0;
+    return true;
 }
 
 static inline void ring_push(ws62_t *ws, uint16_t max_slots, uint16_t *h, uint16_t *c, const uint8_t *t, int n_sym) {
     if (max_slots == 0) return;
     uint16_t s = *h;
-    memcpy(ws->ring_slots[s], t, (size_t)n_sym);
+    memcpy(ws->ring_slots + (size_t)s * 1024u, t, (size_t)n_sym);
     uint32_t hmask = ring_htab_size_for(max_slots) - 1u;
     ws->ring_htab[hash_tile62(t, n_sym, hmask)] = (int16_t)s;
     *h = (uint16_t)((s + 1u) & (max_slots - 1u));
@@ -165,99 +160,20 @@ static inline int ring_find(const ws62_t *ws, uint16_t max_slots, uint16_t c, co
     if (max_slots == 0 || c == 0) return -1;
     uint32_t hmask = ring_htab_size_for(max_slots) - 1u;
     int16_t s = ws->ring_htab[hash_tile62(t, n_sym, hmask)];
-    if (s >= 0 && s < (int16_t)c && memcmp(ws->ring_slots[s], t, (size_t)n_sym) == 0) return (int)s;
+    if (s >= 0 && s < (int16_t)c && memcmp(ws->ring_slots + (size_t)s * 1024u, t, (size_t)n_sym) == 0) return (int)s;
     return -1;
 }
 
-static size_t enc_rice62(const uint8_t *data, int n_sym, uint8_t k, uint8_t *out, size_t cap) {
-    if (cap < 2) return cap + 1;
-    out[0] = data[0];
-    bw62_t bw; bw_init(&bw, out + 1, cap - 1);
-    uint32_t mask = (1u << k) - 1u;
-    if (k > 0) for (int i = 1; i < n_sym; i++) bw_put(&bw, data[i] & mask, k);
-    for (int i = 1; i < n_sym; i++) {
-        uint8_t z = data[i], q = (uint8_t)(z >> k);
-        if (q < 15u) { if (q > 0) bw_put(&bw, (1u << q) - 1u, q); bw_put(&bw, 0u, 1); }
-        else         { bw_put(&bw, 0x7FFFu, 15); bw_put(&bw, z, 8); }
+static inline bool tile_is_const_u64(const uint8_t *cur, int n_sym, uint8_t *c0_out) {
+    uint8_t c0 = cur[0];
+    uint64_t pat = (uint64_t)c0 * 0x0101010101010101ULL;
+    for (int i = 0; i < n_sym; i += 8) {
+        uint64_t w;
+        memcpy(&w, cur + i, 8u);
+        if (w != pat) return false;
     }
-    size_t n = 1u + bw_flush(&bw);
-    return bw.overflow ? (cap + 1) : n;
-}
-
-static bool dec_rice62(const uint8_t *in, size_t max_len, int n_sym, uint8_t k, uint8_t *out, size_t *used_out) {
-    if (max_len < 1) return false;
-    out[0] = in[0];
-    const uint8_t *sptr = in + 1;
-    br62_t br; br_init(&br, sptr, max_len - 1);
-    if (k > 0) for (int i = 1; i < n_sym; i++) out[i] = (uint8_t)br_get(&br, k);
-    else       memset(out + 1, 0, (size_t)(n_sym - 1));
-    for (int i = 1; i < n_sym; i++) {
-        uint32_t q = br_unary15(&br);
-        if (q < 15u) out[i] = (uint8_t)((q << k) | out[i]);
-        else         out[i] = (uint8_t)br_get(&br, 8);
-    }
-    if (br.underflow) return false;
-    size_t bits = (size_t)(br.ptr - sptr) * 8u - (size_t)br.avail;
-    *used_out = 1u + ((bits + 7u) / 8u);
-    return (*used_out <= max_len);
-}
-
-static size_t enc_rle_rice62(const uint8_t *data, int n_sym, uint8_t k, uint8_t *out, size_t cap) {
-    if (cap < 2) return cap + 1;
-    out[0] = data[0];
-    bw62_t bw; bw_init(&bw, out + 1, cap - 1);
-    uint32_t mask = (1u << k) - 1u;
-    int i = 1;
-    while (i < n_sym) {
-        if (data[i] == 0u) {
-            int run = 1;
-            while (i + run < n_sym && data[i + run] == 0u && run < 64) run++;
-            bw_put(&bw, (uint32_t)(run - 1), 7);
-            i += run;
-        } else {
-            uint8_t z = (uint8_t)(data[i] - 1u), q = (uint8_t)(z >> k);
-            bw_put(&bw, 1u, 1);
-            if (q < 15u) {
-                if (q > 0) bw_put(&bw, (1u << q) - 1u, q);
-                bw_put(&bw, 0u, 1);
-                if (k > 0) bw_put(&bw, z & mask, k);
-            } else {
-                bw_put(&bw, 0x7FFFu, 15);
-                bw_put(&bw, z, 8);
-            }
-            i++;
-        }
-    }
-    size_t n = 1u + bw_flush(&bw);
-    return bw.overflow ? (cap + 1) : n;
-}
-
-static bool dec_rle_rice62(const uint8_t *in, size_t max_len, int n_sym, uint8_t k, uint8_t *out, size_t *used_out) {
-    if (max_len < 1) return false;
-    out[0] = in[0];
-    const uint8_t *sptr = in + 1;
-    br62_t br; br_init(&br, sptr, max_len - 1);
-    int i = 1;
-    while (i < n_sym) {
-        uint32_t tag = br_get(&br, 1);
-        if (br.underflow) return false;
-        if (tag == 0u) {
-            int run = (int)br_get(&br, 6) + 1;
-            if (br.underflow) return false;
-            if (i + run > n_sym) run = n_sym - i;
-            memset(out + i, 0, (size_t)run);
-            i += run;
-        } else {
-            uint32_t q = br_unary15(&br);
-            uint8_t z = (q < 15u) ? (uint8_t)((q << k) | (k > 0 ? br_get(&br, k) : 0u))
-                                  : (uint8_t)br_get(&br, 8);
-            if (br.underflow) return false;
-            out[i++] = (uint8_t)(z + 1u);
-        }
-    }
-    size_t bits = (size_t)(br.ptr - sptr) * 8u - (size_t)br.avail;
-    *used_out = 1u + ((bits + 7u) / 8u);
-    return (*used_out <= max_len);
+    *c0_out = c0;
+    return true;
 }
 
 static size_t compress_tile_stream62(
@@ -265,17 +181,17 @@ static size_t compress_tile_stream62(
     uint8_t *dst, size_t dst_cap, logos62_stats_t *st
 ) {
     int n_sym = N * N;
-    uint8_t prev[1024], tmp[2200], tmp_gf[400];
-    memset(prev, 0, (size_t)n_sym);
-    bool has_prev = false;
-    uint16_t rh = 0, rc = 0; ring_reset(ws, max_ring, &rh, &rc);
+    uint8_t tmp[2200], tmp_gf[400];
+    const uint8_t *prev = NULL;
+    uint16_t rh = 0, rc = 0;
+    if (!ring_reset(ws, max_ring, &rh, &rc)) return 0;
 
     size_t out_pos = 0;
     int coal_type = 0, coal_cnt = 0; uint8_t coal_val = 0; size_t coal_hdr_pos = 0;
 
     for (size_t t = 0; t < n_tiles; t++) {
         const uint8_t *cur = tiles + t * (size_t)n_sym;
-        if (has_prev && memcmp(cur, prev, (size_t)n_sym) == 0) {
+        if (prev && memcmp(cur, prev, (size_t)n_sym) == 0) {
             if (coal_type == 1 && coal_cnt < 64) { dst[coal_hdr_pos] = (uint8_t)coal_cnt; coal_cnt++; }
             else {
                 if (out_pos + 1 > dst_cap) return 0;
@@ -284,16 +200,15 @@ static size_t compress_tile_stream62(
             }
             continue;
         }
-        uint8_t c0 = cur[0]; bool is_const = true;
-        for (int i = 1; i < n_sym; i++) if (cur[i] != c0) { is_const = false; break; }
-        if (is_const) {
+        uint8_t c0 = 0;
+        if (tile_is_const_u64(cur, n_sym, &c0)) {
             if (coal_type == 2 && coal_val == c0 && coal_cnt < 64) { dst[coal_hdr_pos] = (uint8_t)(0x40u | (uint8_t)coal_cnt); coal_cnt++; }
             else {
                 if (out_pos + 2 > dst_cap) return 0;
                 coal_hdr_pos = out_pos; dst[out_pos++] = 0x40u; dst[out_pos++] = c0;
                 coal_type = 2; coal_val = c0; coal_cnt = 1; if (st) st->header_bytes++;
             }
-            memset(prev, c0, (size_t)n_sym); has_prev = true;
+            prev = cur;
             ring_push(ws, max_ring, &rh, &rc, cur, n_sym);
             continue;
         }
@@ -309,7 +224,7 @@ static size_t compress_tile_stream62(
                 dst[out_pos++] = 0xDFu; dst[out_pos++] = (uint8_t)rslot;
                 if (st) st->header_bytes += 2;
             }
-            memcpy(prev, cur, (size_t)n_sym); has_prev = true;
+            prev = cur;
             if (st) st->ring_hits++;
             continue;
         }
@@ -327,12 +242,12 @@ static size_t compress_tile_stream62(
                 int n_nz = n_body - n_zero;
                 uint64_t sc = (n_nz > 0) ? ((nz_sum * 7ULL) / ((uint64_t)n_nz * 10ULL)) : 0ULL;
                 uint8_t k = 0; while (k < 5 && ((1ULL << k) <= sc)) k++;
-                size_t len = enc_rle_rice62(cur, n_sym, k, tmp, sizeof(tmp));
+                size_t len = logos_enc_rle_rice_n(cur, n_sym, k, tmp, sizeof(tmp));
                 if (len < best_len) { best_len = len; best_hdr = (uint8_t)(0x80u | ((k & 7u) << 1) | 1u); best_ptr = tmp; best_type = 2; }
             } else {
                 uint64_t sc = (exact_e * 7ULL) / ((uint64_t)n_body * 10ULL);
                 uint8_t k = 0; while (k < 5 && ((1ULL << k) <= sc)) k++;
-                size_t len = enc_rice62(cur, n_sym, k, tmp, sizeof(tmp));
+                size_t len = logos_enc_rice_n(cur, n_sym, k, tmp, sizeof(tmp));
                 if (len < best_len) { best_len = len; best_hdr = (uint8_t)(0x80u | ((k & 7u) << 1) | 0u); best_ptr = tmp; best_type = 1; }
             }
         }
@@ -393,7 +308,7 @@ static size_t compress_tile_stream62(
                 else if (best_type == 4) st->gf_fold_hits++;
             }
         }
-        memcpy(prev, cur, (size_t)n_sym); has_prev = true;
+        prev = cur;
         ring_push(ws, max_ring, &rh, &rc, cur, n_sym);
     }
     return out_pos;
@@ -403,65 +318,74 @@ static bool decompress_tile_stream62(
     ws62_t *ws, const uint8_t *src, size_t src_len,
     uint8_t *tiles_out, size_t n_tiles, int N, uint16_t max_ring
 ) {
-    int n_sym = N * N; uint8_t prev[1024]; memset(prev, 0, (size_t)n_sym);
-    uint16_t rh = 0, rc = 0; ring_reset(ws, max_ring, &rh, &rc);
+    static const uint8_t ZERO_TILE[1024] = {0};
+    int n_sym = N * N;
+    const uint8_t *prev = ZERO_TILE;
+    uint16_t rh = 0, rc = 0;
+    if (!ring_reset(ws, max_ring, &rh, &rc)) return false;
     size_t in_pos = 0, t = 0;
     while (t < n_tiles && in_pos < src_len) {
         uint8_t hdr = src[in_pos++], top2 = (uint8_t)(hdr >> 6);
         if (top2 == 0u) {
             int run = (int)(hdr & 0x3Fu) + 1;
-            for (int r = 0; r < run && t < n_tiles; r++, t++) memcpy(tiles_out + t*(size_t)n_sym, prev, (size_t)n_sym);
+            for (int r = 0; r < run && t < n_tiles; r++, t++) memcpy(tiles_out + t * (size_t)n_sym, prev, (size_t)n_sym);
         } else if (top2 == 1u) {
             if (in_pos >= src_len) return false;
-            int run = (int)(hdr & 0x3Fu) + 1; uint8_t c0 = src[in_pos++]; memset(prev, c0, (size_t)n_sym);
-            for (int r = 0; r < run && t < n_tiles; r++, t++) memset(tiles_out + t*(size_t)n_sym, c0, (size_t)n_sym);
+            int run = (int)(hdr & 0x3Fu) + 1;
+            uint8_t c0 = src[in_pos++];
+            size_t avail = n_tiles - t;
+            size_t cnt = ((size_t)run < avail) ? (size_t)run : avail;
+            uint8_t *first_dst = tiles_out + t * (size_t)n_sym;
+            memset(first_dst, c0, cnt * (size_t)n_sym);
+            t += cnt;
+            prev = first_dst;
             ring_push(ws, max_ring, &rh, &rc, prev, n_sym);
         } else if (top2 == 2u) {
             uint8_t k = (uint8_t)((hdr >> 1) & 7u), is_rle = (uint8_t)(hdr & 1u);
             uint8_t *dst_t = tiles_out + t * (size_t)n_sym; size_t used = 0;
-            bool ok = is_rle ? dec_rle_rice62(src+in_pos, src_len-in_pos, n_sym, k, dst_t, &used)
-                             : dec_rice62(src+in_pos, src_len-in_pos, n_sym, k, dst_t, &used);
+            bool ok = is_rle ? logos_dec_rle_rice_n(src + in_pos, src_len - in_pos, n_sym, k, dst_t, &used)
+                             : logos_dec_rice_n(src + in_pos, src_len - in_pos, n_sym, k, dst_t, &used);
             if (!ok) return false;
-            in_pos += used; memcpy(prev, dst_t, (size_t)n_sym); ring_push(ws, max_ring, &rh, &rc, dst_t, n_sym); t++;
+            in_pos += used; prev = dst_t; ring_push(ws, max_ring, &rh, &rc, dst_t, n_sym); t++;
         } else if ((hdr & 0xE0u) == 0xE0u) {
             uint16_t slot = (uint16_t)(hdr & 0x1Fu); if (slot >= rc) return false;
             uint8_t *dst_t = tiles_out + t * (size_t)n_sym;
-            memcpy(dst_t, ws->ring_slots[slot], (size_t)n_sym); memcpy(prev, dst_t, (size_t)n_sym); t++;
+            memcpy(dst_t, ws->ring_slots + (size_t)slot * 1024u, (size_t)n_sym); prev = dst_t; t++;
         } else if (hdr == 0xDFu) {
             if (in_pos >= src_len) return false;
             uint16_t slot = (uint16_t)src[in_pos++]; if (slot >= rc) return false;
             uint8_t *dst_t = tiles_out + t * (size_t)n_sym;
-            memcpy(dst_t, ws->ring_slots[slot], (size_t)n_sym); memcpy(prev, dst_t, (size_t)n_sym); t++;
+            memcpy(dst_t, ws->ring_slots + (size_t)slot * 1024u, (size_t)n_sym); prev = dst_t; t++;
         } else if ((hdr & 0xF0u) == 0xC0u) {
             int run = (int)(hdr & 0x0Fu) + 1;
             for (int r = 0; r < run && t < n_tiles; r++, t++) {
                 if (in_pos + (size_t)n_sym > src_len) return false;
                 uint8_t *dst_t = tiles_out + t * (size_t)n_sym;
                 memcpy(dst_t, src + in_pos, (size_t)n_sym); in_pos += (size_t)n_sym;
-                memcpy(prev, dst_t, (size_t)n_sym); ring_push(ws, max_ring, &rh, &rc, dst_t, n_sym);
+                prev = dst_t; ring_push(ws, max_ring, &rh, &rc, dst_t, n_sym);
             }
         } else if (hdr == LOGOS_TAG_QUAD_GF_RAW) {
             if (N != 16) return false;
             size_t used = 0; uint8_t *dst_t = tiles_out + t * 256u;
             if (!logos_dec_quad_gf_tile16(src + in_pos, src_len - in_pos, dst_t, &used)) return false;
-            in_pos += used; memcpy(prev, dst_t, 256u); ring_push(ws, max_ring, &rh, &rc, dst_t, 256); t++;
+            in_pos += used; prev = dst_t; ring_push(ws, max_ring, &rh, &rc, dst_t, 256); t++;
         } else if (hdr == LOGOS_TAG_PAL_GF2) {
-            if (in_pos + 2u + (size_t)(n_sym/8) > src_len) return false;
+            if (in_pos + 2u + (size_t)(n_sym / 8) > src_len) return false;
             uint8_t p0 = src[in_pos++], p1 = src[in_pos++]; uint8_t *dst_t = tiles_out + t * (size_t)n_sym;
             for (int g = 0; g < n_sym / 8; g++) {
                 uint8_t m = src[in_pos++];
-                for (int j = 0; j < 8; j++) dst_t[g*8+j] = ((m >> (7 - j)) & 1u) ? p1 : p0;
+                for (int j = 0; j < 8; j++) dst_t[g * 8 + j] = ((m >> (7 - j)) & 1u) ? p1 : p0;
             }
-            memcpy(prev, dst_t, (size_t)n_sym); ring_push(ws, max_ring, &rh, &rc, dst_t, n_sym); t++;
+            prev = dst_t; ring_push(ws, max_ring, &rh, &rc, dst_t, n_sym); t++;
         } else if (hdr == LOGOS_TAG_PAL_GF4) {
-            if (in_pos + 4u + (size_t)(n_sym/4) > src_len) return false;
+            if (in_pos + 4u + (size_t)(n_sym / 4) > src_len) return false;
             const uint8_t *pal = src + in_pos; in_pos += 4; uint8_t *dst_t = tiles_out + t * (size_t)n_sym;
             for (int g = 0; g < n_sym / 4; g++) {
                 uint8_t b = src[in_pos++];
-                dst_t[4*g+0]=pal[(b>>6)&3u]; dst_t[4*g+1]=pal[(b>>4)&3u];
-                dst_t[4*g+2]=pal[(b>>2)&3u]; dst_t[4*g+3]=pal[b&3u];
+                dst_t[4 * g + 0] = pal[(b >> 6) & 3u]; dst_t[4 * g + 1] = pal[(b >> 4) & 3u];
+                dst_t[4 * g + 2] = pal[(b >> 2) & 3u]; dst_t[4 * g + 3] = pal[b & 3u];
             }
-            memcpy(prev, dst_t, (size_t)n_sym); ring_push(ws, max_ring, &rh, &rc, dst_t, n_sym); t++;
+            prev = dst_t; ring_push(ws, max_ring, &rh, &rc, dst_t, n_sym); t++;
         } else {
             return false;
         }
@@ -572,15 +496,123 @@ static void extract_tile_420(const logos62_frame_view_t *fv, int x0, int y0, int
     if (fv->fmt == LOGOS62_PIX_NV12) {
         for (int r=0; r<hN; r++) {
             const uint8_t *uv = fv->data[1] + (size_t)clampi(cy0+r,0,ch-1)*fv->linesize[1];
-            for (int c=0; c<hN; c++) { int sx=clampi(cx0+c,0,cw-1); pu[r*hN+c]=uv[2*sx]; pv[r*hN+c]=uv[2*sx+1]; }
+            if (cx0 >= 0 && cx0 + hN <= cw) {
+                const uint8_t *p = uv + (size_t)cx0 * 2u;
+                for (int c=0; c<hN; c++) { pu[r*hN+c]=p[2*c]; pv[r*hN+c]=p[2*c+1]; }
+            } else {
+                for (int c=0; c<hN; c++) { int sx=clampi(cx0+c,0,cw-1); pu[r*hN+c]=uv[2*sx]; pv[r*hN+c]=uv[2*sx+1]; }
+            }
         }
     } else {
         for (int r=0; r<hN; r++) {
             int sy = clampi(cy0+r,0,ch-1);
             const uint8_t *ur = fv->data[1]+(size_t)sy*fv->linesize[1], *vr = fv->data[2]+(size_t)sy*fv->linesize[2];
-            for (int c=0; c<hN; c++) { int sx=clampi(cx0+c,0,cw-1); pu[r*hN+c]=ur[sx]; pv[r*hN+c]=vr[sx]; }
+            if (cx0 >= 0 && cx0 + hN <= cw) {
+                memcpy(pu + r * hN, ur + cx0, (size_t)hN);
+                memcpy(pv + r * hN, vr + cx0, (size_t)hN);
+            } else {
+                for (int c=0; c<hN; c++) { int sx=clampi(cx0+c,0,cw-1); pu[r*hN+c]=ur[sx]; pv[r*hN+c]=vr[sx]; }
+            }
         }
     }
+}
+
+/* Direct row-compare fast paths for P-frame SKIP (avoids 2x planar extract on unchanged tiles!) */
+static inline bool tile_equal_444(
+    const logos62_frame_view_t *c, const logos62_frame_view_t *p, int x0, int y0, int N, bool alpha_active
+) {
+    if (c->fmt == LOGOS62_PIX_BGRX32 || (c->fmt == LOGOS62_PIX_BGRA32 && !alpha_active)) return false;
+    int rm = (y0 + N <= c->height) ? N : (c->height - y0);
+    int cm = (x0 + N <= c->width)  ? N : (c->width - x0);
+    if (c->fmt == LOGOS62_PIX_I444) {
+        for (int ch = 0; ch < 3; ch++)
+            for (int r = 0; r < rm; r++)
+                if (memcmp(c->data[ch] + (size_t)(y0 + r) * c->linesize[ch] + (size_t)x0,
+                           p->data[ch] + (size_t)(y0 + r) * p->linesize[ch] + (size_t)x0, (size_t)cm) != 0) return false;
+        return true;
+    }
+    size_t bpp = (c->fmt == LOGOS62_PIX_RGB24) ? 3u : 4u;
+    size_t rb = (size_t)cm * bpp;
+    for (int r = 0; r < rm; r++)
+        if (memcmp(c->data[0] + (size_t)(y0 + r) * c->linesize[0] + (size_t)x0 * bpp,
+                   p->data[0] + (size_t)(y0 + r) * p->linesize[0] + (size_t)x0 * bpp, rb) != 0) return false;
+    return true;
+}
+
+static inline bool tile_equal_420(
+    const logos62_frame_view_t *c, const logos62_frame_view_t *p, int x0, int y0, int N
+) {
+    int rm = (y0 + N <= c->height) ? N : (c->height - y0);
+    int cm = (x0 + N <= c->width)  ? N : (c->width - x0);
+    for (int r = 0; r < rm; r++)
+        if (memcmp(c->data[0] + (size_t)(y0 + r) * c->linesize[0] + (size_t)x0,
+                   p->data[0] + (size_t)(y0 + r) * p->linesize[0] + (size_t)x0, (size_t)cm) != 0) return false;
+    int cw = (c->width + 1) / 2, ch = (c->height + 1) / 2, hN = N / 2, cx0 = x0 / 2, cy0 = y0 / 2;
+    int crm = (cy0 + hN <= ch) ? hN : (ch - cy0), ccm = (cx0 + hN <= cw) ? hN : (cw - cx0);
+    if (c->fmt == LOGOS62_PIX_NV12) {
+        for (int r = 0; r < crm; r++)
+            if (memcmp(c->data[1] + (size_t)(cy0 + r) * c->linesize[1] + (size_t)cx0 * 2u,
+                       p->data[1] + (size_t)(cy0 + r) * p->linesize[1] + (size_t)cx0 * 2u, (size_t)ccm * 2u) != 0) return false;
+    } else {
+        for (int ch_i = 1; ch_i <= 2; ch_i++)
+            for (int r = 0; r < crm; r++)
+                if (memcmp(c->data[ch_i] + (size_t)(cy0 + r) * c->linesize[ch_i] + (size_t)cx0,
+                           p->data[ch_i] + (size_t)(cy0 + r) * p->linesize[ch_i] + (size_t)cx0, (size_t)ccm) != 0) return false;
+    }
+    return true;
+}
+
+/* Direct row-copy fast path for SKIP (rt==0) and interior GMV_EXACT (rt==1) — zero planar unpack/repack! */
+static inline bool copy_tile_direct_444(
+    logos62_frame_mut_t *out, const logos62_frame_view_t *prev, int x0, int y0, int sx0, int sy0, int N, bool alpha_active
+) {
+    int rm = (y0 + N <= out->height) ? N : (out->height - y0);
+    int cm = (x0 + N <= out->width)  ? N : (out->width - x0);
+    if (rm <= 0 || cm <= 0) return true;
+    if (sx0 < 0 || sy0 < 0 || sx0 + cm > prev->width || sy0 + rm > prev->height) return false;
+    if (out->fmt == LOGOS62_PIX_BGRA32 && !alpha_active) return false; /* opaque alpha writes 0xFF */
+    if (out->fmt == LOGOS62_PIX_I444) {
+        for (int p = 0; p < 3; p++) {
+            for (int r = 0; r < rm; r++)
+                memcpy(out->data[p] + (size_t)(y0 + r) * out->linesize[p] + (size_t)x0,
+                       prev->data[p] + (size_t)(sy0 + r) * prev->linesize[p] + (size_t)sx0, (size_t)cm);
+        }
+    } else {
+        size_t bpp = (out->fmt == LOGOS62_PIX_RGB24) ? 3u : 4u;
+        size_t row_b = (size_t)cm * bpp;
+        for (int r = 0; r < rm; r++)
+            memcpy(out->data[0] + (size_t)(y0 + r) * out->linesize[0] + (size_t)x0 * bpp,
+                   prev->data[0] + (size_t)(sy0 + r) * prev->linesize[0] + (size_t)sx0 * bpp, row_b);
+    }
+    return true;
+}
+
+static inline bool copy_tile_direct_420(
+    logos62_frame_mut_t *out, const logos62_frame_view_t *prev, int x0, int y0, int sx0, int sy0, int N
+) {
+    int rm = (y0 + N <= out->height) ? N : (out->height - y0);
+    int cm = (x0 + N <= out->width)  ? N : (out->width - x0);
+    if (rm <= 0 || cm <= 0) return true;
+    int cw = (out->width + 1) / 2, ch = (out->height + 1) / 2, hN = N / 2;
+    int cx0 = x0 / 2, cy0 = y0 / 2, scx0 = sx0 / 2, scy0 = sy0 / 2;
+    int crm = (cy0 + hN <= ch) ? hN : (ch - cy0);
+    int ccm = (cx0 + hN <= cw) ? hN : (cw - cx0);
+    if (sx0 < 0 || sy0 < 0 || sx0 + cm > prev->width || sy0 + rm > prev->height) return false;
+    if (scx0 < 0 || scy0 < 0 || scx0 + ccm > cw || scy0 + crm > ch) return false;
+    for (int r = 0; r < rm; r++)
+        memcpy(out->data[0] + (size_t)(y0 + r) * out->linesize[0] + (size_t)x0,
+               prev->data[0] + (size_t)(sy0 + r) * prev->linesize[0] + (size_t)sx0, (size_t)cm);
+    if (out->fmt == LOGOS62_PIX_NV12) {
+        for (int r = 0; r < crm; r++)
+            memcpy(out->data[1] + (size_t)(cy0 + r) * out->linesize[1] + (size_t)cx0 * 2u,
+                   prev->data[1] + (size_t)(scy0 + r) * prev->linesize[1] + (size_t)scx0 * 2u, (size_t)ccm * 2u);
+    } else {
+        for (int p = 1; p <= 2; p++)
+            for (int r = 0; r < crm; r++)
+                memcpy(out->data[p] + (size_t)(cy0 + r) * out->linesize[p] + (size_t)cx0,
+                       prev->data[p] + (size_t)(scy0 + r) * prev->linesize[p] + (size_t)scx0, (size_t)ccm);
+    }
+    return true;
 }
 
 static void write_tile_420(logos62_frame_mut_t *out, int x0, int y0, int N,
@@ -612,25 +644,8 @@ static void plane_med_raw_e(const uint8_t *in, int N, uint8_t *e_out) {
     }
 }
 
-static void plane_med_fwd(const uint8_t *in, int N, uint8_t *out) {
-    out[0] = in[0];
-    for (int c = 1; c < N; c++) out[c] = zz8_enc((uint8_t)(in[c] - in[c-1]));
-    for (int r = 1; r < N; r++) {
-        int r0 = r*N, p0 = (r-1)*N;
-        out[r0] = zz8_enc((uint8_t)(in[r0] - in[p0]));
-        for (int c = 1; c < N; c++) out[r0+c] = zz8_enc((uint8_t)(in[r0+c] - med_p(in[r0+c-1], in[p0+c], in[p0+c-1])));
-    }
-}
-
-static void plane_med_inv(const uint8_t *in, int N, uint8_t *out) {
-    out[0] = in[0];
-    for (int c = 1; c < N; c++) out[c] = (uint8_t)(out[c-1] + zz8_dec(in[c]));
-    for (int r = 1; r < N; r++) {
-        int r0 = r*N, p0 = (r-1)*N;
-        out[r0] = (uint8_t)(out[p0] + zz8_dec(in[r0]));
-        for (int c = 1; c < N; c++) out[r0+c] = (uint8_t)(med_p(out[r0+c-1], out[p0+c], out[p0+c-1]) + zz8_dec(in[r0+c]));
-    }
-}
+#define plane_med_fwd(in, N, out) logos_med_encode_tile((in), (out), (N))
+#define plane_med_inv(in, N, out) logos_med_decode_tile((in), (out), (N))
 
 static uint8_t best_ct_pack(
     const uint8_t *e0, const uint8_t *e1, const uint8_t *e2, int n_sym, bool is_intra,
@@ -652,18 +667,20 @@ static uint8_t best_ct_pack(
     if (sn < be) { be = sn; ct = 3; }
     *best_e_out = be;
 
-    if (ct == 0) {
-        if (is_intra) { o0[0]=e0[0]; o1[0]=zz8_enc((uint8_t)(e1[0]-e0[0])); o2[0]=zz8_enc((uint8_t)(e2[0]-e0[0])); }
-        for (int i=start; i<n_sym; i++) { o0[i]=zz8_enc(e0[i]); o1[i]=zz8_enc((uint8_t)(e1[i]-e0[i])); o2[i]=zz8_enc((uint8_t)(e2[i]-e0[i])); }
-    } else if (ct == 1) {
-        if (is_intra) { o1[0]=e1[0]; o0[0]=zz8_enc((uint8_t)(e0[0]-e1[0])); o2[0]=zz8_enc((uint8_t)(e2[0]-e1[0])); }
-        for (int i=start; i<n_sym; i++) { o1[i]=zz8_enc(e1[i]); o0[i]=zz8_enc((uint8_t)(e0[i]-e1[i])); o2[i]=zz8_enc((uint8_t)(e2[i]-e1[i])); }
-    } else if (ct == 2) {
-        if (is_intra) { o2[0]=e2[0]; o0[0]=zz8_enc((uint8_t)(e0[0]-e2[0])); o1[0]=zz8_enc((uint8_t)(e1[0]-e2[0])); }
-        for (int i=start; i<n_sym; i++) { o2[i]=zz8_enc(e2[i]); o0[i]=zz8_enc((uint8_t)(e0[i]-e2[i])); o1[i]=zz8_enc((uint8_t)(e1[i]-e2[i])); }
+    const uint8_t *ea[3] = { e0, e1, e2 };
+    uint8_t *oa[3] = { o0, o1, o2 };
+    if (ct < 3u) {
+        int a = (int)ct, b = (a + 1) % 3, c = (a + 2) % 3;
+        const uint8_t *pa = ea[a], *pb = ea[b], *pc = ea[c];
+        uint8_t *qa = oa[a], *qb = oa[b], *qc = oa[c];
+        if (is_intra) { qa[0] = pa[0]; qb[0] = zz8_enc((uint8_t)(pb[0] - pa[0])); qc[0] = zz8_enc((uint8_t)(pc[0] - pa[0])); }
+        for (int i = start; i < n_sym; i++) {
+            uint8_t v = pa[i];
+            qa[i] = zz8_enc(v); qb[i] = zz8_enc((uint8_t)(pb[i] - v)); qc[i] = zz8_enc((uint8_t)(pc[i] - v));
+        }
     } else {
-        if (is_intra) { o0[0]=e0[0]; o1[0]=e1[0]; o2[0]=e2[0]; }
-        for (int i=start; i<n_sym; i++) { o0[i]=zz8_enc(e0[i]); o1[i]=zz8_enc(e1[i]); o2[i]=zz8_enc(e2[i]); }
+        if (is_intra) { o0[0] = e0[0]; o1[0] = e1[0]; o2[0] = e2[0]; }
+        for (int i = start; i < n_sym; i++) { o0[i] = zz8_enc(e0[i]); o1[i] = zz8_enc(e1[i]); o2[i] = zz8_enc(e2[i]); }
     }
     return ct;
 }
@@ -673,15 +690,17 @@ static void best_ct_spatial_inv(const uint8_t *i0, const uint8_t *i1, const uint
     if (ct == 3) { plane_med_inv(i0, N, g); plane_med_inv(i1, N, r); plane_med_inv(i2, N, b); return; }
     int n_sym = N * N;
     uint8_t eg[1024], er[1024], eb[1024];
-    if (ct == 0) {
-        g[0]=i0[0]; r[0]=(uint8_t)(g[0]+zz8_dec(i1[0])); b[0]=(uint8_t)(g[0]+zz8_dec(i2[0]));
-        for (int i=1; i<n_sym; i++) { uint8_t d0=zz8_dec(i0[i]); eg[i]=d0; er[i]=(uint8_t)(d0+zz8_dec(i1[i])); eb[i]=(uint8_t)(d0+zz8_dec(i2[i])); }
-    } else if (ct == 1) {
-        r[0]=i1[0]; g[0]=(uint8_t)(r[0]+zz8_dec(i0[0])); b[0]=(uint8_t)(r[0]+zz8_dec(i2[0]));
-        for (int i=1; i<n_sym; i++) { uint8_t d1=zz8_dec(i1[i]); er[i]=d1; eg[i]=(uint8_t)(d1+zz8_dec(i0[i])); eb[i]=(uint8_t)(d1+zz8_dec(i2[i])); }
-    } else {
-        b[0]=i2[0]; g[0]=(uint8_t)(b[0]+zz8_dec(i0[0])); r[0]=(uint8_t)(b[0]+zz8_dec(i1[0]));
-        for (int i=1; i<n_sym; i++) { uint8_t d2=zz8_dec(i2[i]); eb[i]=d2; eg[i]=(uint8_t)(d2+zz8_dec(i0[i])); er[i]=(uint8_t)(d2+zz8_dec(i1[i])); }
+    const uint8_t *ia[3] = { i0, i1, i2 };
+    uint8_t *da[3] = { g, r, b }, *ea[3] = { eg, er, eb };
+    int a = (int)ct, ch1 = (a + 1) % 3, ch2 = (a + 2) % 3;
+    const uint8_t *pa = ia[a], *pb = ia[ch1], *pc = ia[ch2];
+    uint8_t *qa = ea[a], *qb = ea[ch1], *qc = ea[ch2];
+    da[a][0] = pa[0];
+    da[ch1][0] = (uint8_t)(pa[0] + zz8_dec(pb[0]));
+    da[ch2][0] = (uint8_t)(pa[0] + zz8_dec(pc[0]));
+    for (int i = 1; i < n_sym; i++) {
+        uint8_t v = zz8_dec(pa[i]);
+        qa[i] = v; qb[i] = (uint8_t)(v + zz8_dec(pb[i])); qc[i] = (uint8_t)(v + zz8_dec(pc[i]));
     }
     for (int c = 1; c < N; c++) { g[c]=(uint8_t)(g[c-1]+eg[c]); r[c]=(uint8_t)(r[c-1]+er[c]); b[c]=(uint8_t)(b[c-1]+eb[c]); }
     for (int row = 1; row < N; row++) {
@@ -822,6 +841,9 @@ size_t logos62_compress_frame_ex(
                 int y0 = (my0 + ly) * N;
                 for (int mx = 0; mx < mw; mx++) {
                     int x0 = mx * N; size_t li = (size_t)ly * (size_t)mw + (size_t)mx;
+                    if (is_p && tile_equal_420(curr, prev, x0, y0, N)) {
+                        routes[li] = 0; lst.skip_tiles++; continue;
+                    }
                     extract_tile_420(curr, x0, y0, N, cy, cu, cv);
                     if (!is_p) {
                         routes[li] = 3;
@@ -830,11 +852,7 @@ size_t logos62_compress_frame_ex(
                         plane_med_fwd(cv, hN, act_v + n_act*(size_t)c_sym);
                         n_act++; lst.intra_tiles++; continue;
                     }
-                    extract_tile_420(prev, x0, y0, N, py, pu, pv);
-                    if (memcmp(cy,py,(size_t)n_sym)==0 && memcmp(cu,pu,(size_t)c_sym)==0 && memcmp(cv,pv,(size_t)c_sym)==0) {
-                        routes[li] = 0; lst.skip_tiles++; continue;
-                    }
-                    if (gdx != 0 || gdy != 0) extract_tile_420(prev, x0+gdx, y0+gdy, N, py, pu, pv);
+                    extract_tile_420(prev, x0+gdx, y0+gdy, N, py, pu, pv);
                     uint64_t e_gmv = 0;
                     for (int i=0; i<n_sym; i++) { dy[i]=zz8_enc((uint8_t)(cy[i]-py[i])); e_gmv+=dy[i]; }
                     for (int i=0; i<c_sym; i++) { du[i]=zz8_enc((uint8_t)(cu[i]-pu[i])); dv[i]=zz8_enc((uint8_t)(cv[i]-pv[i])); e_gmv+=(uint64_t)du[i]+dv[i]; }
@@ -924,37 +942,41 @@ size_t logos62_compress_frame_ex(
                     bool extracted_curr = false;
 
                     if (is_p) {
-                        extract_tile_444(curr, x0, y0, N, c0, c1, c2, alpha_active ? ca : NULL);
-                        extracted_curr = true;
-                        extract_tile_444(prev, x0, y0, N, p0, p1, p2, alpha_active ? pa : NULL);
-                        if (memcmp(c0,p0,(size_t)n_sym)==0 && memcmp(c1,p1,(size_t)n_sym)==0 &&
-                            memcmp(c2,p2,(size_t)n_sym)==0 && (!alpha_active || memcmp(ca,pa,(size_t)n_sym)==0)) {
+                        if (tile_equal_444(curr, prev, x0, y0, N, alpha_active)) {
                             rt = 0; lst.skip_tiles++;
                         } else {
-                            if (gdx != 0 || gdy != 0) extract_tile_444(prev, x0+gdx, y0+gdy, N, p0, p1, p2, alpha_active ? pa : NULL);
-                            if (is_rgb) {
-                                uint8_t rd0[1024], rd1[1024], rd2[1024];
-                                for (int i=0; i<n_sym; i++) { rd0[i]=(uint8_t)(c0[i]-p0[i]); rd1[i]=(uint8_t)(c1[i]-p1[i]); rd2[i]=(uint8_t)(c2[i]-p2[i]); }
-                                gmv_ct = best_ct_pack(rd0, rd1, rd2, n_sym, false, d0, d1, d2, &e_gmv);
+                            extract_tile_444(curr, x0, y0, N, c0, c1, c2, alpha_active ? ca : NULL);
+                            extracted_curr = true;
+                            extract_tile_444(prev, x0, y0, N, p0, p1, p2, alpha_active ? pa : NULL);
+                            if (memcmp(c0,p0,(size_t)n_sym)==0 && memcmp(c1,p1,(size_t)n_sym)==0 &&
+                                memcmp(c2,p2,(size_t)n_sym)==0 && (!alpha_active || memcmp(ca,pa,(size_t)n_sym)==0)) {
+                                rt = 0; lst.skip_tiles++;
                             } else {
-                                for (int i=0; i<n_sym; i++) {
-                                    d0[i]=zz8_enc((uint8_t)(c0[i]-p0[i])); d1[i]=zz8_enc((uint8_t)(c1[i]-p1[i])); d2[i]=zz8_enc((uint8_t)(c2[i]-p2[i]));
-                                    e_gmv += (uint64_t)d0[i]+d1[i]+d2[i];
-                                }
-                            }
-                            if (alpha_active) for (int i=0; i<n_sym; i++) { da[i]=zz8_enc((uint8_t)(ca[i]-pa[i])); e_gmv+=da[i]; }
-                            if (e_gmv == 0ULL) { rt = 1; lst.gmv_exact_tiles++; }
-                            else if (e_gmv <= (uint64_t)(n_sym * n_ch) * 6ULL) { rt = 2; }
-                            else {
+                                if (gdx != 0 || gdy != 0) extract_tile_444(prev, x0+gdx, y0+gdy, N, p0, p1, p2, alpha_active ? pa : NULL);
                                 if (is_rgb) {
-                                    plane_med_raw_e(c0, N, e0); plane_med_raw_e(c1, N, e1); plane_med_raw_e(c2, N, e2);
-                                    int_ct = best_ct_pack(e0, e1, e2, n_sym, true, i0, i1, i2, &e_int);
+                                    uint8_t rd0[1024], rd1[1024], rd2[1024];
+                                    for (int i=0; i<n_sym; i++) { rd0[i]=(uint8_t)(c0[i]-p0[i]); rd1[i]=(uint8_t)(c1[i]-p1[i]); rd2[i]=(uint8_t)(c2[i]-p2[i]); }
+                                    gmv_ct = best_ct_pack(rd0, rd1, rd2, n_sym, false, d0, d1, d2, &e_gmv);
                                 } else {
-                                    plane_med_fwd(c0, N, i0); plane_med_fwd(c1, N, i1); plane_med_fwd(c2, N, i2);
-                                    for (int i=1; i<n_sym; i++) e_int += (uint64_t)i0[i]+i1[i]+i2[i];
+                                    for (int i=0; i<n_sym; i++) {
+                                        d0[i]=zz8_enc((uint8_t)(c0[i]-p0[i])); d1[i]=zz8_enc((uint8_t)(c1[i]-p1[i])); d2[i]=zz8_enc((uint8_t)(c2[i]-p2[i]));
+                                        e_gmv += (uint64_t)d0[i]+d1[i]+d2[i];
+                                    }
                                 }
-                                if (alpha_active) { plane_med_fwd(ca, N, ia); for (int i=1; i<n_sym; i++) e_int += ia[i]; }
-                                rt = (e_gmv <= e_int) ? 2 : 3;
+                                if (alpha_active) for (int i=0; i<n_sym; i++) { da[i]=zz8_enc((uint8_t)(ca[i]-pa[i])); e_gmv+=da[i]; }
+                                if (e_gmv == 0ULL) { rt = 1; lst.gmv_exact_tiles++; }
+                                else if (e_gmv <= (uint64_t)(n_sym * n_ch) * 6ULL) { rt = 2; }
+                                else {
+                                    if (is_rgb) {
+                                        plane_med_raw_e(c0, N, e0); plane_med_raw_e(c1, N, e1); plane_med_raw_e(c2, N, e2);
+                                        int_ct = best_ct_pack(e0, e1, e2, n_sym, true, i0, i1, i2, &e_int);
+                                    } else {
+                                        plane_med_fwd(c0, N, i0); plane_med_fwd(c1, N, i1); plane_med_fwd(c2, N, i2);
+                                        for (int i=1; i<n_sym; i++) e_int += (uint64_t)i0[i]+i1[i]+i2[i];
+                                    }
+                                    if (alpha_active) { plane_med_fwd(ca, N, ia); for (int i=1; i<n_sym; i++) e_int += ia[i]; }
+                                    rt = (e_gmv <= e_int) ? 2 : 3;
+                                }
                             }
                         }
                     }
@@ -1182,18 +1204,6 @@ size_t logos62_compress_frame_ex(
     return pos;
 }
 
-size_t logos62_compress_frame(
-    logos62_ctx_t *ctx,
-    const logos62_frame_view_t *curr,
-    const logos62_frame_view_t *prev,
-    int kernel_N, int num_threads,
-    uint8_t *dst, size_t dst_cap,
-    logos62_stats_t *stats_out
-) {
-    logos62_cfg_t cfg = logos62_default_cfg(kernel_N, num_threads);
-    return logos62_compress_frame_ex(ctx, curr, prev, &cfg, dst, dst_cap, stats_out);
-}
-
 size_t logos62_decompress_frame(
     logos62_ctx_t *ctx,
     const uint8_t *src, size_t src_len,
@@ -1269,13 +1279,18 @@ size_t logos62_decompress_frame(
                 int y0 = (my0 + ly) * N;
                 for (int mx = 0; mx < mw; mx++) {
                     int x0 = mx * N; uint8_t rt = routes[(size_t)ly*(size_t)mw + (size_t)mx];
-                    if (rt == 0)      extract_tile_420(prev, x0, y0, N, ry, ru, rv);
-                    else if (rt == 1) extract_tile_420(prev, x0+gdx, y0+gdy, N, ry, ru, rv);
-                    else if (rt == 2) {
+                    if (rt == 0) {
+                        if (copy_tile_direct_420(out, prev, x0, y0, x0, y0, N)) continue;
+                        extract_tile_420(prev, x0, y0, N, ry, ru, rv);
+                    } else if (rt == 1) {
+                        if (copy_tile_direct_420(out, prev, x0, y0, x0 + gdx, y0 + gdy, N)) continue;
+                        extract_tile_420(prev, x0+gdx, y0+gdy, N, ry, ru, rv);
+                    } else if (rt == 2) {
                         extract_tile_420(prev, x0+gdx, y0+gdy, N, py, pu, pv);
                         const uint8_t *dy=ay+ai*(size_t)n_sym, *du=au+ai*(size_t)c_sym, *dv=av+ai*(size_t)c_sym;
-                        for (int i=0; i<n_sym; i++) ry[i]=(uint8_t)(py[i]+zz8_dec(dy[i]));
-                        for (int i=0; i<c_sym; i++) { ru[i]=(uint8_t)(pu[i]+zz8_dec(du[i])); rv[i]=(uint8_t)(pv[i]+zz8_dec(dv[i])); }
+                        logos_simd_gmv_delta_1ch_inv(py, dy, ry, (size_t)n_sym);
+                        logos_simd_gmv_delta_1ch_inv(pu, du, ru, (size_t)c_sym);
+                        logos_simd_gmv_delta_1ch_inv(pv, dv, rv, (size_t)c_sym);
                         ai++;
                     } else {
                         plane_med_inv(ay+ai*(size_t)n_sym, N, ry);
@@ -1365,17 +1380,21 @@ size_t logos62_decompress_frame(
                     uint8_t rt = routes[li];
 
                     if (rt == 0) {
-                        extract_tile_444(prev, x0, y0, N, r0, r1, r2, alpha_active ? ra : NULL);
-                        write_tile_444(out, x0, y0, N, r0, r1, r2, alpha_active ? ra : NULL);
+                        if (!copy_tile_direct_444(out, prev, x0, y0, x0, y0, N, alpha_active)) {
+                            extract_tile_444(prev, x0, y0, N, r0, r1, r2, alpha_active ? ra : NULL);
+                            write_tile_444(out, x0, y0, N, r0, r1, r2, alpha_active ? ra : NULL);
+                        }
                     } else if (rt == 1) {
-                        extract_tile_444(prev, x0+gdx, y0+gdy, N, r0, r1, r2, alpha_active ? ra : NULL);
-                        write_tile_444(out, x0, y0, N, r0, r1, r2, alpha_active ? ra : NULL);
+                        if (!copy_tile_direct_444(out, prev, x0, y0, x0 + gdx, y0 + gdy, N, alpha_active)) {
+                            extract_tile_444(prev, x0+gdx, y0+gdy, N, r0, r1, r2, alpha_active ? ra : NULL);
+                            write_tile_444(out, x0, y0, N, r0, r1, r2, alpha_active ? ra : NULL);
+                        }
                     } else if (rt == 2) {
                         uint8_t ct = cts[ai];
                         extract_tile_444(prev, x0+gdx, y0+gdy, N, p0, p1, p2, alpha_active ? pa : NULL);
                         const uint8_t *t0=a0+ai*(size_t)n_sym, *t1=a1+ai*(size_t)n_sym, *t2=a2+ai*(size_t)n_sym;
                         logos_simd_gmv_delta_ct_inv(p0, p1, p2, t0, t1, t2, r0, r1, r2, (size_t)n_sym, ct);
-                        if (alpha_active) { const uint8_t *ta=a3+ai*(size_t)n_sym; for (int i=0; i<n_sym; i++) ra[i]=(uint8_t)(pa[i]+zz8_dec(ta[i])); }
+                        if (alpha_active) logos_simd_gmv_delta_1ch_inv(pa, a3+ai*(size_t)n_sym, ra, (size_t)n_sym);
                         ai++;
                         write_tile_444(out, x0, y0, N, r0, r1, r2, alpha_active ? ra : NULL);
                     } else { /* INTRA */
@@ -1443,6 +1462,13 @@ size_t logos_frame_raw_bytes(int width, int height, logos_pixfmt_t fmt) {
     return logos62_frame_raw_bytes(width, height, (logos62_pixfmt_t)fmt);
 }
 
+static inline logos62_frame_view_t to_v62_view(const logos_frame_view_t *v) {
+    logos62_frame_view_t r;
+    for (int i = 0; i < 4; i++) { r.data[i] = v->data[i]; r.linesize[i] = v->linesize[i]; }
+    r.width = v->width; r.height = v->height; r.fmt = (logos62_pixfmt_t)v->fmt;
+    return r;
+}
+
 size_t logos_compress_frame(
     logos_ctx_t *ctx,
     const logos_frame_view_t *curr,
@@ -1451,16 +1477,8 @@ size_t logos_compress_frame(
     uint8_t *dst, size_t dst_cap,
     logos_frame_stats_t *stats_out
 ) {
-    logos62_frame_view_t c62, p62;
-    memset(&c62, 0, sizeof(c62));
-    for (int i = 0; i < 4; i++) { c62.data[i] = curr->data[i]; c62.linesize[i] = curr->linesize[i]; }
-    c62.width = curr->width; c62.height = curr->height; c62.fmt = (logos62_pixfmt_t)curr->fmt;
-
-    if (prev) {
-        memset(&p62, 0, sizeof(p62));
-        for (int i = 0; i < 4; i++) { p62.data[i] = prev->data[i]; p62.linesize[i] = prev->linesize[i]; }
-        p62.width = prev->width; p62.height = prev->height; p62.fmt = (logos62_pixfmt_t)prev->fmt;
-    }
+    logos62_frame_view_t c62 = to_v62_view(curr), p62;
+    if (prev) p62 = to_v62_view(prev);
 
     logos_codec_cfg_t dcfg = cfg ? *cfg : logos_profile_cfg(LOGOS_PROFILE_BALANCED, 4);
     bool is_420_fmt = (curr->fmt == LOGOS_PIX_NV12 || curr->fmt == LOGOS_PIX_I420);
@@ -1512,13 +1530,8 @@ size_t logos_decompress_frame(
     int num_threads
 ) {
     logos62_frame_view_t p62;
-    if (prev) {
-        memset(&p62, 0, sizeof(p62));
-        for (int i = 0; i < 4; i++) { p62.data[i] = prev->data[i]; p62.linesize[i] = prev->linesize[i]; }
-        p62.width = prev->width; p62.height = prev->height; p62.fmt = (logos62_pixfmt_t)prev->fmt;
-    }
+    if (prev) p62 = to_v62_view(prev);
     logos62_frame_mut_t m62;
-    memset(&m62, 0, sizeof(m62));
     for (int i = 0; i < 4; i++) { m62.data[i] = out->data[i]; m62.linesize[i] = out->linesize[i]; }
     m62.width = out->width; m62.height = out->height; m62.fmt = (logos62_pixfmt_t)out->fmt;
 

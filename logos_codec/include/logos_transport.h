@@ -20,29 +20,9 @@ extern "C" {
  *     Gaussian inversion.
  * ============================================================================ */
 
-#define LTP_HDR_BYTES     28u
-#define LTP_PKT_DATA_VID  0u
-#define LTP_PKT_FEC_XOR   1u
-#define LTP_PKT_DATA_AUD  2u
-
 #define LTPRS_HDR_BYTES   28u
 #define LTPRS_PKT_DATA    0u
 #define LTPRS_PKT_PARITY  1u
-
-typedef struct {
-    uint32_t total_packets;
-    uint32_t data_packets;
-    uint32_t fec_packets;
-    uint64_t wire_bytes;
-} ltp_tx_stats_t;
-
-typedef struct {
-    uint32_t packets_rx;
-    uint32_t packets_corrupt;
-    uint32_t fec_recoveries;
-    uint32_t unrecoverable_losses;
-    bool     frame_complete;
-} ltp_rx_stats_t;
 
 typedef struct {
     uint32_t total_packets;
@@ -58,22 +38,6 @@ typedef struct {
     uint32_t unrecoverable_losses;
     bool     frame_complete;
 } ltp_rs_rx_stats_t;
-
-/* Lightweight 1-of-K XOR-FEC packetizer / reassembler */
-size_t ltp_packetize_frame(
-    uint32_t frame_id, uint64_t pts_us,
-    const uint8_t *frame_data, size_t frame_len,
-    uint16_t mtu_payload, uint16_t fec_group_k,
-    uint8_t *pkt_stream_out, size_t out_cap,
-    ltp_tx_stats_t *tx_stats
-);
-
-size_t ltp_reassemble_frame(
-    const uint8_t *pkt_stream, size_t pkt_stream_len,
-    uint16_t mtu_payload, uint16_t fec_group_k,
-    uint8_t *frame_out, size_t frame_cap,
-    ltp_rx_stats_t *rx_stats
-);
 
 /* Systematic GF(16) Cauchy Reed-Solomon RS(K + M, K) packetizer / reassembler */
 void ltp_rs_init(void);
