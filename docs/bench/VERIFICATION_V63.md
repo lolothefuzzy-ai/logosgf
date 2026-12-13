@@ -1,6 +1,6 @@
 # LOGOS v6.3 Lossless Verification Report
 
-> **Version Branch:** `v6.3-lossless-verification` (pre-commit, local only, no remote push).
+> **Version Branch:** `v6.3-lossless-verification` (local) · upstream `gem` (synced with `origin/main` through Spec §81).
 > **Note:** Separate verification document; does not modify existing READMEs or protocol docs.
 
 ## Verification Stack Summary (All Checks Run After Latest C11 Edit)
@@ -17,7 +17,7 @@
    - **FFmpeg 1080p30f NV12 Binary Pipe (`testsrc2`):** `88.99 MiB → 4.47 MiB` (`+94.97%`, `19.90x`), `308.5 fps` enc, `96.2 fps` dec — **`SHA-256 EXACT`**.
 
 3. **Odd / Non-Aligned Dimension Lossless Fix & Verification (`verify_lossless_extra.py`):**
-   - **Real bug caught & fixed during verification:** `logos62_frame_raw_bytes` previously returned `px + px / 2u` for odd `NV12`/`I420` dimensions, under-allocating by `835` bytes on `1077×591` (`ceil(W/2) * ceil(H/2) * 2 != (W*H)/2`). Fixed in [codec_v62.c](../../logos_codec/src/core/codec_v62.c) (`px + 2 * ((W+1)/2) * ((H+1)/2)`).
+   - **Real bug caught & fixed during verification:** `logos62_frame_raw_bytes` previously returned `px + px / 2u` for odd `NV12`/`I420` dimensions, under-allocating by `835` bytes on `1077×591` (`ceil(W/2) * ceil(H/2) * 2 != (W*H)/2`). Fixed in [codec_v62.c](../../code/codec/src/core/codec_v62.c) (`px + 2 * ((W+1)/2) * ((H+1)/2)`).
    - **Post-fix Odd/Non-Aligned Dimension Sweep (`14/14`):** Keyframe + P-frame round-trips for `(17×19 RGB24)`, `(1366×645 RGB24)`, `(1366×645 BGRX32)`, `(751×999 BGRA32)`, `(1077×591 NV12)`, `(1078×587 I420)`, `(333×555 I444)` at both `N=16` (`GF=ON`) and `N=32` (`GF=OFF`) — **14/14 `SHA-256 EXACT`**.
    - **Truncation & Fuzz Safety:** `80` truncated frame bitstreams and `100` random/corrupted `1D`/`DF` payloads rejected cleanly (`0` crashes).
 
@@ -27,3 +27,8 @@
 5. **Dataset Integrity Audit:**
    - [data/matrix_results.json](data/matrix_results.json): `22` clips, `116` codec runs (`SHA-256 EXACT`), `16` C11 Rectangular-vs-Square GF checks (`memcmp` exact).
    - [data/head_to_head_results.json](data/head_to_head_results.json): `60/60` (`6` uncompressed AOM CTC / Xiph Derf clips × `10` codecs) verified `SHA-256 EXACT`.
+
+6. **Odd-Width Bit-Grid Quotient Bucketing Verification (`collect_gf32_buckets.py`):**
+   - Compiled & ran [gf_bucket_probe.c](scripts_v63/gf_bucket_probe.c), [gf_width_and_subsampling_probe.c](scripts_v63/gf_width_and_subsampling_probe.c), and [gf_native16_integration_probe.c](scripts_v63/gf_native16_integration_probe.c) under MSVC C11 (`/O2 /W4 /WX /std:c11`, `0` warnings).
+   - Verified `100%` `memcmp == 0` active-bucket encode/decode round-trips, `Can4`/`Can16`/`Can10`/`3-Orbit` table bijections, exact disjointness (`hit[i] == 1`) of the `20×20` `5-Cross` lattice tiling, and emitted [data/gf32_bucket_results.json](data/gf32_bucket_results.json).
+   - Synced `gem` branch cleanly with `origin/main` (`bd1e617`, Spec §68–§81) with `0` overlapping files or conflicts.

@@ -14,6 +14,9 @@
 ### Rectangular GF (`R×C`) vs. Square-Only GF (`16×16` + `4×8×8`)
 ![Rectangular vs Square GF](charts/rect_vs_square_gf.svg)
 
+### Odd-Width Bit-Grid Subsampling (`3`-Bit `GF(8)` / `5`-Bit `GF(32)`) & Quotient Bucketing
+![Odd-Width GF8/GF32 Bucketing](charts/odd_width_gf32_bucketing.svg)
+
 ---
 
 ## 2. Frontier Lossless Codec Head-to-Head Summary (Uncompressed Sequences, 4 Threads)
@@ -41,3 +44,21 @@ Raw data: [data/matrix_results.json](data/matrix_results.json) (22 clips, 116 ru
   1. Wire disconnected AVX2 `logos_simd_mixed16`/`mixed32` + analytical single-pass `k_est` Rice (`UtVideo`-like encode throughput).
   2. Wire Rectangular GF (`R×C`) partitions + `PAL_GF8`/`PAL_GF16` rank maps (`AV1` SCC palette parity).
   3. Enable `4:2:0` luma `8×8` IBC + 4-candidate Merge MVs (`x264`/`x265` split-layer scroll parity) + coded `SKIP` runs.
+
+---
+
+## 4. Odd-Width Bit-Grid Subsampling (`3`-Bit `GF(8)` & `5`-Bit `GF(32)`) + Group-Quotient Bucketing
+
+Raw data: [data/gf32_bucket_results.json](data/gf32_bucket_results.json) (compiled live under MSVC `/O2 /W4 /WX /std:c11` via [collect_gf32_buckets.py](scripts_v63/collect_gf32_buckets.py), 100% bit-exact `memcmp == 0` verified).
+
+- **Algebraic Foundation (`8 → 3` Orbits & `32 → Can16 = GF(16)`):** Odd bit widths (`3`, `5`) eliminate even-width Hamming weight ties so complement inversion `~x` acts freely with a unique strict majority bit `maj(x)`. Under `⟨~x, rev(x)⟩`, `GF(8)` collapses to **`3` structural transition orbits (`{000,111}`, `{010,101}`, `{edge}` = `GF(3)`)**; under `~x`, `GF(32)` collapses 2-to-1 into **`16` canonical `popcount ≤ 2` states (`Can16 = GF(16)`)** + a rank-1 `Maj` bitplane—fitting a `2 B` active-subset bitmask and reusing `GF(16)` algebra + a `16 B` `CAN16_REP` LUT (`650.2 MB/s` 1T decode).
+- **Distinction vs. `main` §70 (`gf8_collapse`):** Spec §70 on `main` rejected collapsing 3-neighbor patterns as a context key for 10-bit low-pair adaptive arithmetic coding (`+1–4%` worse) because directional relative-state breaks complement symmetry. Applied instead to **grouped 8-bit bitplanes and vertical struct slices** (`Gray(x^(x>>1))`), odd-width quotient bucketing wins on every tested clip:
+
+| Clip (`Y` Plane) | `8×40 GRAY` `R1-BP` | `1×4 GF(16)` (`12×20`) | `1×5 GF(32)` (`8×40`) | `GF(32)→Can16+R1+Maj` (`8×40`) | Native `16×16 Gray` `R1-BP → Ranked Can16+3Orb` | Full LOGOS Core Net Saved (`16×16`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Debugging_Y`** (`1920×1080`) | 68.31% | 69.45% | 72.10% | **74.01%** | `64.53% → 78.94%` (**+14.41 pts**) | **+3,803 B** (`88.58%`) |
+| **`MobileScreen_Y`** (`1078×2220`) | 67.37% | 72.44% | 73.33% | **75.01%** | `67.05% → 82.19%` (**+15.14 pts**) | **+5,679 B** (`90.23%`) |
+| **`Wikipedia_Y`** (`1920×1080`) | 54.21% | 55.76% | 58.86% | **61.21%** | `50.90% → 66.08%` (**+15.19 pts**) | **+1,829 B** (`75.15%`) |
+| **`NoiseOcean_Y`** (`1920×1080`) | 34.14% | 38.94% | 39.26% | **39.81%** | `35.61% → 45.23%` (**+9.62 pts**) | +69 B (`56.84%`) |
+| **`DucksTakeOff_Y`** (`1280×720`) | 7.95% | 13.17% | 14.68% | **15.30%** | `7.89% → 20.87%` (**+12.98 pts**) | +0 B (`38.32%`) |
+| **`telemetry_16b.bin`** (Vert col) | 25.67% (`R1`) | 34.38% (`4×1`) | 31.50% (`5×1`) | **36.12%** (`5×1 Can16`) | — | **+10.45 pts** over `R1-BP` |

@@ -185,6 +185,62 @@ def build_rect_gf_svg(matrix: dict) -> str:
     return "\n".join(out)
 
 
+def build_gf32_bucket_svg(gf32: dict) -> str:
+    W, H = 980, 490
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" style="background:#0d1117;font-family:system-ui,Segoe UI,sans-serif">',
+        '<text x="20" y="26" fill="#e6edf3" font-size="15.5" font-weight="700">Odd-Width Bit-Grid Subsampling (3-Bit GF8 &amp; 5-Bit GF32) + Group-Quotient Bucketing</text>',
+        '<text x="20" y="47" fill="#8b949e" font-size="11.5">Left: Width &amp; Can16+Maj Quotient Sweep (8×40 GRAY + Telemetry16B)  |  Right: Native 16×16 Bitplanes Ranked</text>',
+    ]
+    g40 = [r for r in gf32["width_sweep_8x40"] if r["mode"] == "GRAY"]
+    tel = gf32["telemetry_16b"]
+    # Build 6 rows on left: 5 Y4M clips + telemetry_16b
+    left_rows = [
+        (r["clip"].replace("_Y", ""), r["r1_bp"], r["w4_gf16"], r["w5_gf32"], r["can16_r1_maj"])
+        for r in g40
+    ] + [("Telemetry_16B", tel["r1"], tel["v4"], tel["v5"], tel["c16"])]
+
+    lx0, lw = 118, 330
+    cols = [("#6e7681", "R1-BP"), ("#79c0ff", "1×4 / 4×1 (GF16)"), ("#ffa657", "1×5 / 5×1 (GF32)"), ("#3fb950", "GF32→Can16+Maj")]
+    for i, (name, a, b, c, d) in enumerate(left_rows):
+        cy = 68 + i * 62
+        out.append(f'<text x="16" y="{cy+26}" fill="#e6edf3" font-size="11" font-weight="600">{html.escape(name)}</text>')
+        for j, (val, (col, _)) in enumerate(zip((a, b, c, d), cols)):
+            by = cy + j * 12
+            bw = max(2.0, (val / 100.0) * lw)
+            out.append(f'<rect x="{lx0}" y="{by}" width="{bw:.1f}" height="9.5" rx="2" fill="{col}"/>')
+            out.append(f'<text x="{lx0+bw+4:.1f}" y="{by+8.5}" fill="#c9d1d9" font-size="9.5">{val:.2f}%</text>')
+        out.append(f'<line x1="16" y1="{cy+54}" x2="485" y2="{cy+54}" stroke="#21262d"/>')
+
+    # Right panel: Native 16x16 GRAY Bitplanes R1-BP vs +GF32(Can16)+GF8(3Orb) Ranked
+    nat = gf32["native_16x16"]
+    rx0, rw = 575, 240
+    for i, r in enumerate(nat):
+        cy = 72 + i * 70
+        clip_lbl = r["clip"].replace("_Y", "")
+        delta = r["gray_bp_ranked"] - r["gray_bp_r1"]
+        out.append(f'<text x="505" y="{cy+18}" fill="#e6edf3" font-size="11" font-weight="600">{html.escape(clip_lbl)}</text>')
+        out.append(f'<text x="505" y="{cy+33}" fill="#3fb950" font-size="10">+{delta:.2f} pts</text>')
+        w1 = max(2.0, (r["gray_bp_r1"] / 100.0) * rw)
+        w2 = max(2.0, (r["gray_bp_ranked"] / 100.0) * rw)
+        out.append(f'<rect x="{rx0}" y="{cy+4}" width="{w1:.1f}" height="13" rx="2" fill="#6e7681"/>')
+        out.append(f'<text x="{rx0+w1+5:.1f}" y="{cy+14}" fill="#8b949e" font-size="10">{r["gray_bp_r1"]:.2f}% (R1-BP)</text>')
+        out.append(f'<rect x="{rx0}" y="{cy+22}" width="{w2:.1f}" height="14" rx="2" fill="#56d364"/>')
+        net_s = f' | Core {r["core_plus_pct"]:.2f}% (+{r["net_saved_bytes"]} B)' if r["net_saved_bytes"] > 0 else ""
+        out.append(f'<text x="{rx0+w2+5:.1f}" y="{cy+33}" fill="#e6edf3" font-size="10" font-weight="600">{r["gray_bp_ranked"]:.2f}%{html.escape(net_s)}</text>')
+        out.append(f'<line x1="505" y1="{cy+52}" x2="{W-18}" y2="{cy+52}" stroke="#21262d"/>')
+
+    # Legend & footer KPI
+    dec_mbs = gf32.get("decode_throughput_1t", {}).get("dec_mbs", 650.2)
+    lx = 20
+    for col, lbl in cols:
+        out.append(f'<rect x="{lx}" y="{H-26}" width="10" height="10" fill="{col}"/><text x="{lx+14}" y="{H-17}" fill="#c9d1d9" font-size="10.5">{html.escape(lbl)}</text>')
+        lx += 130
+    out.append(f'<text x="{W-18}" y="{H-17}" fill="#79c0ff" font-size="10.5" text-anchor="end">C11 1T Decode: {dec_mbs:.1f} MB/s · 16 B CAN16_REP LUT · memcmp=0</text>')
+    out.append("</svg>")
+    return "\n".join(out)
+
+
 VIEWER_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -224,7 +280,8 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     <button class="tab active" data-view="pareto">1. Pareto Tuning Matrix</button>
     <button class="tab" data-view="h2h">2. Frontier Head-to-Head</button>
     <button class="tab" data-view="rectgf">3. Rect vs. Square GF</button>
-    <button class="tab" data-view="charts">4. Compare Charts Side-by-Side</button>
+    <button class="tab" data-view="gf32">4. Odd-Width GF(8)/GF(32)</button>
+    <button class="tab" data-view="charts">5. Compare Charts Side-by-Side</button>
   </div>
   <div id="kpis" class="mono" style="margin-left:auto;font-size:11.5px;color:var(--muted);"></div>
 </div>
@@ -270,7 +327,19 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- VIEW 4: SIDE-BY-SIDE SVG CHART GALLERY -->
+<!-- VIEW 4: ODD-WIDTH GF(8)/GF(32) BUCKETING -->
+<div id="view-gf32" class="hidden">
+  <div class="bar" style="padding:6px 12px;">
+    <div class="ctl">Experiment <select id="gMode"><option value="native16">Native 16×16 Bitplanes &amp; Core</option><option value="w8x40">8×40 Width Sweep (GRAY vs RAW)</option><option value="q8x30">8×30 Quotient Collapse (3-Orb / Can16)</option><option value="lat20">20×20 Raster vs 5-Cross + Telemetry</option></select></div>
+    <div id="gKpi" class="mono" style="margin-left:auto;font-size:11.5px;color:#3fb950;"></div>
+  </div>
+  <div class="grid2">
+    <div class="panel"><h2 id="gBarTitle">Bitplane &amp; Codec Comparison</h2><svg id="gBar" viewBox="0 0 580 340"></svg></div>
+    <div class="panel" style="overflow:auto;"><h2 id="gTblTitle">Exact Savings Matrix (%)</h2><table class="hm" id="gTbl"></table></div>
+  </div>
+</div>
+
+<!-- VIEW 5: SIDE-BY-SIDE SVG CHART GALLERY -->
 <div id="view-charts" class="hidden">
   <div class="bar" style="padding:6px 12px;">
     <div class="ctl">Left Chart <select id="cLeft"></select></div>
@@ -287,6 +356,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
 <script>
 const MATRIX = __MATRIX_JSON__;
 const H2H    = __H2H_JSON__;
+const GF32   = __GF32_JSON__;
 const SVGS   = __SVGS_JSON__;
 
 const CFG_COLS = {
@@ -307,7 +377,7 @@ document.querySelectorAll('.tab').forEach(btn => {
   btn.onclick = () => {
     document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
-    ['pareto','h2h','rectgf','charts'].forEach(v => document.getElementById('view-'+v).classList.toggle('hidden', btn.dataset.view !== v));
+    ['pareto','h2h','rectgf','gf32','charts'].forEach(v => document.getElementById('view-'+v).classList.toggle('hidden', btn.dataset.view !== v));
   };
 });
 
@@ -463,7 +533,84 @@ renderH2H();
   document.getElementById('rShapes').innerHTML = sOut;
 })();
 
-// ---- VIEW 4: SIDE-BY-SIDE STATIC SVG CHARTS ----
+// ---- VIEW 4: ODD-WIDTH GF(8)/GF(32) QUOTIENT BUCKETING ----
+const gMode = document.getElementById('gMode');
+document.getElementById('gKpi').textContent = `C11 1T Decode: ${GF32.decode_throughput_1t.dec_mbs.toFixed(1)} MB/s · Telemetry 5x1 Can16+Maj: ${GF32.telemetry_16b.c16.toFixed(2)}%`;
+
+function renderGF32() {
+  const mode = gMode.value;
+  let bOut = '', tHtml = '';
+  if (mode === 'native16') {
+    document.getElementById('gBarTitle').textContent = 'Native 16×16 GRAY Bitplanes: R1-BP vs +GF32(Can16)+GF8(3Orb) Ranked';
+    document.getElementById('gTblTitle').textContent = 'Native 16×16 Savings & Full LOGOS Core Delta';
+    GF32.native_16x16.forEach((r, i) => {
+      const y = 18 + i * 62, w1 = (r.gray_bp_r1/100)*360, w2 = (r.gray_bp_ranked/100)*360;
+      bOut += `<text x="6" y="${y+16}" fill="#e6edf3" font-size="11">${r.clip.replace('_Y','')}</text>`;
+      bOut += `<rect x="115" y="${y}" width="${w1}" height="14" rx="2" fill="#6e7681"/><text x="${120+w1}" y="${y+11}" fill="#8b949e" font-size="10">${r.gray_bp_r1.toFixed(2)}% R1-BP</text>`;
+      bOut += `<rect x="115" y="${y+18}" width="${w2}" height="15" rx="2" fill="#56d364"/><text x="${120+w2}" y="${y+29}" fill="#e6edf3" font-size="10">${r.gray_bp_ranked.toFixed(2)}% (+${(r.gray_bp_ranked-r.gray_bp_r1).toFixed(2)} pts)</text>`;
+    });
+    tHtml = '<thead><tr><th>Clip</th><th style="text-align:right">Raw R1</th><th style="text-align:right">Raw +Can16</th><th style="text-align:right">Gray R1</th><th style="text-align:right">Gray +Can16</th><th style="text-align:right">Core%</th><th style="text-align:right">+Net Saved</th></tr></thead><tbody>';
+    GF32.native_16x16.forEach(r => {
+      tHtml += `<tr><td class="clip">${r.clip}</td><td>${r.raw_bp_r1.toFixed(2)}%</td><td style="background:${heatCol(r.raw_bp_ranked,0,90)}">${r.raw_bp_ranked.toFixed(2)}%</td><td>${r.gray_bp_r1.toFixed(2)}%</td><td style="background:${heatCol(r.gray_bp_ranked,0,90)}">${r.gray_bp_ranked.toFixed(2)}%</td><td>${r.core_plus_pct.toFixed(2)}%</td><td>+${r.net_saved_bytes} B</td></tr>`;
+    });
+    tHtml += '</tbody>';
+  } else if (mode === 'w8x40') {
+    document.getElementById('gBarTitle').textContent = '8×40 GRAY Sweep: R1-BP vs 1×4 GF(16) vs 1×5 GF(32) vs Can16+R1+Maj';
+    document.getElementById('gTblTitle').textContent = '8×40 Exact Cell-Width Comparison (%)';
+    const grays = GF32.width_sweep_8x40.filter(x => x.mode === 'GRAY');
+    grays.forEach((r, i) => {
+      const y = 16 + i * 62;
+      bOut += `<text x="6" y="${y+24}" fill="#e6edf3" font-size="11">${r.clip.replace('_Y','')}</text>`;
+      [['r1_bp','#6e7681'],['w4_gf16','#79c0ff'],['w5_gf32','#ffa657'],['can16_r1_maj','#3fb950']].forEach(([k,col],j)=>{
+        const w = (r[k]/100)*370, by = y + j*12;
+        bOut += `<rect x="115" y="${by}" width="${w}" height="9" rx="2" fill="${col}"/><text x="${119+w}" y="${by+8}" fill="#c9d1d9" font-size="9">${r[k].toFixed(2)}%</text>`;
+      });
+    });
+    tHtml = '<thead><tr><th>Clip (Mode)</th><th style="text-align:right">R1-BP</th><th style="text-align:right">1×2</th><th style="text-align:right">1×4</th><th style="text-align:right">2×2</th><th style="text-align:right">1×5 GF32</th><th style="text-align:right">Can16+R1</th><th style="text-align:right">1×8</th></tr></thead><tbody>';
+    GF32.width_sweep_8x40.forEach(r => {
+      tHtml += `<tr><td class="clip">${r.clip.replace('_Y','')} (${r.mode})</td><td>${r.r1_bp.toFixed(2)}%</td><td>${r.w2_gf4.toFixed(2)}%</td><td>${r.w4_gf16.toFixed(2)}%</td><td>${r.w2x2_gf16.toFixed(2)}%</td><td>${r.w5_gf32.toFixed(2)}%</td><td style="background:${heatCol(r.can16_r1_maj,0,80)}">${r.can16_r1_maj.toFixed(2)}%</td><td>${r.w8_list.toFixed(2)}%</td></tr>`;
+    });
+    tHtml += '</tbody>';
+  } else if (mode === 'q8x30') {
+    document.getElementById('gBarTitle').textContent = '8×30 GRAY Quotient Orbits: GF(8)→3-Orb & GF(32)→Can16+R1+Maj';
+    document.getElementById('gTblTitle').textContent = 'Quotient Collapse Matrix (%)';
+    GF32.quotient_8x30_gray.forEach((r, i) => {
+      const y = 16 + i * 62;
+      bOut += `<text x="6" y="${y+24}" fill="#e6edf3" font-size="11">${r.clip.replace('_Y','')}</text>`;
+      [['gf8','#79c0ff'],['gf8_3orb','#d2a8ff'],['can16_r1_maj','#3fb950'],['hyb_plus_can16','#ffa657']].forEach(([k,col],j)=>{
+        const w = (r[k]/100)*370, by = y + j*12;
+        bOut += `<rect x="115" y="${by}" width="${w}" height="9" rx="2" fill="${col}"/><text x="${119+w}" y="${by+8}" fill="#c9d1d9" font-size="9">${r[k].toFixed(2)}%</text>`;
+      });
+    });
+    tHtml = '<thead><tr><th>Clip (GRAY)</th><th style="text-align:right">1×3 GF8</th><th style="text-align:right">3-Orbit</th><th style="text-align:right">Can4+M</th><th style="text-align:right">1×5 GF32</th><th style="text-align:right">Can16+R1</th><th style="text-align:right">Can10</th><th style="text-align:right">Hyb+Can16</th></tr></thead><tbody>';
+    GF32.quotient_8x30_gray.forEach(r => {
+      tHtml += `<tr><td class="clip">${r.clip}</td><td>${r.gf8.toFixed(2)}%</td><td>${r.gf8_3orb.toFixed(2)}%</td><td>${r.gf8_can4_maj.toFixed(2)}%</td><td>${r.gf32.toFixed(2)}%</td><td>${r.can16_r1_maj.toFixed(2)}%</td><td>${r.can10_fib.toFixed(2)}%</td><td style="background:${heatCol(r.hyb_plus_can16,0,80)}">${r.hyb_plus_can16.toFixed(2)}%</td></tr>`;
+    });
+    tHtml += '</tbody>';
+  } else {
+    document.getElementById('gBarTitle').textContent = '20×20 Geometry (1×5 vs 5×1 vs 5-Cross) & Telemetry_16B';
+    document.getElementById('gTblTitle').textContent = 'Lattice & Field-Slice Summary';
+    GF32.lattice_20x20.forEach((r, i) => {
+      const y = 16 + i * 54;
+      bOut += `<text x="6" y="${y+18}" fill="#e6edf3" font-size="11">${r.clip.replace('_Y','')}</text>`;
+      [['w1x5_can16','#3fb950'],['w5x1','#58a6ff'],['cross5_can16','#ff7b72']].forEach(([k,col],j)=>{
+        const w = (r[k]/100)*370, by = y + j*12;
+        bOut += `<rect x="115" y="${by}" width="${w}" height="9" rx="2" fill="${col}"/><text x="${119+w}" y="${by+8}" fill="#c9d1d9" font-size="9">${r[k].toFixed(2)}%</text>`;
+      });
+    });
+    const t = GF32.telemetry_16b, yv = GF32.yuv444_cross3;
+    tHtml = `<thead><tr><th>Dataset</th><th style="text-align:right">Metric A</th><th style="text-align:right">Metric B</th><th style="text-align:right">Best Odd-Width / Quotient</th></tr></thead><tbody>
+      <tr><td class="clip">telemetry_16b.bin (Vert)</td><td>R1-BP ${t.r1.toFixed(2)}%</td><td>4×1 GF16 ${t.v4.toFixed(2)}%</td><td style="background:${heatCol(t.c16,20,40)}">5×1 Can16+Maj ${t.c16.toFixed(2)}%</td></tr>
+      <tr><td class="clip">DucksTakeOff_444 (YUV)</td><td>Sep R1 ${yv.sep.toFixed(2)}%</td><td>Cross GF8 ${yv.gf8.toFixed(2)}%</td><td>Cross 3-Orb ${yv.orb.toFixed(2)}%</td></tr>
+    </tbody>`;
+  }
+  document.getElementById('gBar').innerHTML = bOut;
+  document.getElementById('gTbl').innerHTML = tHtml;
+}
+gMode.onchange = renderGF32;
+renderGF32();
+
+// ---- VIEW 5: SIDE-BY-SIDE STATIC SVG CHARTS ----
 const cL = document.getElementById('cLeft'), cR = document.getElementById('cRight');
 Object.keys(SVGS).forEach((name, idx) => {
   const o1=document.createElement('option'); o1.value=o1.textContent=name; cL.appendChild(o1);
@@ -486,17 +633,20 @@ renderCharts();
 def main():
     matrix = json.loads((DATA_DIR / "matrix_results.json").read_text(encoding="utf-8"))
     h2h = json.loads((DATA_DIR / "head_to_head_results.json").read_text(encoding="utf-8"))
+    gf32 = json.loads((DATA_DIR / "gf32_bucket_results.json").read_text(encoding="utf-8"))
 
     CHARTS_DIR.mkdir(parents=True, exist_ok=True)
     svgs = {
         "Pareto Speed vs Size (22 Clips)": build_pareto_svg(matrix),
         "Frontier Head-to-Head (10 Codecs × 6 Public Clips)": build_h2h_svg(h2h),
         "Rectangular vs Square GF Partitions (16 Clips)": build_rect_gf_svg(matrix),
+        "Odd-Width GF(8)/GF(32) & Can16+Maj Quotient Bucketing": build_gf32_bucket_svg(gf32),
     }
     filenames = {
         "Pareto Speed vs Size (22 Clips)": "pareto_speed_vs_size.svg",
         "Frontier Head-to-Head (10 Codecs × 6 Public Clips)": "head_to_head_comparison.svg",
         "Rectangular vs Square GF Partitions (16 Clips)": "rect_vs_square_gf.svg",
+        "Odd-Width GF(8)/GF(32) & Can16+Maj Quotient Bucketing": "odd_width_gf32_bucketing.svg",
     }
     for title, svg in svgs.items():
         (CHARTS_DIR / filenames[title]).write_text(svg, encoding="utf-8")
@@ -504,10 +654,11 @@ def main():
     viewer_html = (
         VIEWER_HTML.replace("__MATRIX_JSON__", json.dumps(matrix))
         .replace("__H2H_JSON__", json.dumps(h2h))
+        .replace("__GF32_JSON__", json.dumps(gf32))
         .replace("__SVGS_JSON__", json.dumps(svgs))
     )
     (BENCH_DIR / "viewer.html").write_text(viewer_html, encoding="utf-8")
-    print(f"Generated 3 SVG charts + viewer.html in {BENCH_DIR}")
+    print(f"Generated 4 SVG charts + viewer.html in {BENCH_DIR}")
 
 
 if __name__ == "__main__":

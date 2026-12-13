@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 490" style="background:#0d1117;font-family:system-ui,Segoe UI,sans-serif">
+<text x="20" y="26" fill="#e6edf3" font-size="15.5" font-weight="700">Odd-Width Bit-Grid Subsampling (3-Bit GF8 &amp; 5-Bit GF32) + Group-Quotient Bucketing</text>
+<text x="20" y="47" fill="#8b949e" font-size="11.5">Left: Width &amp; Can16+Maj Quotient Sweep (8×40 GRAY + Telemetry16B)  |  Right: Native 16×16 Bitplanes Ranked</text>
+<text x="16" y="94" fill="#e6edf3" font-size="11" font-weight="600">Debugging</text>
+<rect x="118" y="68" width="225.4" height="9.5" rx="2" fill="#6e7681"/>
+<text x="347.4" y="76.5" fill="#c9d1d9" font-size="9.5">68.31%</text>
+<rect x="118" y="80" width="229.0" height="9.5" rx="2" fill="#79c0ff"/>
+<text x="351.0" y="88.5" fill="#c9d1d9" font-size="9.5">69.40%</text>
+<rect x="118" y="92" width="237.9" height="9.5" rx="2" fill="#ffa657"/>
+<text x="359.9" y="100.5" fill="#c9d1d9" font-size="9.5">72.10%</text>
+<rect x="118" y="104" width="244.2" height="9.5" rx="2" fill="#3fb950"/>
+<text x="366.2" y="112.5" fill="#c9d1d9" font-size="9.5">74.01%</text>
+<line x1="16" y1="122" x2="485" y2="122" stroke="#21262d"/>
+<text x="16" y="156" fill="#e6edf3" font-size="11" font-weight="600">MobileScreen</text>
+<rect x="118" y="130" width="222.3" height="9.5" rx="2" fill="#6e7681"/>
+<text x="344.3" y="138.5" fill="#c9d1d9" font-size="9.5">67.37%</text>
+<rect x="118" y="142" width="236.4" height="9.5" rx="2" fill="#79c0ff"/>
+<text x="358.4" y="150.5" fill="#c9d1d9" font-size="9.5">71.63%</text>
+<rect x="118" y="154" width="242.0" height="9.5" rx="2" fill="#ffa657"/>
+<text x="364.0" y="162.5" fill="#c9d1d9" font-size="9.5">73.33%</text>
+<rect x="118" y="166" width="247.5" height="9.5" rx="2" fill="#3fb950"/>
+<text x="369.5" y="174.5" fill="#c9d1d9" font-size="9.5">75.01%</text>
+<line x1="16" y1="184" x2="485" y2="184" stroke="#21262d"/>
+<text x="16" y="218" fill="#e6edf3" font-size="11" font-weight="600">Wikipedia</text>
+<rect x="118" y="192" width="178.9" height="9.5" rx="2" fill="#6e7681"/>
+<text x="300.9" y="200.5" fill="#c9d1d9" font-size="9.5">54.21%</text>
+<rect x="118" y="204" width="185.3" height="9.5" rx="2" fill="#79c0ff"/>
+<text x="307.3" y="212.5" fill="#c9d1d9" font-size="9.5">56.15%</text>
+<rect x="118" y="216" width="194.2" height="9.5" rx="2" fill="#ffa657"/>
+<text x="316.2" y="224.5" fill="#c9d1d9" font-size="9.5">58.86%</text>
+<rect x="118" y="228" width="202.0" height="9.5" rx="2" fill="#3fb950"/>
+<text x="324.0" y="236.5" fill="#c9d1d9" font-size="9.5">61.21%</text>
+<line x1="16" y1="246" x2="485" y2="246" stroke="#21262d"/>
+<text x="16" y="280" fill="#e6edf3" font-size="11" font-weight="600">NoiseOcean</text>
+<rect x="118" y="254" width="112.7" height="9.5" rx="2" fill="#6e7681"/>
+<text x="234.7" y="262.5" fill="#c9d1d9" font-size="9.5">34.14%</text>
+<rect x="118" y="266" width="124.4" height="9.5" rx="2" fill="#79c0ff"/>
+<text x="246.4" y="274.5" fill="#c9d1d9" font-size="9.5">37.71%</text>
+<rect x="118" y="278" width="129.6" height="9.5" rx="2" fill="#ffa657"/>
+<text x="251.6" y="286.5" fill="#c9d1d9" font-size="9.5">39.26%</text>
+<rect x="118" y="290" width="131.4" height="9.5" rx="2" fill="#3fb950"/>
+<text x="253.4" y="298.5" fill="#c9d1d9" font-size="9.5">39.81%</text>
+<line x1="16" y1="308" x2="485" y2="308" stroke="#21262d"/>
+<text x="16" y="342" fill="#e6edf3" font-size="11" font-weight="600">DucksTakeOff</text>
+<rect x="118" y="316" width="26.2" height="9.5" rx="2" fill="#6e7681"/>
+<text x="148.2" y="324.5" fill="#c9d1d9" font-size="9.5">7.95%</text>
+<rect x="118" y="328" width="39.5" height="9.5" rx="2" fill="#79c0ff"/>
+<text x="161.5" y="336.5" fill="#c9d1d9" font-size="9.5">11.98%</text>
+<rect x="118" y="340" width="48.4" height="9.5" rx="2" fill="#ffa657"/>
+<text x="170.4" y="348.5" fill="#c9d1d9" font-size="9.5">14.68%</text>
+<rect x="118" y="352" width="50.5" height="9.5" rx="2" fill="#3fb950"/>
+<text x="172.5" y="360.5" fill="#c9d1d9" font-size="9.5">15.30%</text>
+<line x1="16" y1="370" x2="485" y2="370" stroke="#21262d"/>
+<text x="16" y="404" fill="#e6edf3" font-size="11" font-weight="600">Telemetry_16B</text>
+<rect x="118" y="378" width="84.7" height="9.5" rx="2" fill="#6e7681"/>
+<text x="206.7" y="386.5" fill="#c9d1d9" font-size="9.5">25.67%</text>
+<rect x="118" y="390" width="113.5" height="9.5" rx="2" fill="#79c0ff"/>
+<text x="235.5" y="398.5" fill="#c9d1d9" font-size="9.5">34.38%</text>
+<rect x="118" y="402" width="104.0" height="9.5" rx="2" fill="#ffa657"/>
+<text x="225.9" y="410.5" fill="#c9d1d9" font-size="9.5">31.50%</text>
+<rect x="118" y="414" width="119.2" height="9.5" rx="2" fill="#3fb950"/>
+<text x="241.2" y="422.5" fill="#c9d1d9" font-size="9.5">36.12%</text>
+<line x1="16" y1="432" x2="485" y2="432" stroke="#21262d"/>
+<text x="505" y="90" fill="#e6edf3" font-size="11" font-weight="600">Debugging</text>
+<text x="505" y="105" fill="#3fb950" font-size="10">+14.41 pts</text>
+<rect x="575" y="76" width="154.9" height="13" rx="2" fill="#6e7681"/>
+<text x="734.9" y="86" fill="#8b949e" font-size="10">64.53% (R1-BP)</text>
+<rect x="575" y="94" width="189.5" height="14" rx="2" fill="#56d364"/>
+<text x="769.5" y="105" fill="#e6edf3" font-size="10" font-weight="600">78.94% | Core 88.58% (+3803 B)</text>
+<line x1="505" y1="124" x2="962" y2="124" stroke="#21262d"/>
+<text x="505" y="160" fill="#e6edf3" font-size="11" font-weight="600">MobileScreen</text>
+<text x="505" y="175" fill="#3fb950" font-size="10">+15.14 pts</text>
+<rect x="575" y="146" width="160.9" height="13" rx="2" fill="#6e7681"/>
+<text x="740.9" y="156" fill="#8b949e" font-size="10">67.05% (R1-BP)</text>
+<rect x="575" y="164" width="197.3" height="14" rx="2" fill="#56d364"/>
+<text x="777.3" y="175" fill="#e6edf3" font-size="10" font-weight="600">82.19% | Core 90.23% (+5679 B)</text>
+<line x1="505" y1="194" x2="962" y2="194" stroke="#21262d"/>
+<text x="505" y="230" fill="#e6edf3" font-size="11" font-weight="600">Wikipedia</text>
+<text x="505" y="245" fill="#3fb950" font-size="10">+15.18 pts</text>
+<rect x="575" y="216" width="122.2" height="13" rx="2" fill="#6e7681"/>
+<text x="702.2" y="226" fill="#8b949e" font-size="10">50.90% (R1-BP)</text>
+<rect x="575" y="234" width="158.6" height="14" rx="2" fill="#56d364"/>
+<text x="738.6" y="245" fill="#e6edf3" font-size="10" font-weight="600">66.08% | Core 75.15% (+1829 B)</text>
+<line x1="505" y1="264" x2="962" y2="264" stroke="#21262d"/>
+<text x="505" y="300" fill="#e6edf3" font-size="11" font-weight="600">NoiseOcean</text>
+<text x="505" y="315" fill="#3fb950" font-size="10">+9.62 pts</text>
+<rect x="575" y="286" width="85.5" height="13" rx="2" fill="#6e7681"/>
+<text x="665.5" y="296" fill="#8b949e" font-size="10">35.61% (R1-BP)</text>
+<rect x="575" y="304" width="108.6" height="14" rx="2" fill="#56d364"/>
+<text x="688.6" y="315" fill="#e6edf3" font-size="10" font-weight="600">45.23% | Core 56.84% (+69 B)</text>
+<line x1="505" y1="334" x2="962" y2="334" stroke="#21262d"/>
+<text x="505" y="370" fill="#e6edf3" font-size="11" font-weight="600">DucksTakeOff</text>
+<text x="505" y="385" fill="#3fb950" font-size="10">+12.98 pts</text>
+<rect x="575" y="356" width="18.9" height="13" rx="2" fill="#6e7681"/>
+<text x="598.9" y="366" fill="#8b949e" font-size="10">7.89% (R1-BP)</text>
+<rect x="575" y="374" width="50.1" height="14" rx="2" fill="#56d364"/>
+<text x="630.1" y="385" fill="#e6edf3" font-size="10" font-weight="600">20.87%</text>
+<line x1="505" y1="404" x2="962" y2="404" stroke="#21262d"/>
+<rect x="20" y="464" width="10" height="10" fill="#6e7681"/><text x="34" y="473" fill="#c9d1d9" font-size="10.5">R1-BP</text>
+<rect x="150" y="464" width="10" height="10" fill="#79c0ff"/><text x="164" y="473" fill="#c9d1d9" font-size="10.5">1×4 / 4×1 (GF16)</text>
+<rect x="280" y="464" width="10" height="10" fill="#ffa657"/><text x="294" y="473" fill="#c9d1d9" font-size="10.5">1×5 / 5×1 (GF32)</text>
+<rect x="410" y="464" width="10" height="10" fill="#3fb950"/><text x="424" y="473" fill="#c9d1d9" font-size="10.5">GF32→Can16+Maj</text>
+<text x="962" y="473" fill="#79c0ff" font-size="10.5" text-anchor="end">C11 1T Decode: 650.2 MB/s · 16 B CAN16_REP LUT · memcmp=0</text>
+</svg>
