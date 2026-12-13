@@ -1,0 +1,5 @@
+{"clip":"neon","adaptive_ns":18.17,"static_spec_ns":10.85,"adaptive_bits":1.1367,"static_bits_no_table":1.1448}
+{"clip":"smithy","adaptive_ns":20.05,"static_spec_ns":10.88,"adaptive_bits":1.8318,"static_bits_no_table":1.8224}
+{"clip":"cosmos","adaptive_ns":20.27,"static_spec_ns":10.37,"adaptive_bits":1.8773,"static_bits_no_table":1.8746}
+{"clip":"carmixed","adaptive_ns":14.68,"static_spec_ns":8.88,"adaptive_bits":0.0012,"static_bits_no_table":0.0011}
+{"clip":"nocturne","adaptive_ns":19.70,"static_spec_ns":10.21,"adaptive_bits":1.3654,"static_bits_no_table":1.3522}

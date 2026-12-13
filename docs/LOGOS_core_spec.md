@@ -2472,3 +2472,48 @@ as built, restart only at frame 0):
   - This needs a push/pull API with a few frames of lookahead (CLI, server, WASM worker).
   - Plus the leaner loop (7–12%, no format change).
 - **Not built:** static per-scene tables (no speed gain, +0.1–1.1%) and interleaved row coders (no gain).
+
+**§74 addendum: where the low-pair time goes (correction).** Point 4 above ("static tables: no gain") was an unfair test.
+That probe kept a generic context function with border branches inside the sample loop, and its cost hid the saving.
+The question was reopened because the numbers did not add up: about 19.5 ns per 2-bit symbol, against 10.6 ns per sample
+for the whole 8-bit layer.
+
+- **Machine check** (`results/lowpair_iso.jsonl`, `results/cpu_clock.txt`):
+  - effective clock 3.81 GHz on all 4 cores at once (dependent multiply chain);
+  - memcpy 92 GB/s in L2, 10–19 GB/s beyond.
+  - The adaptive decoder spends about 74 cycles per sample, and a 360p frame that stays in cache costs the same per
+    sample as 1080p. So it is compute, not memory.
+- **Isolated parts** (ns per sample, one 1080p plane):
+  - contexts alone 3.5;
+  - range decoding with one fixed table 5.9–6.8;
+  - with one adaptive table 7.2–8.3;
+  - full decoder 14.1–20.1 (carmixed lowest).
+- **Tried, rejected:**
+  - branch-free symbol bounds and renormalisation: 8.2 ns vs 5.9–6.8 (branch prediction was hiding latency);
+  - a context without the left neighbour's low pair, which would let a whole row's contexts be precomputed: +19% bits
+    on neon, +7% nocturne, +6% cosmos, +0.3% smithy.
+- **Speculative next context (same format, identical output)** (`results/lowpair_spec_dec.jsonl`):
+  - The left neighbour of sample x+1 is the top 8 bits × 4 plus one of 4 values. So the relative state of x+1 is
+    computed for all 4 while x decodes, packed 4 bits each, and selected by a shift once x is known.
+  - Result: 13.1–17.1 ns vs 14.9–20.0 (−13…−25%).
+- **Static tables + speculative contexts (fair test)** (`results/lowpair_static_spec.jsonl`):
+  - Same contexts (fine ≥ 64 samples, else coarse, resolved per fine context); per-frame two-pass tables with total
+    4096, so `range >> 12` exactly; no updates.
+  - Result: **8.9–10.9 ns vs 14.7–20.3 adaptive (1.65–1.95×)**.
+  - Bits before table cost: −1.0…+0.7% vs adaptive (neon 1.1448 vs 1.1367, smithy 1.8224 vs 1.8318, cosmos 1.8746 vs
+    1.8773, nocturne 1.3522 vs 1.3654).
+  - With one table per scene sent (point 3): +0.1–1.1%.
+  - The time saved is the table updates (two per sample), the fine/coarse total, the reciprocal lookup and the
+    generic context code.
+- **Projection, 4 cores** (overlap + chunks + static scene tables; base 66 / 62 ms of core time per 1080p frame):
+  - 4:4:4: about 30 fps (today 12.0; top 8 bits alone 36);
+  - 4:2:0: limited by the base layer at about 37 fps, the top-8 speed (today 13.8).
+- **The scene idea, revised:** one table per scene costs +0.1–1.1% and almost halves low-pair decode time. A cut must
+  update the table (one table across scenes: +10%).
+
+**Revised decision (proposed P5d):**
+- Restart bit (low pair only), every 8 frames and at cuts.
+- Decoder pipeline with chunk workers.
+- Speculative contexts.
+- Static tables per scene or chunk as the low-pair mode (two-pass encoder, table sent per chunk). The adaptive mode is
+  kept only if compact table coding cannot bring the scene-table cost under about 0.5%. Measure table coding first.

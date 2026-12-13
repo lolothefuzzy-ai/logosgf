@@ -286,8 +286,9 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
 
 ## 10-bit decode speed: overlap, chunks, scene tables (Dec 2026; spec §74, measured, not built)
 
-PREFLIGHT C13. Full tables in spec §74. `results/lowpair_{overlap,chunk,static_dec,fast_dec}.jsonl`;
-`scripts/lowpair_overlap.{sh,c}`, `scripts/lowpair_{chunk,static_dec,fast_dec}.c`.
+PREFLIGHT C13. Full tables in spec §74. `results/lowpair_{overlap,chunk,static_dec,fast_dec,iso,spec_dec,static_spec}.jsonl`, `results/cpu_clock.txt`;
+`scripts/lowpair_overlap.{sh,c}`, `scripts/lowpair_{chunk,static_dec,fast_dec,iso,spec_dec,static_spec}.c`,
+`scripts/{cpu_clock,mem_bw}.c`.
 
 | idea | result |
 |---|---|
@@ -295,11 +296,15 @@ PREFLIGHT C13. Full tables in spec §74. `results/lowpair_{overlap,chunk,static_
 | Low-pair restart every N frames (base unchanged): chunks decode on separate cores | N = 8: +0.0–0.5% low-pair bits; N = 4: +0.0–1.0%. 4-core budget: about 22 fps 1080p 4:4:4, 33 fps 4:2:0 (today 12.0 / 13.8; top 8 alone 36 / 37) |
 | Restart at scene cuts (neon → smithy → carmixed → neon, 4 frames each) | **−3.5%** low-pair bits against the coder as built |
 | Static two-pass tables per scene (table sent) | +0.1–1.1% (per frame: +1.0–8.0%; one table across scenes: +10%) |
-| Decoder: static tables / static + K interleaved row coders | No speed gain (18.1–20.4 vs 18.5–20.2 ns per sample; K = 2–8: at most −10%) |
+| Decoder: static tables / static + K interleaved row coders (first test, generic context code) | No speed gain (18.1–20.4 vs 18.5–20.2 ns per sample; K = 2–8: at most −10%). **Superseded by the fair test below** |
+| Decoder: speculative next context (4 candidates computed while the left sample decodes; same format) | 13.1–17.1 vs 14.9–20.0 ns per sample (−13…−25%), output identical |
+| Decoder: **static tables + speculative contexts (fair test)** | **8.9–10.9 vs 14.7–20.3 ns per sample (1.65–1.95×)**; two-pass bits before table cost −1.0…+0.7% |
+| Machine check | 3.81 GHz effective on all 4 cores; the adaptive decoder spends about 74 cycles per sample, compute-bound (same ns per sample in cache) |
 | Decoder: leaner adaptive loop (same format) | 7–12% faster, output identical |
 
-Proposed P5d: a low-pair restart bit (every 8 frames and at cuts), a decoder pipeline with chunk workers, and the leaner
-loop. Static scene tables are not built.
+Proposed P5d (revised, spec §74 addendum): a low-pair restart bit (every 8 frames and at cuts), a decoder pipeline with
+chunk workers, speculative contexts, and static tables per scene or chunk (+0.1–1.1% with the upper-bound table cost;
+measure compact table coding first). Projection on 4 cores: about 30 fps 1080p 4:4:4, about 37 fps 4:2:0 (the top-8 speed).
 
 ## P5c built: 10-bit sources stored losslessly (Dec 2026; spec §73)
 
