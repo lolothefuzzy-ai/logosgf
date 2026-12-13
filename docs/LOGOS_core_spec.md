@@ -3021,3 +3021,20 @@ or model change? Three probes, each on a patched copy of the S1 tree, timed agai
   so the slice threads' cached lines stay valid between frames.
 - Nothing changes in the source. S2 (frames in flight with the tile store) remains the next speed step: the
   measured idle time is in the slice phase (76–90% busy at 4 threads, 9 slices on 4 threads).
+
+**Addendum: can the lookup be prefetched? Perfect-prefetch ceiling (measured)**
+- For one tile, the next lookup's address cannot be known early: its slot comes from the rANS state, which needs the
+  current symbol's `cum` entry, and its context depends on the symbol just decoded (neighbour magnitudes). Across the
+  4 lockstep tiles each tile's next address is already known about 3 symbol-times before use, so the core issues the
+  load as early as a software prefetch could.
+- Ceiling probe (`scripts/s1_oracle_probe.py`, results `s1_oracle.jsonl`): the first decode records every symbol of
+  the group decoder per slice; later decodes replay them from a sequential log (cursor in a register, a separate copy
+  of the loop) instead of reading `slut`. The symbol is then known with no load on the state's chain: the most any
+  prefetch could give. Replayed decodes hash the same as the recorded one (4 clips × 1 / 4 threads); with the oracle
+  off, the patched build times the same as S1 (0.99×, 1.05×).
+- Oracle / S1, 7 rounds (another host: Xeon 2.8 GHz, 4 vCPU, noisier than the §78 host): 1 thread 0.89–0.95×
+  (mc3 0.94, bbb 0.91, csgo 0.89, neon8 0.95), 4 threads 0.87–0.98× (mc3 0.96, bbb 0.95, csgo 0.98, neon8 0.87).
+- So a free, always-right symbol saves about 5–11%. A real prefetch would have to guess the symbol and add
+  instructions; the L1 first-level table above already gets 89–93% of symbols on the fast path and is slower. Not built.
+- About 90% of the per-symbol time is the rest: context from neighbours, state arithmetic, renormalisation reads and
+  the count update. Faster decoding there means less work per symbol, not earlier loads.

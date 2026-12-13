@@ -298,6 +298,10 @@ median after/before ratio over mc3, bbb, csgo, neon8; identical output in every 
 The first two are within noise; the third is slower. The table's L2 reads are hidden by the four lockstep tile
 chains, so it is already hot enough.
 
+Perfect-prefetch ceiling (`scripts/s1_oracle_probe.py`, `results/s1_oracle.jsonl`; symbols replayed from a log
+instead of read from the table, identical pictures; another host, 7 rounds): 1 thread 0.89–0.95×, 4 threads
+0.87–0.98×. At most 5–11% is in the lookup; prefetching it is not built.
+
 ## S1 built: base-layer decoder speed, output-identical (Dec 2026; spec §78)
 
 The 8-bit decoder (also the top 8 bits of 10-bit files) without any format or model change. Decoded pictures and
