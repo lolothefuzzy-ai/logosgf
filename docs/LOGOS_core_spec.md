@@ -1826,3 +1826,1299 @@ unchanged. The flat 1 GiB `mem_limit` stays: with this budget no default stream 
 **Next high-res lever, encode speed** (`results/v1/hires_profile.txt`): 4K ~2.8 s/frame at 1 thread; 41% of encoder
 instructions are exact residual costing of candidates (`chan_cost`), 18% sub-pel interpolation. A calibrated
 pre-screen before exact costing is the next experiment.
+
+## 65. Rectangular partitions, probed (LP_RTPROBE; not built)
+
+Prompted by the logos_codec v6.3 branch (rectangular GF partitions beat square ones by 1.4–13.4% on single intra
+frames). The inter equivalent here: each inter tile that tries a split is re-searched per shape, each part with its
+own t-1 vector, and costed against the encoder's real choice (`results/rect_probe.txt`, 17 clips, 30 frames).
+
+| shape set | real clips (11), geomean | all 17 |
+|---|---|---|
+| halves 16×8 / 8×16, joint search (already valid bitstream 10: quarters + "same") | −0.14% | −0.37% |
+| + off-centre halves (cut at 4 / 12), 2 vectors, new syntax | −0.34% | −2.38% |
+| + 4 strips 16×4 / 4×16 | −0.39% | −2.61% |
+
+The gain sits on motion edges off the 8-px grid: fence_pan −16%, parallax3 −10.5%, text_scroll −3.2%, sprites −2.9%,
+mc3 −1.4%, csgo −0.65%; camera ≤ 0.16%. Two parts with a movable cut carry nearly all of it; four strips do not earn
+their syntax. Estimates are per tile (no neighbour effects), t-1 parts only, header estimated at 3 B per new vector.
+If built: one split mode "cut at 4 / 8 / 12, H or V, two sources", searched only where a split is already tried.
+Probe code is local only: code enters the repository once a feature is built and passes the hard tests.
+
+## 66. Shape families per content and resolution, probed (LP_SHPROBE; not built)
+
+Hypothesis: a better shape set exists per resolution and content type than square or rectangular splits. Probe: two
+t-1 sources per tile, five mask families (cuts, corners, wedges at 8 angles, free 4×4-grid mask, per-pixel oracle),
+21 clips in 5 classes from 360p to 4K; dictionaries cross-tested (leave-one-clip-out, tuning ↔ held-out)
+(`results/shape_probe.txt`).
+
+| class | oracle ceiling | best signalled shapes (union) | grid4 alone | cuts alone |
+|---|---|---|---|---|
+| screen (5) | −4.60% | −0.66% | −0.50% | −0.35% |
+| game (3) | −2.58% | −0.43% | −0.32% | −0.26% |
+| cg (3) | −5.18% | −0.45% | −0.32% | −0.20% |
+| camera (6) | −1.61% | −0.11% | −0.07% | −0.05% |
+| stress (4) | −9.67% | −7.12% | −5.43% | −4.97% |
+
+- The winning shapes are the same in every class and at every resolution (free 4×4-grid mask first, then cuts);
+  only the size of the gain changes with content. Wedges add ≤ 0.1% over cuts.
+- Class dictionaries do not generalise better than a global one (K = 8: 57.6% vs 56.5% of the gain kept, leave one
+  clip out); a per-stream dictionary keeps 85.7% in-sample. Shape choice should adapt inside the stream.
+- Most of the ceiling is mask cost. Candidates: a 4×4-grid mask coded with carried contexts; decoder-derived masks.
+- Probe code is local only (same rule as §65). The 4×4-grid family was built as the mask split (§67).
+
+## 67. Mask split (built, v10mask)
+
+A split tile (§60) whose quarter types read SAME | A | B | SAME is a mask split: two sources and a 16-bit mask. The
+quarter types A and B are Q_MV (t-1 or panel vector, 3 B) or Q_COLOC (0 B); IBC is not allowed. Two mask bytes follow
+the source data (little-endian); bit i is 4×4 block i in raster order and selects A. Quarter 0 can never be SAME in
+an ordinary split, so the escape costs no code space. Canonical form: bit 0 = 1, mask ≠ 0xFFFF, A ≠ B, and a zero
+t-1 vector is written as Q_COLOC; anything else is rejected, as is a mask split on a keyframe. The mask bytes are
+coded with the general header contexts (§61). Decoding fetches both sources (two tile fetches, as a split) and
+copies 12-byte block rows; no new buffers.
+
+Encoder: candidates are the quarter sources the split search already found (t-1 and panel), the tile vector, zero,
+and the global / left / above tile vectors. Per pair, the mask is the per-block SAD minimum; the two best pairs by
+SAD + λ × side bytes are costed exactly (header + residual).
+
+| measure | result |
+|---|---|
+| 49 clips, 30 frames (245 encodes, all lossless) | real −0.55% (tuning −0.68%, held-out −0.37%), stress −2.33% |
+| per class | game −0.69%, screen −0.63%, cg −0.53%, camera −0.34% |
+| 60-frame windows, 95% CI | held-out −0.39% [−0.51, −0.27]; tuning −0.71% [−1.08, −0.39]; all 31 windows smaller |
+| 1 / 2 / 4 pairs costed | real −0.47 / −0.53 / −0.59% (without neighbour candidates) |
+| neighbour candidates | fence_pan −10.7%, parallax3 −4.4%, text_scroll −0.58% more; decode time and memory unchanged |
+| encoder instructions | +5.6% mc3, +10.7% sc |
+
+Every real clip is smaller (neon −0.02% … mc3 −1.68%); the worst stress clip is fade at +0.007%. Real gains exceed
+the shape probe's per-tile estimates (§66). Hard tests: sanitizers, TSan, thread determinism, mutation fuzz
+(`results/mask_split.txt`).
+
+Open: REPEAT runs are not priced in the mask cost; per-row mask contexts (0.4–1 bit per mask); the spare codes with
+bit 0 = 0 could carry decoder-derived modes (average of A and B; causal per-pixel switch); IBC sources need
+16×16 wait and bounds logic first.
+
+
+## 68. Native colour layouts (measured; built in P5, see §71)
+
+Uploads are almost always YUV 4:2:0 (all 14 test files; phones, streaming, H.264 / HEVC / AV1). Until now the CLI
+asked ffmpeg for rgb24, so LOGOS coded a converted picture: 3 samples per pixel instead of 1.5, plus conversion
+rounding. That RGB copy is not lossless relative to the decoded video: 24–73% of the samples change in a
+yuv420p → rgb24 → yuv420p round trip. ffmpeg is not the limit (it returns the native planes when asked); the codec's
+input (three 8-bit channels per pixel) is.
+
+Measured on the 10 stream test files, 30 frames, current codec, no codec change (`results/native_layout.txt`):
+
+| layout | vs RGB path | vs FFV1 on native 4:2:0 |
+|---|---|---|
+| U,Y,V 4:4:4, chroma repeated 2×2 (§22 packing) | −26 … −40% | ducks 1.21×, csgo 0.95× |
+| exact 4:2:0 packed in a W/2 × 2H frame (Y00,Y01,U / Y10,Y11,V) | −20 … −46% | better than 4:4:4 on ducks, mc3, sc only |
+| plane mode, estimated (luma stream + chroma stream at its own size) | **−39 … −59%** | smaller on all 10 (ducks 0.95×, csgo 0.79×) |
+
+The camera gap (PREFLIGHT C3: ducks 1.41× FFV1 on RGB) is mostly the RGB conversion: coded in its own planes,
+ducks is smaller than FFV1 on the same frames.
+
+The estimate codes luma and chroma as two streams (vectors searched and sent twice; two constant channels carried in
+the luma stream). A plane mode in the codec would share vectors between planes and handle 1.5 samples per pixel,
+so it should also be faster than the RGB path; the two-stream stand-in is 30–40% slower to encode.
+
+Plan (APP_ROADMAP P5): `.lgf` records the layout and the source's colour tags; the CLI picks the layout from the
+probed pixel format (presort); the player converts YUV to RGB for display only (WebGL shader). 10-bit sources need
+more than 8 bits per sample: today they are cut to 8 bits on the way to rgb24. Built: §71 (the built plane mode is
+within −1.3 … +2.5% of the estimate above on all 10 files).
+
+## 69. 10-bit sources: the extra bits as a contextual 2-bit state (measured; not built)
+
+Design principle: code bits as states in 2^n-sized alphabets, by context, wherever bits are redundant (the width
+symbols are already 16-symbol states with contexts; the bits beyond 8 get the same treatment). A 10-bit sample splits into the top 8 bits, coded as today, and a low pair coded as a 4-symbol (2^2)
+state by context, instead of raw or truncated. Today the CLI cuts 10-bit sources to 8 bits (not lossless), and
+the V1 set's 10-bit clips were benchmarked on their top 8 bits.
+
+Measured on 8 AOM CTC 10-bit 4:4:4 clips, all 10 bits kept (`results/tenbit_lsb.txt`):
+
+| content | low-pair cost, bits per sample | LOGOS 10-bit (projected) / FFV1 10-bit |
+|---|---|---|
+| 8-bit content in a 10-bit file (carmixed: every low pair 00) | raw 2.00 → context 0.00 | 1.81× raw → **0.94×** |
+| dark, smooth gradients (nocturne, neon) | raw 1.92–1.95 → context 1.36–1.37 (−29…−30%) | 0.90×, 1.11× |
+| camera and film grain (5 clips) | 1.79–2.00 whatever the context | 0.63–1.09× |
+
+- Best single context: the relative state, the offset of a 10-bit prediction inside the cell the top 8 bits already
+  fix (8 bins). Adding left / above or the previous frame takes nocturne from 1.52 to 1.37–1.40.
+- Grouping the three channels' pairs into one 64-symbol state is weaker than spatial context on every clip.
+- Splitting at 8 bits costs nothing against a single 10-bit residual (±0.1 bit per sample).
+- Where the low bits are sensor noise, no context recovers them; the context coder must still never pay more than raw.
+
+Design for P5c: a low-pair plane per channel coded after the top 8 bits of each tile, rANS over 4 symbols with
+contexts = relative-state bin × previous-frame pair (64 contexts); the decoder has the top 8 bits and the 10-bit
+reference when it reads the pair. 12-bit (ProRes, cinema) is the same with two pairs. Revised by §70: the pair
+stays one 4-symbol state (not 2 bits, not complement-collapsed), the statistics adapt per 64×64 block, and a raw
+escape per block is needed (on grain the adaptive cost exceeds 2 bits). The base layer is exactly the top 8 bits,
+as `--depth8` now stores (§71).
+
+## 70. Complement-collapsed states: 8 neighbour patterns → 6 (measured; rejected)
+
+Question: when a low bit is coded with its 3 neighbours (left, above, above-left) as context, are a pattern and its
+complement the same state? Collapsing 000 = 111 and 010 = 101 (the bit coded as "same as / different from the
+pattern") turns the 8 patterns into 6; collapsing every complement pair gives 4. Fewer contexts learn faster, and
+the collapse is free if bit statistics are symmetric under inversion. (The 6 states are a quotient of the 8 patterns
+under complement, not a field: there is no GF(6), 6 not being a prime power.)
+
+Measured on the 8 AOM 10-bit clips of §69 (`results/gf8_collapse.jsonl`), bits per low pair (2 bits raw), each low
+bit coded by context (b1 first, b0 also sees b1), adaptive cost including learning:
+
+| context | nocturne | neon | cosmos | meridianshore | grain clips (sparks, smithy, crowdrun) |
+|---|---|---|---|---|---|
+| 8 patterns | 1.579 | 1.605 | 1.947 | 1.991 | 2.000 |
+| 6 states (000=111, 010=101) | 1.638 (+3.7%) | 1.641 (+2.2%) | 1.949 | 1.991 | 2.000 |
+| 4 states (every complement) | 1.641 | 1.642 | 1.950 | 1.991 | 2.000 |
+| 8 patterns + relative state (§69) | 1.385 | 1.328 | 1.823 | 1.838 | 1.958–1.998 |
+| 6 states + relative state | 1.408 (+1.7%) | 1.383 (+4.1%) | 1.843 | 1.881 (+2.4%) | 1.976–1.999 |
+| **pair as one 4-symbol state, relative state, per-64×64 statistics** | **1.365** | **1.288** | 1.813 | 1.846 | 1.964–2.014 |
+
+- The collapse loses 1–4% on every structured clip and gains at most 0.2% on noise: low-bit statistics are not
+  symmetric under inversion (the relative state already says which way the sample leans inside its 8-bit cell, and
+  that direction is what complement folding throws away).
+- The 2^2 pair as a single state beats two binary decisions with any neighbour context. Local (64×64) statistics help
+  on gradients (neon 1.395 → 1.288) and hurt on grain (+0.01–0.08 bits of learning cost).
+- On grain every adaptive form costs more than raw 2.00: P5c needs a raw escape (one flag per block).
+
+Kept for P5c: 4-symbol pair, relative-state context, per-block adaptation, raw escape. Collapsed contexts: not used.
+
+## 71. P5: native layouts built (`.lgf` v2, presort, player colour)
+
+**Format** (`include/lgf.h`). Header version 2 adds, in bytes 48–56 of the 64-byte header: layout (0 RGB, 1 YUV 4:4:4,
+2 planar, 3 gray), chroma shifts csx / csy, the source's H.273 colour codes (matrix, primaries, transfer; 2 =
+unknown), range (0 limited, 1 full, 2 unknown), chroma siting (H.273 + 1; 0 unknown) and depth. Flags: bit 1 =
+samples truncated to 8 bits, bit 2 = converted from another pixel format (both: not lossless relative to the
+source). Version 1 files read as RGB with unknown colour; newer versions are refused. Planar frame record:
+`u32 luma_len | luma frame | chroma frame`. The codec itself is unchanged (three 8-bit channels per pixel):
+
+- planar: luma coded as (128, Y, 128) at W × H, chroma as (U, V, 128) at the subsampled size (4:2:0, 4:2:2, 4:4:0,
+  4:1:1); YUV 4:4:4 as (U, Y, V); gray as (128, Y, 128). A constant channel costs almost nothing (c_const: 8.7 KB for
+  30 frames at 1080p).
+- Rejected: packing luma as three horizontal or vertical bands across the channels (1/3 the pixels per frame). It is
+  faster (encode −41%) but larger on all 10 files: +0.3 … +115% (scroll: the bands break vertical motion). Totals,
+  10 files × 30 frames: RGB 95.8 MB, planar 50.9 MB (0.53×), luma bands 61.8 MB (`results/luma_bands.jsonl`).
+- Cost of the constant channels: planar encode is +32% against the RGB path (21.8 s vs 16.4 s in total), decode +6%
+  (2.48 s vs 2.33 s). Follow-up (PREFLIGHT C12): skip the search and residuals of constant channels in the encoder;
+  no bitstream change.
+
+**Presort** (`tools/lgf.c`). The CLI probes the source's pixel format and asks ffmpeg for that format, not rgb24:
+yuv420p / nv12 / nv21 → planar 4:2:0; yuv422p / nv16 / yuyv422 / uyvy422 → 4:2:2; yuv440p, yuv411p → planar; yuv444p /
+nv24 → 4:4:4; gray → gray; 8-bit RGB → RGB; yuvj* → the same with full range. Alpha formats are stored without alpha
+(flagged); formats with no layout (yuv410p, pal8, rgb565…) go to RGB (flagged). More than 8 bits: refused (exit 3)
+unless `--depth8`. `--layout rgb` forces the old path. `lgf probe` prints the plan for every option (the test window
+uses it, so the rules have one copy).
+
+- `--depth8` stores exactly the top 8 bits. ffmpeg's own 10 → 8 conversion dithers: 37% of samples differ from
+  `x >> 2` on cosmos, crowdrun and meridianshore. The CLI therefore reads 16-bit samples (9…16 → 16 bits is bit
+  replication, so the high byte is exactly the top 8 bits: checked on 4:4:4, 4:2:0, 4:2:2 and gray at 10 and 12
+  bits) and keeps the high byte. Deterministic, and the base layer of P5c.
+- Export (`lgf decode … out.mkv`) carries the colour tags; full range goes to ffmpeg as the plain format plus a
+  range tag (the yuvj names make FFV1 convert to limited range).
+
+**Results** (`results/planar_bench.jsonl`): `lgf encode`, 30 frames, the 10 stream files, every file verified
+identical to ffmpeg's native decode:
+
+| file | stored | vs RGB path | vs FFV1, native 4:2:0 | vs §68 estimate |
+|---|---|---|---|---|
+| bbb | yuv420p | 0.518× | 0.113× | 1.006 |
+| clip | yuv420p | 0.602× | 0.057× | 1.025 |
+| csgo | yuv420p | 0.614× | 0.787× | 1.001 |
+| ducks | yuv420p | 0.473× | **0.954×** | 0.999 |
+| hgame | yuv420p | 0.574× | 0.089× | 1.009 |
+| hui | yuv420p | 0.624× | 0.036× | 1.018 |
+| mc3 | yuv420p | 0.408× | 0.165× | 0.987 |
+| pan | yuv420p | 0.593× | 0.162× | 1.013 |
+| sc | yuv420p | 0.425× | 0.448× | 1.001 |
+| scroll | yuv420p | 0.594× | 0.067× | 1.021 |
+
+The camera gap closes: ducks was 1.41× FFV1 on RGB (PREFLIGHT C3) and is 0.95× in its own format. In the test window
+(x264 at -qp 0 on the same samples): ducks 12.3 MB vs FFV1 13.1 MB and x264 12.6 MB. RGB sources keep the old gap
+(an RGB crop of ducks: 1.46× FFV1; FFV1's RCT on chroma upsampled from 4:2:0).
+
+**Player colour** (`web/static/player.html`). The decoder returns the picture in its stored format; WebGL uploads Y,
+U, V as textures and converts in the shader (highp): the file's matrix and range, chroma interpolated bilinearly at
+the file's siting (four nearest fetches, clamped at the edges). Defaults when untagged: BT.709 from 720 lines, else
+BT.601; limited range (gray: full, as ffmpeg and real gray sources); left siting (H.264 / HEVC). No HDR tone mapping
+or gamut conversion: the player says so. The 2D-canvas fallback converts in WebAssembly with nearest chroma.
+
+Colour check (`results/player_colour.txt`): canvas pixels read back from headless Chromium (SwiftShader), 9 files, all
+layouts, 4:2:0 left and centre siting, BT.601 / 709 / 2020, limited and full range:
+
+- WebGL against zimg (zscale, bilinear, explicit matrix, range and siting; an independent implementation): max
+  difference 1 level, 100% of pixels within 1, on every file; 4:2:2, 4:4:0, 4:1:1, 4:4:4: identical.
+- 2D fallback against the same math with nearest chroma: max 1 level (≥ 99.95% identical).
+- ffmpeg's swscale is not a usable reference here: it ignores the siting options on this path (results unchanged
+  when they are set) and differs from both zimg and the player by up to 170 levels at chroma edges.
+
+**Threads.** Planar files use two codec contexts (luma, chroma), each with its own slice-thread pool. In WebAssembly
+only a preallocated set of threads starts at once; a thread created beyond it starts only after the creating worker
+yields to its event loop. The pool waited for every created thread at each frame, so the second pool deadlocked on
+its first frame (seen in the browser at 4 threads, depending on timing). Fix in `src/logos_pack.c`: a pool run waits
+only for threads that have started; a run with none started works alone. No output change; checked under TSan.
+
+**App.** The test window shows the source's pixel format, bit depth and colour tags, and what LOGOS will store (from
+`lgf probe`) with its lossless status, and has a layout option (native / RGB) and, for > 8-bit sources, the 8-bit
+option. FFV1 and x264 comparisons encode exactly the samples LOGOS stored (decoded from the `.lgf`, native pixel
+format; libx264 for YUV, libx264rgb for RGB; x264 cannot store 4:1:1 or 4:4:0 and the page says so). Ratios are shown
+against raw in the stored format and against raw RGB.
+
+## 72. Low pair by section: correlation first, activity second (measured; P5c design)
+
+Question (P5c caveat): code the low pair by section only if it correlates across sections; if it does not, test the
+variance and see whether weight can still be lost. Sections are 64×64 blocks per channel; the activity of a section is
+the mean |top-8 MED residual| in it, which the decoder has before it reads the low bits (8 classes). Adaptive cost
+with learning, bits per sample (raw 2.00), 8 AOM 10-bit clips, 10 frames (4K: 3) (`results/lowpair_sections.jsonl`,
+`scripts/lowpair_sections.py`):
+
+| clip | per section, fresh | seeded from the same section, previous frame | seeded from the left section (32 samples) | activity class × relative state, shared | + previous-frame pair | two modes (best of cols 3, 6) | r(activity, section cost) |
+|---|---|---|---|---|---|---|---|
+| carmixed | 0.014 | 0.003 | 0.006 | 0.000 | 0.000 | **0.000** | 0.61 |
+| nocturne | 1.365 | 1.351 | 1.361 | 1.406 | 1.370 | **1.351** | 0.79 |
+| neon | 1.288 | 1.286 | 1.280 | 1.349 | 1.320 | **1.286** | 0.70 |
+| cosmos | 1.813 | 1.799 | 1.802 | 1.822 | 1.820 | **1.799** | 0.66 |
+| meridianshore | 1.846 | 1.835 | 1.834 | 1.833 | 1.833 | **1.833** | 0.86 |
+| sparkselevator | 1.964 | 1.948 | 1.952 | 1.947 | 1.949 | **1.948** | 0.65 |
+| smithy | 1.984 | 1.970 | 1.973 | 1.970 | 1.909 | **1.909** | 0.53 |
+| crowdrun | 2.014 | 2.005 | 2.003 | 1.998 | 1.998 | **1.998** | 0.24 |
+
+- **Sections correlate, weakly.** Seeding a section from its neighbour beats a fresh start on all 8 clips, by 0.5–1.0%
+  (carmixed: 0.014 → 0.003). The temporal neighbour (the same section in the previous frame) is the better seed on 5 clips. A full-trust seed
+  from the left section is worse than fresh on gradients (nocturne 1.400): neighbouring sections are similar, not
+  equal, so the seed has to be damped.
+- **Activity explains the rest.** Section cost tracks activity (r = 0.53–0.86; crowdrun 0.24, all noise). Flat
+  sections are cheap even inside grain clips, and active sections are at raw:
+
+| clip | class 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| nocturne | 0.84 | 1.81 | 1.90 | 1.90 | 1.99 | — |
+| neon | 0.94 | 1.82 | 1.93 | 1.97 | 1.99 | 2.00 |
+| cosmos | 1.23 | 1.80 | 1.92 | 1.97 | 1.98 | 1.99 |
+| meridianshore | 1.61 | 1.94 | 2.00 | 2.01 | 2.01 | 2.02 |
+| sparkselevator | 1.79 | 1.95 | 2.00 | 2.01 | 2.02 | 2.02 |
+| smithy | 1.73 | 1.93 | 1.99 | 2.01 | 2.01 | 2.02 |
+| crowdrun | — | — | 2.01 | 2.01 | 2.02 | 2.02 |
+
+- **Weight is lost without correlation.** Activity as context takes sparkselevator to 1.947 and smithy to 1.909
+  (−2.7%, −4.6% vs raw), where section-local forms stay at 1.95–1.98. Crowdrun (pure grain) stays at 1.998: the
+  shared activity model never pays more than raw, while the per-section forms pay 2.003–2.014 (learning cost). The
+  activity classes decide the raw escape without a flag.
+- The section question is second order. The large lever stays the relative state (§69: −30% on gradients), which
+  works per sample whatever the sections do.
+
+P5c design (replaces §69/§70): two modes per frame and channel, chosen by the encoder (1 bit): (a) relative state ×
+4-symbol pair, adapted per section and seeded from the same section of the previous frame; (b) activity class ×
+relative state × previous-frame pair, shared over the frame. Activity classes whose model is at raw are sent raw.
+Within 0.6% of the best single form on every clip; never above raw.
+
+**Activity as a hash instead of a prediction** (`results/lowpair_hash.jsonl`, `scripts/lowpair_hash.py`):
+
+- Identity (hash a tile's top 8 bits; on a match, copy the stored low pair): matches exist only where the top 8 bits
+  repeat exactly. That means dark flat areas (nocturne, neon: 15–26% of 8×8 / 16×16 tiles; low pair then equal in
+  40–90%) and 8-bit content (carmixed, already 0 bits). On cosmos and every grain clip there are 0–6% matches and the
+  low pair never matches. As a skip-linked copy (top-8 tile unchanged from the previous frame, which the decoder
+  knows from the skip map, plus one flag "low pair unchanged"): neon −2.9%, nocturne −0.9%, cosmos 0 (static
+  estimate against the same per-frame model).
+- Key (activity quantized into 8 / 32 / 128 buckets as context): finer buckets help on gradients (neon 1.352 →
+  1.296, nocturne 1.409 → 1.372) but stay behind the per-section mode (a) (1.286, 1.351) and change nothing on grain
+  (±0.003). Mode (b) can take 32 buckets; more is noise.
+
+Kept for P5c: the skip-linked copy flag on top of the two modes (cheap: one flag per unchanged tile, decoder-known
+trigger). A content-addressed store for low pairs: not worth it (identity only finds what the skip map already finds).
+
+**Coarse buckets + position within the bucket** (`results/lowpair_bucket_pos.jsonl`, `results/lowpair_cold.jsonl`,
+`scripts/lowpair_bucket_pos.py`, `scripts/lowpair_cold.py`). Key = activity bucket (3 bits) + position inside it
+(3 bits), activity per 16×16 tile. Warm: models carried across frames (learned from previous frames). Cold: reset every
+frame, as at a keyframe, learned band by band. Fine model's prior = its coarse bucket (64 pseudo-samples).
+
+| clip | warm: 8 buckets | 128 buckets | 8 × 8 positions | 8 interpolated | cold: 8 buckets | 64 buckets | 8 × 8, coarse prior |
+|---|---|---|---|---|---|---|---|
+| carmixed | 0.000 | 0.000 | 0.000 | 0.000 | 0.033 | 0.053 | **0.033** |
+| nocturne | 1.400 | 1.341 | 1.342 | 1.388 | 1.428 | 1.387 | **1.379** |
+| neon | 1.370 | 1.274 | 1.277 | 1.351 | 1.356 | 1.272 | **1.271** |
+| cosmos | 1.810 | 1.798 | 1.798 | 1.807 | 1.819 | 1.810 | **1.808** |
+| meridianshore | 1.833 | 1.828 | 1.828 | 1.832 | 1.834 | 1.829 | **1.829** |
+| sparkselevator | 1.946 | 1.942 | 1.942 | 1.946 | 1.948 | 1.946 | **1.945** |
+| smithy | 1.967 | 1.964 | 1.964 | 1.967 | 1.968 | 1.966 | **1.965** |
+| crowdrun | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 | **1.998** |
+
+- The position key carries the gain: 8 × 8 matches 128 plain buckets within 0.003 warm, and beats 8 buckets by up to
+  6% (neon 1.356 → 1.271 cold). 16×16 tiles beat 64×64 sections on gradients (neon 1.277 vs 1.315 warm).
+- The coarse prior is what the split adds over a flat 64-level key: at a cold start it is never worse and recovers
+  sparse buckets (nocturne −0.6%, carmixed 0.053 → 0.033). With warm models it changes nothing.
+- Interpolating between neighbouring bucket models instead of keying the position recovers little (neon 1.351 vs
+  1.277): the relation between activity and the low pair is not linear between bucket centres.
+
+P5c mode (b) uses this key: 8 activity buckets × 8 positions (16×16 tiles) × relative state, fine models backed by
+their bucket (deterministic switch, below), carried across frames and reset at keyframes.
+
+**Rule: no weighting.** Tables are selected by enumeration; their entries are integers derived deterministically
+(copied, renormalised by integer halving). No probability mixing, interpolation or weighted blends anywhere in the
+low-pair coder. The coarse prior above is a blend, so it is replaced (cold start, same setup;
+`results/lowpair_deterministic.jsonl`, `scripts/lowpair_deterministic.py`):
+
+| clip | 64 plain | copy coarse entry on first use | copy, halved to ≤ 64 | coarse until 16 samples | coarse until 64 samples | blended (reference) |
+|---|---|---|---|---|---|---|
+| carmixed | 0.053 | 0.034 | 0.034 | 0.034 | **0.034** | 0.033 |
+| nocturne | 1.387 | 1.384 | 1.383 | 1.384 | **1.382** | 1.379 |
+| neon | 1.272 | 1.283 | 1.272 | 1.272 | **1.272** | 1.271 |
+| cosmos | 1.810 | 1.810 | 1.809 | 1.809 | **1.809** | 1.808 |
+| meridianshore | 1.829 | 1.829 | 1.829 | 1.829 | **1.829** | 1.829 |
+| sparkselevator | 1.946 | 1.945 | 1.945 | 1.945 | **1.945** | 1.945 |
+| smithy | 1.966 | 1.967 | 1.966 | 1.966 | **1.965** | 1.965 |
+| crowdrun | 1.998 | 1.998 | 1.998 | 1.998 | **1.998** | 1.998 |
+
+- Switching from the coarse entry to the fine entry once the fine one holds 64 samples is within 0.003 of the blend
+  on every clip and never worse than 64 plain tables (carmixed 0.053 → 0.034). Copy plus halving is equal; a plain
+  copy is too sticky (neon 1.283).
+- Chosen: **switch at 64 samples** (one compare per lookup; coarse and fine counts both updated).
+- Mode (a) seeds a section with a full copy of the previous frame's section table (already deterministic); the
+  32-sample scaled seed measured earlier is dropped.
+
+**Nested pair: two binary entry points instead of one 4-symbol state** (`results/lowpair_binary.jsonl`,
+`scripts/lowpair_binary.py`). Key = 64 activity bins × relative state; the high bit b1 is coded by (key), the low bit
+b0 by (key, b1). Bits per pair:
+
+| clip | cold: 4-symbol | binary | b0 by relative state only | b0 raw | warm: 4-symbol | binary | b0 cost (cold) |
+|---|---|---|---|---|---|---|---|
+| carmixed | 0.053 | 0.053 | 0.041 | 1.027 | 0.005 | 0.005 | 0.03 |
+| nocturne | 1.387 | 1.387 | 1.431 | 1.636 | 1.348 | 1.348 | 0.75 |
+| neon | 1.272 | 1.272 | 1.336 | 1.581 | 1.264 | 1.264 | 0.69 |
+| cosmos | 1.810 | 1.810 | 1.829 | 1.880 | 1.800 | 1.800 | 0.93 |
+| meridianshore | 1.830 | 1.830 | 1.833 | 1.874 | 1.828 | 1.828 | 0.96 |
+| sparkselevator | 1.946 | 1.946 | 1.948 | 1.957 | 1.943 | 1.943 | 0.99 |
+| smithy | 1.966 | 1.966 | 1.969 | 1.973 | 1.964 | 1.964 | 0.99 |
+| crowdrun | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 | 1.00 |
+
+- The binary split is the same model written as a chain (p(b1) · p(b0 | b1)): equal to 4 decimals on every clip, warm
+  and cold. No compression gain and no loss.
+- The low bit carries real structure on gradients (b0 at 0.69–0.75 bits on neon and nocturne): a coarser key for b0
+  costs up to 5%, raw b0 up to 24%, and a per-frame raw gate for b0 never fires. Both bits keep the full key
+  (carmixed, 8-bit content, is the one clip where the coarser b0 key wins: 0.053 → 0.041 cold, 0.005 → 0.004 warm).
+- The choice is decode speed only: one 4-symbol rANS step against two binary steps. To be timed in the P5c build.
+
+**Nested keys: a prefix tree over the key bits** (`results/lowpair_tree.jsonl`, `results/lowpair_flat_prev.jsonl`,
+`scripts/lowpair_tree.py`, `scripts/lowpair_flat_prev.py`). Level d holds the key's top d bits; a sample is coded
+with the deepest node on its path holding ≥ N samples (a count compare per level: enumeration, no weighting); every
+node on the path is updated. Two trees: activity only (8 levels), and activity interleaved with the previous-frame
+pair (a1 p1 a2 p2 a3 a4 a5 a6; Morton order). N = 64 / 256 / 1024; 256 is best. The fair reference is a flat key
+with the same information: 64 activity bins × previous pair, coarse (8 bins × previous pair) until the entry holds
+64 samples. Bits per pair, relative state in every table:
+
+| clip | cold: 8 × 8 (no previous pair) | activity tree | 8 bins × previous pair | flat 64 × previous pair | Morton tree | warm: flat 64 × previous pair | Morton tree |
+|---|---|---|---|---|---|---|---|
+| carmixed | 0.034 | 0.031 | 0.033 | 0.034 | **0.030** | 0.003 | 0.003 |
+| nocturne | 1.382 | 1.382 | 1.391 | 1.367 | **1.365** | 1.334 | **1.332** |
+| neon | 1.272 | 1.269 | 1.324 | **1.265** | **1.265** | 1.258 | **1.257** |
+| cosmos | 1.809 | 1.810 | 1.818 | 1.810 | 1.809 | 1.799 | 1.799 |
+| meridianshore | 1.829 | 1.829 | 1.834 | 1.830 | 1.830 | 1.829 | 1.829 |
+| sparkselevator | 1.945 | 1.946 | 1.949 | 1.948 | 1.946 | 1.943 | 1.943 |
+| smithy | 1.965 | 1.966 | 1.906 | 1.905 | **1.904** | 1.911 | 1.911 |
+| crowdrun | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 | 1.998 |
+
+- A deeper activity key alone gains nothing: the activity tree equals 8 × 8 within 0.003 (carmixed aside).
+- The gain is the previous-frame pair, not the nesting: smithy −3.1%, nocturne −1.1%, neon −0.5% over 8 × 8, the
+  same with a flat key or the Morton tree (within 0.2%; carmixed 0.034 → 0.030, a 0.004-bit difference). Smithy
+  needs only the previous pair (8 bins are enough); neon needs the fine activity bins (8 bins × previous pair: 1.324).
+- Decode cost decides: the tree updates 9 nodes per sample, the flat key 2 tables. Chosen: **flat 64 activity bins ×
+  previous pair × relative state, coarse 8 bins × previous pair until the fine entry holds 64** (8,192 + 1,024
+  counts per channel).
+
+**One mode is enough** (`results/lowpair_modes.jsonl`, `scripts/lowpair_modes.py`). Same harness; mode (a) = per
+64×64 section, relative state × pair, table carried from the same section of the previous frame (warm) or fresh
+(cold); mode (b) = the flat key above; "best" = better of the two per frame and channel, +1 bit:
+
+| clip | warm: (a) | (b) | best | cold: (a) | (b) | best |
+|---|---|---|---|---|---|---|
+| carmixed | 0.051 | 0.003 | 0.003 | 0.508 | 0.034 | 0.034 |
+| nocturne | 1.367 | 1.334 | 1.333 | 1.534 | 1.367 | 1.367 |
+| neon | 1.320 | 1.258 | 1.258 | 1.475 | 1.265 | 1.265 |
+| cosmos | 1.806 | 1.799 | 1.798 | 1.867 | 1.810 | 1.810 |
+| meridianshore | 1.847 | 1.829 | 1.828 | 1.880 | 1.830 | 1.830 |
+| sparkselevator | 1.947 | 1.943 | 1.943 | 1.967 | 1.948 | 1.948 |
+| smithy | 1.969 | 1.911 | 1.911 | 1.984 | 1.905 | 1.905 |
+| crowdrun | 2.002 | 1.998 | 1.998 | 2.006 | 1.998 | 1.998 |
+
+- With the previous pair and 64 bins in its key, mode (b) beats or ties mode (a) on every clip, warm and cold. Choosing per
+  frame saves at most 0.001 bits. Mode (a) won earlier only against the 8-class key. Mode (a) and the mode bit are
+  dropped.
+
+**P5c design (final, replaces the two-mode design above).** Per channel, one shared table set: 64 activity bins (16×16
+tiles, activity = log2(1 + mean |top-8 MED residual|), decoder-visible) × previous-frame co-located pair (4) ×
+relative state (8) → 4-symbol pair. Coarse table 8 bins × previous pair × relative state, used until the fine entry
+holds 64 samples. Both are updated, carried across frames and reset at keyframes. Count entries are integers,
+renormalised by halving, with no weighting. On top: the skip-linked "low pair unchanged" flag for tiles whose top 8 bits are
+unchanged. Entry point (one 4-symbol step or two binary steps) is chosen by decode timing in the build. Projected
+bits per pair (warm): nocturne 1.33, neon 1.26, cosmos 1.80, smithy 1.91, grain clips 1.94–2.00, never above raw.
+
+## 73. P5c: 10-bit sources stored losslessly (built)
+
+10-bit YUV and gray sources (yuv420p10, p010, yuv422p10, v210, yuv440p10, yuv444p10, gray10, ...) are now stored at 10
+bits, losslessly, without `--depth8`. Other depths above 8 bits (12-bit, 10-bit RGB) and 10-bit 4:1:1 are still refused
+unless `--depth8`. Code: `src/lowpair.c`, `include/lowpair.h`, `src/lgf.c`, `tools/lgf.c`.
+
+**Format.**
+- `.lgf` version 3 is written only for 10-bit files, with header byte 56 = 10. 8-bit files stay version 2, so existing
+  readers keep working.
+- Pictures are exchanged as ffmpeg's 10-bit planar formats (16-bit little-endian samples).
+- Frame record: `u32 base length | base | u8 flags (bit 0 key) | one low-pair record per plane`. The base is exactly
+  the 8-bit record of the top 8 bits (the `--depth8` file).
+- Plane record: `u8 mode (0 coded, 1 raw, +4 tile flags) | u32 bytes | payload`.
+
+**Low-pair coder (the §72 final design, integers only).**
+- One 4-symbol state per sample, with an adaptive range coder: 32-bit range, carry propagation.
+- Table chosen by enumeration:
+  - fine table: 64 activity bins (16×16 tiles, from the top-8 MED residual) × previous-frame pair × relative state;
+  - coarse table: 8 bins × previous pair × relative state, used until the fine entry holds 64 samples.
+- Entries start at 1 and gain +2 per symbol in both tables. When a total passes 4096, every entry is halved:
+  (e + 1) >> 1.
+- Tables carry across frames and reset on keyframes.
+- `range / total` is computed as `(range × ⌊2^32 / total⌋) >> 32`. The reciprocal table is per coder instance.
+- Skip-linked copy: tiles whose top 8 bits equal the previous frame's carry a "low pair unchanged" flag. The encoder
+  codes such a plane both with and without flags and keeps the smaller.
+- A plane that would code above 2 bits per pair is sent raw and leaves the tables unchanged.
+- Planes are coded in parallel. Plane jobs are claimed, never waited on unstarted, so WASM threads that start late
+  cannot deadlock.
+- The output is identical with any thread count, gcc or clang.
+
+**Halving limit**, bits per pair (`results/lowpair_limit.jsonl`, `scripts/lowpair_limit.sh`):
+
+| clip | 1024 | **4096** | 8192 | 32768 | 65000 |
+|---|---|---|---|---|---|
+| nocturne | 1.3251 | **1.3255** | 1.3260 | 1.3268 | 1.3271 |
+| neon | 1.2471 | **1.2478** | 1.2486 | 1.2498 | 1.2502 |
+| cosmos | 1.7969 | **1.7975** | 1.7977 | 1.7980 | 1.7981 |
+| sparkselevator | 1.9455 | **1.9435** | 1.9433 | 1.9432 | 1.9433 |
+| smithy | 1.9028 | **1.9041** | 1.9060 | 1.9097 | 1.9109 |
+| meridianshore | 1.8304 | **1.8284** | 1.8281 | 1.8282 | 1.8284 |
+| crowdrun | 2.0000 | **1.9985** | 1.9982 | 1.9981 | 1.9982 |
+
+Gradients and smithy prefer faster adaptation; grain prefers slower. 4096 is within 0.1% of the best on every clip.
+
+**Measured** (`results/p5c_bench.jsonl`, `scripts/p5c_bench.py`):
+- 8 AOM CTC 10-bit clips, as delivered (4:4:4) and converted to 4:2:0. 10 frames (4K: 3).
+- Every file was verified identical to its source.
+- FFV1 level 3 and x264 `-qp 0 -preset medium` were run on the same samples.
+- Decode speed is from `lgf verify` (4 threads); the top-8 column is the `--depth8` file.
+
+| clip | format | low pair, bits | LOGOS / raw 10-bit | / FFV1 | / x264 | decode fps (10-bit / top 8) |
+|---|---|---|---|---|---|---|
+| carmixed | 4:4:4 | 0.001 | 0.215 | 0.940 | **0.609** | 14.4 / 38.5 |
+| carmixed | 4:2:0 | 0.458 | 0.255 | 0.919 | 0.729 | 16.8 / 43.3 |
+| nocturne | 4:4:4 | 1.325 | 0.260 | 0.886 | 0.984 | 90.8 / 211.0 |
+| nocturne | 4:2:0 | 1.241 | 0.238 | 0.854 | 1.032 | 103.8 / 215.8 |
+| neon | 4:4:4 | 1.248 | 0.259 | 1.068 | 0.912 | 13.0 / 33.2 |
+| neon | 4:2:0 | 1.481 | 0.337 | 1.041 | 0.940 | 14.1 / 36.3 |
+| cosmos | 4:4:4 | 1.798 | 0.429 | 1.001 | 0.941 | 13.5 / 35.4 |
+| cosmos | 4:2:0 | 1.887 | 0.496 | 1.011 | 0.953 | 15.1 / 36.0 |
+| sparkselevator | 4:4:4 | 1.944 | 0.455 | 0.986 | 0.973 | 24.6 / 66.0 |
+| sparkselevator | 4:2:0 | 1.963 | 0.469 | 0.925 | 0.984 | 27.1 / 64.9 |
+| smithy | 4:4:4 | 1.904 | 0.381 | **0.650** | 1.046 | 10.8 / 34.2 |
+| smithy | 4:2:0 | 1.896 | 0.406 | **0.631** | 1.021 | 13.0 / 31.8 |
+| meridianshore | 4:4:4 | 1.828 | 0.424 | 1.076 | 0.958 | 2.5 / 7.1 |
+| meridianshore | 4:2:0 | 1.936 | 0.474 | 1.041 | 0.959 | 3.1 / 7.9 |
+| crowdrun | 4:4:4 | 1.998 | 0.631 | 1.012 | 0.891 | 3.0 / 7.4 |
+| crowdrun | 4:2:0 | 1.998 | 0.616 | 1.007 | 0.910 | 3.0 / 7.1 |
+
+- **Compression, total bytes:** 4:4:4 is **0.943× FFV1** and **0.903× x264**; 4:2:0 is **0.926× FFV1** and
+  **0.928× x264**. Per clip: 0.63–1.08× FFV1 and 0.61–1.05× x264. The §69 projection was 0.63–1.11× FFV1.
+- **Low pair against the §72 projection** (4:4:4, warm): equal or better on every clip.
+
+  | clip | built | projected |
+  |---|---|---|
+  | nocturne | 1.325 | 1.334 |
+  | neon | 1.248 | 1.258 |
+  | smithy | 1.904 | 1.911 |
+  | cosmos | 1.798 | 1.799 |
+  | meridianshore | 1.828 | 1.829 |
+  | sparkselevator | 1.944 | 1.943 |
+  | crowdrun | 1.998 | 1.998 |
+  | carmixed | 0.001 | 0.003 |
+
+  The build adapts per sample; the probe learned band by band. Grain stays at or below 2.00 bits per pair.
+- **4:2:0 chroma:** ffmpeg's downsampling averages samples, which creates real low bits even in carmixed (0.46 bits
+  per pair). The low pair costs more on 4:2:0 chroma than on 4:4:4 (neon 1.48 vs 1.25).
+- **Encode:** 8–36% more time than the top 8 bits alone (neon 0.25 vs 0.19 s per frame; 4K 1.6 vs 1.5 s).
+- **Decode is the open cost:** 0.35–0.45× the speed of the top 8 bits (neon 1080p 4:4:4: 13.0 vs 33.2 fps; 4:2:0:
+  14.1 vs 36.3).
+  - The low pair costs about 17–19 ns per sample on one thread here, against about 12 ns per sample for the whole
+    8-bit layer.
+  - Ablation per sample: fixed per-frame work (activity, tile compare, copies) 2 ns, loop 1 ns, contexts and table
+    updates 6 ns, range decoding 10 ns.
+  - Tried and rejected, with no speed gain, output unchanged or within 0.01%:
+    - four interleaved row coders on a diagonal;
+    - table updates delayed by 8 samples;
+    - one 64-bit word per table (kept: it is simpler);
+    - conditional-move symbol selection (slower).
+  - The reciprocal instead of a division gave about 10%.
+  - The adaptive coder is serial per plane: one division-free multiply chain per sample, with table reads that depend
+    on the last update.
+
+**Checks.**
+- Unit tests cover every 10-bit layout at odd sizes: keyframes and seeking, static and low-pair-only regions,
+  identical bytes at 1 and 4 threads, samples above 1023 refused, damaged and cut records, and version rules.
+- ASan+UBSan damage fuzz includes mutations of the low-pair section alone. TSan covers threaded encode and decode.
+  Results in PREFLIGHT C6.
+- The browser decoder (WASM, one thread) matches the CLI on 4:2:0, 4:2:2, 4:4:0, 4:4:4, gray and p010 files: the
+  player shows 10-bit samples rounded to 8, min(255, (v + 2) >> 2).
+- Test-window end to end: 10-bit 4:4:4, 4:2:0 and 4:4:0 sources are lossless, verified and played (threaded decoder);
+  10-bit RGB is refused without the 8-bit option; 0 page errors.
+
+**Next (decode speed, PREFLIGHT C13):**
+- (a) Pipeline the low pair of frame t with the base layer of frame t+1, which are independent: throughput up to the
+  slower of the two.
+- (b) Per-frame static tables from the carried counts with interleaved rANS, like the 8-bit layer. This loses
+  within-frame adaptation; measure first (§72: cold vs warm 1–3% on gradients).
+- (c) Slices within a plane, each starting from the frame's tables. This changes the model; measure first.
+
+## 74. 10-bit decode speed: overlap, chunks and scene tables (measured, not built)
+
+PREFLIGHT C13: 10-bit files decode at 0.35–0.45× the speed of their top 8 bits (§73). The low pair of one 1080p plane is
+about 40 ms of serial work per frame. Three ideas were measured: overlap frames, chunk frames, and freeze the tables
+per scene ("a scene holds its low-bit statistics; update on a scene change"). Data: `results/lowpair_overlap.jsonl`,
+`results/lowpair_chunk.jsonl`, `results/lowpair_static_dec.jsonl`, `results/lowpair_fast_dec.jsonl`. Scripts:
+`scripts/lowpair_overlap.{sh,c}`, `scripts/lowpair_chunk.c`, `scripts/lowpair_static_dec.c`,
+`scripts/lowpair_fast_dec.c`.
+
+**Reasoning check.** The low bits themselves rarely repeat across frames: grain is about 2.0 bits per pair, close to
+noise. Where they do repeat (static areas), the skip-linked "low pair unchanged" flag already takes them (carmixed:
+0.001 bits per pair). What holds within a scene is their statistics. So chunking can buy speed, not size, except at
+scene cuts (below).
+
+**1. Overlap (no format change).** The base layer of frame t+1 and the low pair of frame t share no data. A 2-stage
+pipeline (base on its own thread, low pair in frame order) was measured against serial decode. Output was identical in
+every run.
+
+| file | serial fps (4 threads) | base / low ms per frame | pipelined fps | speedup (4 threads) | speedup (1 thread per stage) |
+|---|---|---|---|---|---|
+| neon 1080p 4:4:4 | 12.0 | 27.9 / 41.6 | 15.6 | 1.30 | 1.43 |
+| neon 1080p 4:2:0 | 13.8 | 26.9 / 38.6 | 20.3 | 1.47 | 1.80 |
+| nocturne 360p 4:4:4 | 86.5 | 4.5 / 5.5 | 111.0 | 1.28 | 1.35 |
+| nocturne 360p 4:2:0 | 113.1 | 3.9 / 4.2 | 185.4 | 1.64 | 1.65 |
+| crowdrun 4K 4:4:4 | 3.0 | 111.7 / 165.8 | 3.6 | 1.20 | 1.37 |
+| crowdrun 4K 4:2:0 | 3.2 | 117.5 / 164.9 | 4.5 | 1.40 | 1.58 |
+
+- The low stage is now the limit.
+- On 4:4:4, the 3 low-pair planes and the base threads also contend for the 4 cores.
+
+**2. Chunks: restart the low pair every N frames, base unchanged.** A restart ("low key") resets the low-pair tables and
+drops the previous-frame pair and the copy flags for one frame. The base layer stays inter-coded. Frames in different
+chunks then decode their low pairs independently, on different cores. Measured with the real coder (bits per pair; A0 =
+as built, restart only at frame 0):
+
+| clip | A0 | every 8 | every 4 | every 2 | every frame |
+|---|---|---|---|---|---|
+| neon | 1.2478 | +0.1% | +0.2% | +0.5% | +0.8% |
+| smithy | 1.9041 | +0.5% | +1.0% | +2.1% | +3.2% |
+| nocturne | 1.3256 | +0.3% | +0.7% | +1.3% | +1.8% |
+| cosmos | 1.7975 | +0.0% | +0.0% | +0.1% | +0.0% |
+| sparkselevator | 1.9435 | +0.0% | +0.1% | +0.1% | +0.0% |
+| carmixed | 0.0013 | +0.0001 | +0.0001 | +0.0003 | +0.0007 |
+
+- Chunks of 8 cost at most 0.5% of the low-pair bits, which is at most 0.25% of the file (the low pair is about half
+  of a 10-bit file).
+- **Scene cuts:** a cut clip was built from neon → smithy → carmixed → neon, 4 frames each.
+  - Adaptive, no restart (as built): 1.1434.
+  - **Restart at each cut: 1.1034 (−3.5%).**
+  - Tables and the previous pair from another scene cost more than starting cold. Restarting at cuts is a gain in any
+    design.
+- **Core budget** (1 thread per stage, per 1080p frame; base + low): neon 4:4:4 66 + 115 ms, neon 4:2:0 62 + 59 ms.
+  - With overlap and chunks spread over 4 cores: about 22 fps (4:4:4) and 33 fps (4:2:0). Today: 12.0 and 13.8.
+    Top 8 bits alone: 36 and 37 fps.
+  - More cores scale further, because chunks are independent.
+
+**3. Static tables per scene (two-pass, table sent).** Per chunk, tables are built from the chunk's own counts:
+- quantised to 12 bits;
+- fine table where it holds ≥ 64 samples, else the coarse table built from those samples;
+- sent with an upper-bound cost of 1 bit per context plus 36 bits per used context.
+
+| clip | one table per scene (10 frames) | one table per frame | lagged (earlier frames' counts, nothing sent) |
+|---|---|---|---|
+| neon | +0.4% | +1.5% | +3.3% |
+| smithy | +0.5% | +1.0% | +0.8% |
+| nocturne | +1.1% | +8.0% | +3.9% |
+| cosmos | +0.1% | +1.2% | +0.9% |
+| sparkselevator | +0.1% | +1.5% | +0.2% |
+
+- Cut clip:
+  - one table per scene, restarted at cuts: 1.1107 (+0.7% vs the adaptive coder restarted at cuts);
+  - one table across all scenes: 1.2610 (+10%).
+- The scene idea holds for compression: per-scene tables are close to adaptive, and a cut must update them.
+- The lagged variant loses because frame 0 has no previous pair, so frame 1's contexts start empty. Fixable, but not
+  needed (below).
+
+**4. Where the decode time goes (1080p plane, ns per sample, one thread).**
+- Adaptive (as built): 18.5–20.2.
+- Static tables, same contexts, total 4096, so `range >> 12` and no updates: 18.1–20.4. **No gain.**
+- Static tables with K row coders on a diagonal (independent chains): K=2 16.7, K=4 16.7, K=8 18.0 on neon; within 4%
+  on smithy and cosmos. **No useful gain.**
+- Adaptive with a leaner loop (same format, output identical): 14.2–17.9, a 7–12% gain.
+  - The loop precomputes the 10-bit up row, the top 8 bits × 4 and the tile's table base, peels off the borders, and
+    handles copied tiles as runs.
+- carmixed (almost no entropy) still takes 14–15 ns.
+- So the time is neither in the range coder's arithmetic nor in the table updates. It is the per-sample dependency
+  chain: neighbours → MED → context → table → symbol → next neighbour, plus the table entry written by the previous
+  sample in the same context. Freezing the tables removes only the second part, and the measurement shows it was not
+  the limit.
+
+**Decision (proposed build, P5d).**
+- **Format:** flags byte bit 1 = "low-pair restart". The low pair resets as on a keyframe; the base continues.
+- **Encoder:** restart every 8 frames (≤ 0.5% of low-pair bits) and at scene cuts (−3.5% on the cut clip).
+  - Cut choice by enumeration: code the low pair both ways and keep the smaller.
+  - To keep encode time, try it only when the base record grows past a fixed ratio over the previous frame.
+  - Measure the gate first.
+- **Decoder:** the base stage on its own thread, then low-pair chunks on a worker pool, in frame order at the output.
+  - This needs a push/pull API with a few frames of lookahead (CLI, server, WASM worker).
+  - Plus the leaner loop (7–12%, no format change).
+- **Not built:** static per-scene tables (no speed gain, +0.1–1.1%) and interleaved row coders (no gain).
+
+**§74 addendum: where the low-pair time goes (correction).** Point 4 above ("static tables: no gain") was an unfair test.
+That probe kept a generic context function with border branches inside the sample loop, and its cost hid the saving.
+The question was reopened because the numbers did not add up: about 19.5 ns per 2-bit symbol, against 10.6 ns per sample
+for the whole 8-bit layer.
+
+- **Machine check** (`results/lowpair_iso.jsonl`, `results/cpu_clock.txt`):
+  - effective clock 3.81 GHz on all 4 cores at once (dependent multiply chain);
+  - memcpy 92 GB/s in L2, 10–19 GB/s beyond.
+  - The adaptive decoder spends about 74 cycles per sample, and a 360p frame that stays in cache costs the same per
+    sample as 1080p. So it is compute, not memory.
+- **Isolated parts** (ns per sample, one 1080p plane):
+  - contexts alone 3.5;
+  - range decoding with one fixed table 5.9–6.8;
+  - with one adaptive table 7.2–8.3;
+  - full decoder 14.1–20.1 (carmixed lowest).
+- **Tried, rejected:**
+  - branch-free symbol bounds and renormalisation: 8.2 ns vs 5.9–6.8 (branch prediction was hiding latency);
+  - a context without the left neighbour's low pair, which would let a whole row's contexts be precomputed: +19% bits
+    on neon, +7% nocturne, +6% cosmos, +0.3% smithy.
+- **Speculative next context (same format, identical output)** (`results/lowpair_spec_dec.jsonl`):
+  - The left neighbour of sample x+1 is the top 8 bits × 4 plus one of 4 values. So the relative state of x+1 is
+    computed for all 4 while x decodes, packed 4 bits each, and selected by a shift once x is known.
+  - Result: 13.1–17.1 ns vs 14.9–20.0 (−13…−25%).
+- **Static tables + speculative contexts (fair test)** (`results/lowpair_static_spec.jsonl`):
+  - Same contexts (fine ≥ 64 samples, else coarse, resolved per fine context); per-frame two-pass tables with total
+    4096, so `range >> 12` exactly; no updates.
+  - Result: **8.9–10.9 ns vs 14.7–20.3 adaptive (1.65–1.95×)**.
+  - Bits before table cost: −1.0…+0.7% vs adaptive (neon 1.1448 vs 1.1367, smithy 1.8224 vs 1.8318, cosmos 1.8746 vs
+    1.8773, nocturne 1.3522 vs 1.3654).
+  - With one table per scene sent (point 3): +0.1–1.1%.
+  - The time saved is the table updates (two per sample), the fine/coarse total, the reciprocal lookup and the
+    generic context code.
+- **Projection, 4 cores** (overlap + chunks + static scene tables; base 66 / 62 ms of core time per 1080p frame):
+  - 4:4:4: about 30 fps (today 12.0; top 8 bits alone 36);
+  - 4:2:0: limited by the base layer at about 37 fps, the top-8 speed (today 13.8).
+- **The scene idea, revised:** one table per scene costs +0.1–1.1% and almost halves low-pair decode time. A cut must
+  update the table (one table across scenes: +10%).
+
+**Revised decision (proposed P5d):**
+- Restart bit (low pair only), every 8 frames and at cuts.
+- Decoder pipeline with chunk workers.
+- Speculative contexts.
+- Static tables per scene or chunk as the low-pair mode (two-pass encoder, table sent per chunk). The adaptive mode is
+  kept only if compact table coding cannot bring the scene-table cost under about 0.5%. Measure table coding first.
+
+## 75. Flashed low-pair kernels and SIMD placement (measured, not built)
+
+Question: can blocks whose low pair needs no per-sample decode be "flashed in", i.e. written as prediction XOR a zero
+residual, with one vector store instead of one symbol at a time? And where does SIMD fit? Data:
+`results/lowpair_kernels.jsonl`, `results/lowpair_kernel_dec.jsonl`. Scripts: `scripts/lowpair_kernels.c`,
+`scripts/lowpair_kernel_dec.c`.
+
+**Which predictions can be flashed.** Only predictions that need no decoded neighbour, so a whole block can be computed
+at once:
+- zero;
+- the previous frame's low pair;
+- a function of the top 8 bits. `hi >> 6` is an 8-bit source scaled to 10 bits by bit replication.
+
+A context's most likely symbol cannot be flashed: each sample's context needs the sample before it.
+
+**Census** (all 3 planes, 6 frames; 4K clips 3): fraction of samples in blocks whose whole low pair matches a kernel.
+
+| clip | 4×4 (zero / hi>>6 / previous / any) | 8×8 any | 16×16 any |
+|---|---|---|---|
+| carmixed | 1.000 / 0.202 / 1.000 / **1.000** | 1.000 | 1.000 |
+| neon | 0.129 / 0.066 / 0.201 / 0.216 | 0.185 | 0.142 |
+| nocturne | 0.001 / 0.000 / 0.158 / 0.133 | 0.082 | 0.054 |
+| cosmos | 0.002 / 0.002 / 0.003 / 0.006 | 0.001 | 0 |
+| smithy, sparkselevator, meridianshore, crowdrun | 0 | 0 | 0 |
+
+- "previous" counts frames ≥ 1 only; "any" counts all frames, which is why nocturne's "any" is below its "previous".
+- carmixed's low pair is all zero: an 8-bit source zero-padded to 10 bits.
+  - The coder as built spends 14 ns per sample decoding it.
+  - The existing copy flag needs the top 8 bits unchanged, and the camera moves.
+- Grain clips have no kernels at all.
+
+**Decode with kernel tiles.**
+- Setup:
+  - 8×8 tiles; kind 0 coded, 1 zero, 2 previous frame, 3 hi >> 6; static tables + speculative contexts (§74 addendum).
+  - Kernel tiles are filled before the sample loop. The loop skips them as runs: it rebuilds the up row and computes
+    the next sample's context directly.
+  - A plane with every tile a kernel skips activity and the loop.
+- Flag cost:
+  - kind conditioned on the left tile's kind;
+  - two-pass;
+  - plus 4 × 4 × 12 bits of table per frame.
+
+| clip | kernel tiles | ns per sample, without → with kernels | bits per pair, without → with |
+|---|---|---|---|
+| carmixed | 100% | 9.78 → **0.36** | 0.0011 → 0.0001 |
+| neon | 21% | 11.69 → 10.72 | 1.1448 → **1.1301** (adaptive as built: 1.1367) |
+| nocturne | 4% | 11.01 → 11.12 | 1.3522 → 1.3534 |
+| smithy | 0% | 11.4–11.5 → 11.3–12.1 (3 runs, noise) | 1.8224 → 1.8225 |
+| cosmos | 0.05% | 11.27 → 10.94 | 1.8746 → 1.8747 |
+
+- Kernels are free where absent, cut bits where present (neon −1.3%), and make degenerate 10-bit sources almost free
+  to decode (27×).
+- The previous-frame kernel replaces the copy flag: it does not need the top 8 bits unchanged.
+
+**SIMD placement.**
+- The per-sample decode chain stays scalar: one adaptive or static range step per coded sample.
+- Everything around it is data-parallel:
+  - the kernel fills (memset / memcpy / `hi >> 6`);
+  - the up-row rebuild over flashed runs;
+  - row preparation (`hi << 2`, table base per sample);
+  - activity (1.6 ns per sample today, scalar);
+  - the 4 speculative candidate contexts (4 lanes);
+  - the final 16-bit join.
+- Tables: static fine/coarse resolve into one 2048-entry LUT (16 KB, L1-resident) per scene or chunk, so a coded
+  sample makes one table load.
+- The low-pair coder has no hash tables. The base layer's SIMD (bit-plane transpose, SAD, streaming copies) is
+  unaffected.
+
+**P5d build list (revised).**
+- Low-pair restart bit (every 8 frames, at cuts).
+- Static tables per scene or chunk, one resolved LUT.
+- Speculative contexts.
+- Kernel tiles (8×8: zero / previous frame / hi >> 6), plus a plane mode when every tile is a kernel.
+- SIMD for the data-parallel parts.
+- Decoder pipeline with chunk workers.
+- Measure compact table coding first.
+
+## 76. Static low-pair tables: compact coding (P5d step 0, measured)
+
+The static tables of §74–75 must be sent: one resolved table per fine context (2048 per plane), per table period. §74
+assumed raw 12-bit tables (1 bit per context + 36 bits per sent table), a bound of +0.1–1.1%. Real, decodable table
+codes were measured. All choices are encoder enumeration (smallest data + table bits); there is no weighting. Data:
+`results/lowpair_tables.jsonl`. Script: `scripts/lowpair_tables.c`.
+
+**Schemes** (per plane and table period):
+- **S0, raw:** the §74 bound.
+- **S1, chosen precision:**
+  - Each fine context picks one of: unused (no samples), coarse fallback, or its own table at precision 2^b
+    (b = 3–12, raw 3b bits).
+  - Coarse tables pick b the same way, rebuilt from the contexts that fall back (3 rounds).
+  - Mode symbols cost their two-pass entropy + ½ log2 n per used mode.
+- **S2:** S1 with each table sent as Elias-gamma differences from a prior at the same precision:
+  - fine: its coarse table;
+  - coarse: one of 8 relative-state tables (8 × 36 bits).
+- **S3:** S2, plus:
+  - a fine context may use the previous table of the same restart chunk as prior (+1 bit), or reuse it as is;
+  - tables never reach across a restart (chunks stay independent).
+- **S4:** S3 with the differences costed as an adaptive entropy coder (two-pass entropy + ½ log2 n per used value).
+
+**Bits per pair, restart every 8 frames** (10 frames; 4K: 4), table period 8 / 2 / 1 frames; adaptive = the coder as
+built with the same restarts:
+
+| clip | adaptive | ideal (no table), period 8 | S0 | S2 | S3 | S4 | S3, best period |
+|---|---|---|---|---|---|---|---|
+| carmixed | 0.0014 | 0.0000 | 0.0017 | 0.0010 | 0.0010 | 0.0010 | 0.0010 (8) |
+| nocturne | 1.3300 | 1.3233 | 1.3549 | 1.3366 | 1.3366 | 1.3365 | +0.49% (8) |
+| neon | 1.2491 | 1.2514 | 1.2559 | 1.2537 | 1.2537 | 1.2536 | +0.36% (8 or 2) |
+| cosmos | 1.7979 | 1.7969 | 1.8022 | 1.7993 | 1.7993 | 1.7992 | +0.07% (8) |
+| smithy | 1.9129 | 1.9180 | 1.9235 | 1.9203 | 1.9203 | 1.9203 | **+0.04% (1)** |
+| sparkselevator | 1.9440 | 1.9414 | 1.9493 | 1.9443 | 1.9443 | 1.9442 | +0.01% (8) |
+| meridianshore | 1.8281 | 1.8275 | 1.8284 | 1.8279 | 1.8279 | 1.8279 | −0.01% (8) |
+| crowdrun | 1.9985 | 1.9974 | 1.9986 | 1.9978 | 1.9978 | 1.9978 | −0.04% (8) |
+
+- **Table cost:** bounded by the raw tables at +0.1–1.1%; with compact coding, the static coder is −0.04…+0.49% against
+  the adaptive coder (low-pair bits; about half that on the file).
+- **Table period:** depends on content, so the encoder picks it per chunk by enumeration.
+  - Per-frame tables help smithy (+0.39% → +0.04%).
+  - They hurt small frames (nocturne +1.49%).
+- **Scheme:** S4 gains ≤ 0.0002 bits over S3, so S3 is the format: Elias-gamma differences, coarse or previous-table
+  prior, a "reuse" mode.
+- **What is left is model loss, not table cost.** On neon and smithy, even the ideal static coder with period 8 is
+  above adaptive (1.2514 vs 1.2491; 1.9180 vs 1.9129). Within-chunk adaptation is worth 0.2–0.4% there.
+  - Kernel tiles (§75) recover more than that on neon (−1.3%).
+- **P5d against P5c as built** (restart every 8 + static tables, before kernels and cut restarts):
+  - neon +0.46%, smithy +0.50%, nocturne +0.82%, cosmos +0.10%, the others within ±0.04%;
+  - in exchange, low-pair decode about 1.8× faster per sample, plus chunk parallelism.
+  - Cuts: −3.5% (§74). Kernels: carmixed and neon (§75).
+
+**Table format chosen for P5d** (per plane, at each table change):
+- 8 relative-state tables, 12-bit.
+- Per coarse context: precision class (unused, or b = 3–12), then 3 Elias-gamma differences against its
+  relative-state table.
+- Per fine context: mode (unused / coarse / reuse previous / own at b with prior coarse or previous), then 3
+  Elias-gamma differences.
+- Modes and precision classes are adaptively coded.
+- A table holds until the next table change (encoder: period 1, 2 or 8 frames by enumeration) or the next restart.
+
+## 77. P5d: static low-pair tables, kernel tiles, bands and pipelined decode (built)
+
+10-bit files are now written as `.lgf` version 4. The base layer (the top 8 bits) is unchanged. The low pair is coded
+by a new module with static tables (§74, §76), speculative next contexts (§74) and kernel tiles (§75). Planes split
+into bands that decode in parallel, and the low pair of a frame decodes while the next frame's base decodes.
+Version 3 files still decode (read only, `src/lowpair.c`). 8-bit files stay version 2. Code: `src/lowpair4.c`,
+`include/lowpair4.h`, `src/lgf.c`, `include/lgf.h`, `tools/lgf.c`, `web/wasm/lgf_wasm.c`,
+`web/static/decoder_worker.js`.
+
+**Format** (full description in `include/lowpair4.h` and `include/lgf.h`):
+- Frame record: `u32 base length | base | u8 flags | one low-pair record per plane`.
+  - Flags bit 0 = restart: the low-pair tables and the previous frame are forgotten. The encoder restarts at
+    keyframes only.
+- Contexts as §72: fine context i = k·32 + p·8 + r (2048); coarse ((k >> 3)·4 + p)·8 + r (256).
+- **Static tables.** Every fine context has one table of 4 entries ≥ 1 summing to 4096. Range coder with
+  r = range >> 12; no table changes while a plane decodes.
+  - The decoder computes the 4 possible next contexts while the current symbol decodes, packed 4 bits each, and
+    picks one with `(R >> 4·sym) & 7` (§74 speculative contexts).
+- **Table record** (S3 of §76, as built), sent when the encoder changes tables:
+  - 8 relative-state tables, 3 raw 12-bit entries each.
+  - Per coarse context: class (adaptive, 11 symbols): the relative-state table, or precision b = 3–12 with 3
+    Elias-gamma differences from the relative-state table rescaled to 2^b.
+  - Per fine context: mode (adaptive, conditioned on the previous context's mode): coarse / keep / own.
+    - Own: precision class (10 symbols); a prior bit (coarse or the current table) when a current table exists;
+      3 Elias-gamma differences.
+  - A table at precision 2^b is used as its entries << (12 − b).
+  - Rescaling is integer: q = max(1, (c·T + n/2) / n); the first largest entry takes the remainder (all T/4 if
+    that leaves it < 1).
+- **Kernel tiles** (8×8, §75): kind 0 coded, 1 all zero, 2 previous frame (not after a restart), 3 = top 8 bits >> 6.
+  - Kinds are coded in raster order, adaptively, by the left tile's kind.
+  - Kernel tiles code no samples. A plane of kernel tiles only codes no samples at all.
+- **Bands:** a plane's rows in bands of B rows (a multiple of 16), each with its own range coder stream.
+  - A band's first row takes the row above as `top8·4 + 2` for its contexts, so bands are independent.
+  - The encoder's default is about 256K samples per band: B = round16(262144 / width). That is 144 rows at 1920
+    wide and 64 at 3840.
+- Plane record: `u8 mode | u32 bytes | payload`.
+  - Mode: raw (4 pairs per byte) or coded, plus flags for table and kernel map.
+  - Coded payload: B/16, the head (table record, then kernel map, in one stream), then each band's stream with its
+    length.
+
+**Encoder** (all choices by enumeration, integers only; §76 rule: no weighting):
+- Per plane and frame, two table candidates:
+  - keep the current tables;
+  - new tables fitted to this frame (a table record may still keep any context's table).
+- Each candidate costs its real coded table bytes plus this frame's data bits (Q16 log2 by repeated squaring,
+  `lg16`).
+- This replaces the 1 / 2 / 8-frame table periods of §76, which needed lookahead.
+- A third candidate, tables fitted to all counts since the restart, was built and measured:
+  - it won only on a few chroma planes, gaining ≤ 0.0009% (sparkselevator) and 0.0001% (meridianshore) of low-pair
+    bits;
+  - it cost up to 29% of the low-pair encode time (nocturne 33 → 22 ns per sample, smithy 21 → 15);
+  - it was removed.
+  - The hard tests also found that `lowpair4_copy` lost those counts (a leak; encoder only, unused by `lgf`). The
+    counts are gone with the candidate.
+- Kernel map: kept when its estimated bits are below the cost of the kernel tiles' samples under the 12-bit tables.
+  - Costing those samples at ideal entropy would make a deterministic context free, so the map was never chosen.
+- A plane whose coded record would not be smaller than raw is sent raw.
+- Output bytes are identical for any thread count and for gcc and clang (Checks).
+
+**Decoder:**
+- Base, then `lowpair4_begin` per plane.
+- Then (plane, band) jobs on worker threads. Each job decodes its band, joins its rows into the 16-bit picture and
+  copies them as the next frame's previous pairs.
+- Then `lowpair4_end`.
+- **Pipeline:** `lgf_codec_push` keeps two picture slots. Frame t's band jobs run while record t+1's base decodes, so
+  pictures come out one record late.
+  - A damaged record still returns the picture before it; the error comes with the next push. Decoding stops until
+    `lgf_codec_reset`.
+  - Used by the `lgf` CLI (decode, verify) and the browser worker (WASM, threaded and single-thread builds).
+
+**Changes from the plan of §74–76, from measurements during the build:**
+- **Bands instead of restart chunks** (`results/lowpair4_bands.jsonl`, `results/lowpair4_rt.jsonl`,
+  `scripts/lowpair4_rt.c`). The planned parallelism was temporal: a restart every 8 frames, chunks decoded
+  on separate cores.
+  - A restart every 8 frames costs 0.3–0.5% low-pair bits. Within a scene, a restart frame costs 1–6% more than the
+    same frame without it.
+  - Bands cost much less. Neon, low-pair bits vs P5c:
+
+    | bands | vs P5c |
+    |---|---|
+    | 1 band | −0.03% |
+    | 144 rows (default) | +0.01% |
+    | 64 rows | +0.06% |
+    | 16 rows | +0.37% |
+
+  - Nocturne (small frames) with 8 bands of 48 rows: +0.25% against one band. Hence a band size in samples, not
+    rows: nocturne gets 1 band.
+  - Restarts are kept only at keyframes, where seeking needs them.
+- **Cut restarts are not built** (`results/lowpair4_cut.jsonl`, `scripts/lowpair4_cut.c`). On a cut clip (neon →
+  smithy → carmixed → neon → smithy, 4 frames each):
+  - Restarting the static tables at each cut gains 0.06% per cut, 0.01% over the clip.
+  - The −3.5% of §74 was for adaptive tables. A static coder already refits its tables at a cut through the
+    per-frame candidates.
+  - A cut gate would have to use the low-pair bits per sample (ratio 1.54 at cuts, ≤ 1.10 elsewhere). The base
+    record size does not separate cuts.
+- **Integer encoder:** the first build used doubles for costs. The Q16 `lg16` keeps decisions identical across
+  compilers.
+
+**Measured** (`results/p5d_bench.jsonl`, `scripts/p5d_bench.py`):
+- The same 8 AOM CTC 10-bit clips as §73, 4:4:4 and 4:2:0, 10 frames (4K: 3).
+- P5c and P5d builds encode the same frames. Every file is verified identical to its source at 1 and 4 threads.
+- Decode fps from `lgf verify`, same machine, run back to back.
+
+| clip | format | file vs P5c | low pair, bits (P5c → P5d) | decode fps 1 thread | decode fps 4 threads |
+|---|---|---|---|---|---|
+| carmixed | 4:4:4 | −0.049% | 0.0013 → 0.0002 | 7.4 → 18.5 | 16.1 → **35.7** |
+| carmixed | 4:2:0 | +0.031% | 0.4575 → 0.4583 | 11.3 → 18.2 | 19.3 → **41.4** |
+| nocturne | 4:4:4 | +0.316% | 1.3255 → 1.3338 | 54.1 → 68.2 | 109.6 → **181.5** |
+| nocturne | 4:2:0 | +0.466% | 1.2410 → 1.2521 | 85.0 → 107.3 | 126.8 → **190.5** |
+| neon | 4:4:4 | +0.006% | 1.2478 → 1.2480 | 5.9 → 7.3 | 14.5 → **28.5** |
+| neon | 4:2:0 | +0.090% | 1.4813 → 1.4844 | 9.2 → 11.0 | 15.7 → **33.4** |
+| cosmos | 4:4:4 | +0.064% | 1.7975 → 1.8002 | 6.7 → 8.2 | 16.9 → **30.4** |
+| cosmos | 4:2:0 | +0.058% | 1.8868 → 1.8897 | 10.1 → 12.0 | 19.1 → **37.2** |
+| sparkselevator | 4:4:4 | +0.023% | 1.9435 → 1.9446 | 12.7 → 15.3 | 31.6 → **48.8** |
+| sparkselevator | 4:2:0 | +0.043% | 1.9630 → 1.9650 | 21.2 → 23.7 | 36.6 → **77.0** |
+| smithy | 4:4:4 | +0.022% | 1.9041 → 1.9049 | 5.9 → 7.4 | 14.9 → **25.5** |
+| smithy | 4:2:0 | +0.004% | 1.8956 → 1.8957 | 9.5 → 11.1 | 16.1 → **32.7** |
+| meridianshore | 4:4:4 | +0.025% | 1.8284 → 1.8294 | 1.3 → 1.6 | 3.2 → **5.7** |
+| meridianshore | 4:2:0 | +0.009% | 1.9356 → 1.9360 | 2.1 → 2.4 | 3.2 → **6.9** |
+| crowdrun | 4:4:4 | −0.009% | 1.9985 → 1.9979 | 1.3 → 1.5 | 3.3 → **5.5** |
+| crowdrun | 4:2:0 | −0.011% | 1.9977 → 1.9970 | 2.1 → 2.4 | 3.6 → **6.7** |
+
+- **Size:** total bytes +0.016% (4:4:4) and +0.028% (4:2:0) against P5c. The FFV1 and x264 ratios of §73 are
+  unchanged at three decimals.
+  - Worst clip: nocturne, +0.32% / +0.47%. It is the smallest frame (table bytes weigh most), and per-sample
+    adaptation helps it most (§72).
+  - Carmixed's low pair is all kernel tiles: −85% low-pair bits.
+- **Decode, 4 threads:** 1.5–2.2× P5c; 4K 1.65–2.2×.
+  - Neon 1080p 4:4:4: 28.5 fps; the top 8 bits alone decode at about 35 fps. §74 projected about 30.
+  - Neon 4:2:0: 33.4 fps against a projected 37.
+  - Variance: an earlier full run of the same builds gave per-cell fps up to 25% apart (short runs on a VM; 4K is
+    3 frames, so the one-record pipeline overlaps little). Every ratio range above holds in both runs within ±0.1×,
+    except 4K, which was 1.4–2.0× in the first run.
+- **Decode, 1 thread:** 1.12–1.26× (carmixed 1.6–2.5×).
+  - With one thread nothing overlaps, so the gain is the low-pair loop alone: 18–20 → 9.2–10.6 ns per sample
+    (carmixed 14.8 → 0.6).
+  - Neon 1 thread, per frame (gprof): base 66 ms, low-pair bands 54 ms, activity 8 ms.
+  - The base is now the larger part of the 10-bit decode.
+- **Encode:** −10…+10% of P5c's time (the top 8 bits take most of it).
+  - The low-pair encoder takes 7–15 ns per sample (nocturne 22: small frames, where table fitting dominates).
+  - Removing the third table candidate cut the whole encode by 3–13%. The bytes are identical except on
+    sparkselevator 4:4:4 (+58 bytes) and meridianshore (+18 bytes).
+
+**Checks.**
+- Unit tests (`tests/test_lowpair4.c`):
+  - sizes 1×1 to 640×480, band heights 16 / 32 / default, four content kinds, restart patterns;
+  - bands decoded in reverse order;
+  - refused records: band index out of range, cut records, a frame without the one before it;
+  - byte-flip fuzz, then recovery at a restart.
+- `tests/test_lgf.c`:
+  - 10-bit files are version 4;
+  - a version 3 file built from the P5c coder decodes exactly, and a version 3 codec refuses to encode;
+  - version 5 and an 8-bit version 4 are refused;
+  - `lgf_codec_push` at 1 and 4 threads: order, seek to a keyframe, a damaged record;
+  - a 512×1100 plane in 3 bands, identical at 1 and 4 threads.
+- Hard tests (PREFLIGHT C6), all clean on the final build:
+  - gcc ASan+UBSan and TSan on all unit tests.
+  - Damage fuzz of v4, v3 and v2 files through decode and push, at 1 and 4 threads, including the low-pair section
+    alone: 596 runs, 4340 damaged frames, 0 faults.
+  - TSan threaded decode, push, CLI decode / verify / encode.
+  - clang UBSan (trap) unit tests and fuzz subset.
+  - clang release build and ctest.
+  - gcc / clang and 1 / 4 thread output identity: same bytes and same decoded pictures.
+  - The first ASan run found the `lowpair4_copy` leak described under Encoder.
+- Browser:
+  - the WASM decoder (rebuilt from the final source) matches the native decode on v4 4:4:4, 4:2:0 and gray 10-bit,
+    8-bit, and a v3 file, through decode and push;
+  - the worker's push protocol keeps order at 1 and 4 threads (SHA of the narrowed pictures equals native);
+  - test-window end to end (4:2:0, 4:4:4, 8-bit) with 0 page errors.
+
+**Next:**
+- The 10-bit decode is now limited by the base layer (§74: about 12 ns per sample for the 8-bit layer).
+- Remaining low-pair work is the data-parallel part (activity, join, copies: about 8 ms per 1080p 4:4:4 frame) with
+  SIMD (§75).
+- A deeper pipeline, two records ahead, would help 4K at 4 threads and above.
+
+## 78. S1: base-layer decoder speed, output-identical (built)
+
+S1 speeds up the decoder of the 8-bit base layer (every `.lgf` file; for 10-bit files, the top 8 bits). Rules:
+- No format change and no change to any probability model.
+- Every change keeps the decoded pictures and the encoded bytes identical, checked by hash and byte comparison on
+  every test file (Checks).
+- Only implementation changes: threads, memory layout, SIMD, removing redundant work.
+
+Code: `src/logos_pack.c`, `include/logos_pack.h` (`lp_decode_planes`), `src/lgf.c`; WASM rebuilt. Scripts and data:
+`scripts/s1_dt.c`, `scripts/s1_bench.py`, `scripts/s1_phases.py`, `results/s1_bench.jsonl`, `results/s1_phases.jsonl`.
+
+**Method**
+- The test machine is a VM (4 vCPUs). Whole-run times vary by ±8% and single runs by up to 2×, so one run says
+  nothing about a 3% change.
+- Every comparison alternates the two builds (A B, then B A), five rounds. Each run decodes the file six times.
+- Time per frame = the sum over frames of each frame's fastest time (`DT_FMIN`). Interference only adds time, so
+  the per-frame minimum filters it. With it, round-to-round ratios mostly stay within about ±5%.
+- Reported: the median of the per-round ratios.
+- Instruction counts (callgrind) for changes below the timing noise.
+- Phase times: `s1_phases.py`, which adds timers to a copy of the source (never to the tree).
+
+**Where the time was** (before S1, 1080p 4:4:4, 30 frames)
+- Instructions (callgrind):
+  - mc3: entropy decode (`decode_group`) 36%, reconstruction 24%, raw low bits (`lsb_pass`) 16%, deinterleave
+    to planes 11.5%;
+  - csgo: entropy 52%, reconstruction 18%, low bits 15%.
+- At 4 threads the slices scaled about 3×, while the serial work around them took 0.7–6 ms per frame, mostly the
+  tile-store update (hash 15%, copy 70% of it).
+
+**Changes** (each measured against the build before it; output identical in every run)
+
+1. **Planar output from the slice jobs** (`lp_decode_planes`).
+   - Before: each slice copied its rows into an interleaved buffer; `lgf` then split it into planes on one thread
+     (first with SSSE3 shuffles: 0.74–0.95× at 4 threads).
+   - Now: each slice writes its rows straight to the planes (16 pixels per step, SSSE3 shuffles) and applies the
+     value map per plane.
+   - The pictures are the same: each map works on one channel, so mapping before or after the split gives the
+     same values.
+   - Used for YUV 4:4:4, gray and the two-context planar layouts; RGB still uses `lp_decode`.
+   - Measured: mc3 0.87×, bbb 0.82× at 4 threads; 0.87–0.88× at 1 thread; 0.96–0.99× on the others.
+
+2. **Tile-store update in three passes**: 0.76–0.92× at 4 threads (sc 0.76, neon8 0.87, csgo 0.91; bbb, few tiles,
+   1.00). No change at 1 thread.
+   - Hash: in parallel, one key per tile.
+   - Table: serial, in raster order as before. Inserted tiles take consecutive slots.
+   - Copy: in parallel, with streaming stores. Only the last `hcap` inserts are copied, since earlier ones in the
+     same frame would be overwritten.
+   - The encoder uses the same function, so encoded bytes are unchanged.
+
+3. **The store in huge pages** (Linux: 2 MiB-aligned, `madvise(MADV_HUGEPAGE)`).
+   - The 96 MiB store fills as a ring over the first frames: about 16 frames of csgo, about 60 of mc3. Until then,
+     every new 4 KiB page is a page fault.
+   - Copy pass, 1 thread, new codec vs a codec whose store is already mapped:
+
+     | clip | new codec | already mapped |
+     |---|---|---|
+     | mc3 | 1.40 ms | 0.17 ms |
+     | csgo | 2.37 ms | 0.54 ms |
+     | neon8 | 3.48 ms | 0.56 ms |
+
+   - So most of the store-update time in a short clip was page faults, not copying.
+   - With huge pages: mc3 0.47 ms, csgo 1.26–1.54 ms. On this VM the kernel granted only part of the store as
+     huge pages (memory too fragmented to compact).
+   - mc3 end to end at 1 thread: 0.85×.
+   - The advice is harmless where refused. Other systems use `malloc`.
+
+4. **Reconstruction** (`recon_row`).
+   - Residual rows are un-zigzagged, colour-transformed and interleaved 16 pixels at a time (SSSE3).
+   - Branches per tile operation (add, xor, left, median) are hoisted out of the pixel loop.
+   - Measured: 0.83–0.97× at 1 thread, 0.87–0.96× at 4.
+
+5. **Raw low bits** (`lsb_pass`).
+   - When the group's bits are known to lie in the buffer, each read is one 8-byte load at the bit position, with
+     no refill branches. The same bits are read in the same order.
+   - Near the end of a slice's stream, the exact bit count of the group is summed first; the old reader is used
+     only if the group would read past the end.
+   - Effect: −6% (mc3) and −11% (csgo) instructions; time changes are within the noise.
+   - The old reader's branches were well predicted. About 15 instructions per symbol remain.
+
+6. **Value map** (`vmap_apply`): the channel mask is hoisted out of the pixel loop; −33% of its instructions.
+
+7. **The symbol table stays hot between frames** (`norm_ctx`).
+   - The symbol table `slut` has one 4 KiB row of 4096 slots per context: 712 KiB in all, read by every slice
+     thread.
+   - It used to be rewritten in full on the frame's own thread at every frame start. Each store invalidates that line
+     in the other cores' caches, even when it writes the same value, so every slice thread fetched the table again.
+   - Now only the slots whose symbol changes are written: between each old and new boundary of the cumulative table.
+   - A shadow copy (`scum`, 6 KiB) records which table the row holds. It starts all zero (nothing written), so the
+     first update writes the whole row.
+   - About 1.1–1.5 KiB of each 4 KiB row is written per update (csgo 1096 B, bbb 1325, mc3 1479).
+   - The rows equal a full rebuild in every update on every test file (checked in a debug build).
+   - Measured: 0.96–1.00× at 4 threads, 0.91–0.99× at 1 thread.
+
+**Tried and rejected**
+- **Full groups through a copy of the entropy loop with the tile count fixed at 4, unrolled** (`#pragma GCC unroll`).
+  - Measured 0.97–0.99× at `-O2`, and about neutral at `-O3` (0.98–1.00×, the release flags).
+  - It added 19 KiB (+15%) to the browser module: emcc also unrolls the generic loop. Removed.
+  - The rest of S1 adds 9.5 KiB to the module (120.6 → 130.0 KiB).
+- **Symbol from the cumulative table instead of `slut`** (SSE2: two 8-lane compares of `sl + 1` against
+  `cum[1..16]`, pack, movemask, ctz; `cum` strictly increases, so the lanes below `sl` are a prefix).
+  - The data per symbol drops from a 4 KiB row to 34 B. Simulated L1 read misses in the entropy decode fell 99%:
+    csgo 20.7 M → 0.23 M, mc3 2.37 M → 0.04 M (cachegrind, D1 48 KiB, L2 2 MiB).
+  - But it was 1.07–1.16× slower at 1 thread on 5 of 6 clips (mc3 0.99×), and 1.02–1.12× at 4 threads (mc3 0.94×).
+  - The `slut` reads hit in L2, and the 4 interleaved tile chains hide that latency. The compare sequence put more
+    latency on the chain than the L2 hit it replaced.
+  - So the table is kept, and kept warm instead (change 7).
+- Left neighbour as the symbol just decoded (a combined table `hq2[s][a] = hq_tab[msym(s) + a]`, so the
+  magnitude store and reload are off the dependency chain): 1.01–1.05× slower. The extra select cost more than the
+  store-forward it removed.
+
+**Result** (`results/s1_bench.jsonl`; before = the P5d tree, after = S1)
+
+| clip | 1 thread: ms/frame | ratio | 4 threads: ms/frame | ratio | 4 threads: fps |
+|---|---|---|---|---|---|
+| mc3 1080p screen | 11.5 → 9.3 | 0.79× | 6.5 → 4.2 | **0.61×** | 155 → 240 |
+| bbb 1080p cg | 7.3 → 5.9 | 0.77× | 4.1 → 2.7 | **0.70×** | 243 → 366 |
+| sc 720p game | 20.6 → 18.6 | 0.90× | 8.6 → 6.9 | **0.80×** | 116 → 145 |
+| ducks 720p camera | 23.8 → 20.0 | 0.84× | 10.7 → 7.8 | **0.72×** | 93 → 128 |
+| csgo 1080p game | 54.4 → 47.7 | 0.90× | 22.4 → 16.7 | **0.76×** | 45 → 60 |
+| neon8 1080p (10-bit source, top 8 bits) | 56.6 → 44.5 | 0.79× | 22.5 → 15.7 | **0.70×** | 44 → 64 |
+| neon 1080p 10-bit 4:4:4 (whole file, 4 frames) | 134.1 → 122.7 | 0.92× | 48.6 → 42.1 | **0.87×** | 21 → 24 |
+
+- Ratio: median over 5 alternating rounds (ranges in the data file). ms/frame: the best of the rounds.
+- 4:4:4 sources, 30 frames (neon8: 10). The pictures hash the same before and after in every run.
+- The 10-bit file gains less: its low pair (`src/lowpair4.c`) is not part of S1.
+- Phases at 4 threads after S1 (`results/s1_phases.jsonl`):
+  - frame setup 0.2–0.6 ms;
+  - slices busy 76–90%;
+  - store update 0.4–1.9 ms with a new codec, 0.3–1.0 ms once the store is mapped.
+
+**What remains**
+- The entropy decode is latency-bound, not instruction-bound. In csgo, about 12 cycles per symbol come from the
+  chain: symbol → magnitude → neighbour context → table row → next symbol. Each of the 4 interleaved tiles is
+  its own chain.
+  - Shortening the chain means a different context, which is a model change and outside S1.
+- At 4 threads the slice jobs keep the threads 76–90% busy. Each frame has 9 slices, and 9 slices on 4 threads
+  cannot balance.
+  - Each job also runs about 1.5× slower when four run at once than alone, so the vCPUs share host cores or memory
+    bandwidth. No scheduling change on this machine recovers that.
+- **Next step (S2, not built): frames in flight with the tile store.**
+  - The model already allows it: counts join the model `LP_DELAY` frames late.
+  - The batch decoder already runs several frames' entropy at once, but only when no store, map or panel is in use.
+  - With the store, frame t+1's entropy decode could run during frame t's last slices and store update. Frame
+    t+1's reconstruction would wait for the store.
+  - Ceiling on this machine: the idle 10–24% of the slice phase plus the serial store update.
+
+**Checks** (hard tests, `hard8`)
+- ASan+UBSan, TSan and clang UBSan on the unit tests (`test_lgf`, `test_pack`, `test_lowpair4`): clean.
+- ASan+UBSan damage fuzz of v4, v3 and 8-bit layout files through decode and push at 1 and 4 threads: 596 runs, 0
+  faults. Clang UBSan fuzz subset and TSan (threaded damaged decode and push, CLI decode / verify / encode): clean.
+- ASan CLI per 10-bit route at 1 and 3 threads: 12 ok. Clang release build: ctest 3 of 3.
+- gcc / clang and 1 / 4 threads: identical output.
+- Against the source before S1: decoded pictures hash the same for the 6 clips, the 8-bit layout files and the v4 /
+  v3 10-bit files at 1 and 4 threads (46 of 46).
+  - Encoded bytes are identical for sc, mc3, csgo and two 10-bit sources at 1 and 4 threads.
+  - ducks converted to gray, 4:2:0, 4:2:2 and RGB: identical bytes and decodes.
+- Baseline x86-64 build (no SSSE3, scalar fallbacks): unit tests under ASan+UBSan pass; decodes hash the same as
+  before S1.
+- WASM build (no x86 intrinsics, so the scalar paths): identical to the native decode on 5 10-bit routes and 2 8-bit
+  files.
+- `slut` after every change-only rewrite equals a full rebuild (debug build, all test files).
+
+## 79. Keeping the symbol table hot: three probes (measured, none built)
+
+The question (after S1): the decoder's symbol table `slut` (174 contexts × 4096 slots, 712 KiB, one byte per slot)
+is read once per symbol at a uniformly random slot of the context's row. Can it be made hotter, without any format
+or model change? Three probes, each on a patched copy of the S1 tree, timed against S1 with the S1 harness
+(alternating rounds, sum of per-frame minima, 5 rounds × 6 reps; `docs/bench/scripts/s1_lut_probes.py`, results
+`s1_lut_probes.jsonl`). Every variant decoded identical pictures.
+
+| probe | what | 1 thread | 4 threads |
+|---|---|---|---|
+| hugectx | decoder context (797 KiB, holds `slut`) 2 MiB-aligned + `MADV_HUGEPAGE`; huge page confirmed in `smaps` | 0.94–1.00× | 0.97–1.01× |
+| pin | pool worker *i* pinned to CPU *i*+1 (also tried with the caller on CPU 0: 0.99–1.00×) | 0.98–1.01× | 0.94–1.03× |
+| hotlut | two-level lookup: 64 one-byte blocks per context (11 KiB, L1-resident); a single-symbol block answers directly, a mixed block falls back to `slut` | 1.03–1.18× | 1.02–1.16× |
+
+(median ratio after / before per clip, mc3, bbb, csgo, neon8; VM noise is about ±8%, so hugectx and pin are neutral.)
+
+- **TLB:** neutral. 174 4 KiB pages fit the second-level TLB; one huge page removes misses that were not occurring.
+- **Core migration:** neutral. On an otherwise idle machine the scheduler already keeps the pool threads in place,
+  so each core's L2 keeps its copy of `slut` (712 KiB of a 2 MiB L2).
+- **L1 first level:** slower. 6.9–11.0% of symbols land in a mixed block (mc3 6.9%, bbb 7.6%, neon8 7.4%, csgo
+  11.0%). Those branches are data-random; their mispredicts cost more than the L2 latency the other 89–93% save.
+- Together with §78 (cum-compare: 99% fewer simulated L1 misses, slower), this closes the question: the `slut` L2
+  reads are not what limits the entropy loop. The four lockstep tile chains hide them. A faster loop needs fewer
+  instructions or mispredicts per symbol, not a hotter table.
+- The table *is* kept hot across frames already: S1's change-only rewrite stores only the slots whose symbol moved,
+  so the slice threads' cached lines stay valid between frames.
+- Nothing changes in the source. S2 (frames in flight with the tile store) remains the next speed step: the
+  measured idle time is in the slice phase (76–90% busy at 4 threads, 9 slices on 4 threads).
+
+**Addendum: can the lookup be prefetched? Perfect-prefetch ceiling (measured)**
+- For one tile, the next lookup's address cannot be known early: its slot comes from the rANS state, which needs the
+  current symbol's `cum` entry, and its context depends on the symbol just decoded (neighbour magnitudes). Across the
+  4 lockstep tiles each tile's next address is already known about 3 symbol-times before use, so the core issues the
+  load as early as a software prefetch could.
+- Ceiling probe (`scripts/s1_oracle_probe.py`, results `s1_oracle.jsonl`): the first decode records every symbol of
+  the group decoder per slice; later decodes replay them from a sequential log (cursor in a register, a separate copy
+  of the loop) instead of reading `slut`. The symbol is then known with no load on the state's chain: the most any
+  prefetch could give. Replayed decodes hash the same as the recorded one (4 clips × 1 / 4 threads); with the oracle
+  off, the patched build times the same as S1 (0.99×, 1.05×).
+- Oracle / S1, 7 rounds (another host: Xeon 2.8 GHz, 4 vCPU, noisier than the §78 host): 1 thread 0.89–0.95×
+  (mc3 0.94, bbb 0.91, csgo 0.89, neon8 0.95), 4 threads 0.87–0.98× (mc3 0.96, bbb 0.95, csgo 0.98, neon8 0.87).
+- So a free, always-right symbol saves about 5–11%. A real prefetch would have to guess the symbol and add
+  instructions; the L1 first-level table above already gets 89–93% of symbols on the fast path and is slower. Not built.
+- About 90% of the per-symbol time is the rest: context from neighbours, state arithmetic, renormalisation reads and
+  the count update. Faster decoding there means less work per symbol, not earlier loads.
+
+## 80. Symbol speed: where the per-symbol time goes (measured)
+
+The question: the MSB group decoder (`decode_group`) is the largest part of the frame. What does each symbol cost,
+and which part can be made cheaper without a format or model change? Host: Xeon 2.8 GHz, 4 vCPU (as the §79
+addendum; noisier than the §78 host). Scripts `s1_symbol_ablation.py` (built on `s1_oracle_probe.py`), results
+`s1_symbol_cost.jsonl`.
+
+**Breakdown by removal.** Replayed symbols do not depend on the model, so the replay build can drop parts of the
+per-symbol work and still decode the same pictures (checked at every level). Each level is a separate compiled copy
+of the loop. Share of the whole frame at 1 thread (5 rounds; marginal costs, so approximate):
+
+| part | mc3 | bbb | csgo | neon8 |
+|---|---|---|---|---|
+| `slut` read | 14% | 10% | 11% | 7% |
+| rANS state update + 16-bit refill | 13% | 17% | 25% | 20% |
+| count update + context from neighbours | 5% | 9% | 15% | 11% |
+| loop skeleton (zero flags, magnitudes, output stores) | 14% | 4% | 8% | 10% |
+| **group decoder total** | **46%** | **40%** | **58%** | **48%** |
+| rest of the frame (low bits, reconstruction, headers, store) | 54% | 60% | 42% | 52% |
+
+**Instruction count** (callgrind, csgo, one pass, 200 M symbols): the group decoder runs 13.1 G instructions, about
+**66 per symbol**. By line: refill 13.8, context from neighbours 11.2, state update 7.7, `slut` read with its
+address 5.7, `cum` row address 5.3, count update 4.6, slot mask 2.1; the rest is loop and index bookkeeping. The
+4-tile state array lives on the stack (runtime tile index).
+- At about 58% of csgo's 1.42 s, that is 4.5–5.7 instructions per cycle (2.8 GHz nominal): near the core's retire
+  width. The loop is throughput-bound, not latency-bound. This is why every latency change (§79: huge page, pinning,
+  L1 first-level table, perfect prefetch) gave little or nothing: only fewer instructions per symbol can help.
+
+**Instruction-level rewrites tried** (identical output; none built):
+- `freq | cum << 16` in one 32-bit entry (one load, no subtract): 12.90 G instructions (−1.7%); time 0.93–1.12×.
+- That plus one 64-byte context stride for `fcum`, `cnt` and `slut` (one scaled index instead of ×34, ×64, ×4096):
+  12.53 G (−4.5%, about 3 per symbol); time 0.98–1.03× over 7 rounds. Below the noise; not built.
+- Refill as an explicit select: gcc compiles the mask form back to the same `cmov`s as now, and the ternary form to
+  a branch (0.95–1.04×). The current refill is already branch-free.
+
+**What follows.** A measurable gain needs roughly 20% or more fewer instructions per symbol. The lead without a
+format change: decode the lockstep tiles' states as SIMD lanes. The format already decodes 4 tiles (8 states in the
+plane-0/2 pass) in lockstep from one byte stream with refills read in tile order, the layout fast SIMD rANS decoders
+use (interleaved N-way rANS with lane-order refill compaction). The tables are fixed for the frame, so gathers are
+safe. Open: zero-block lanes (masking) and per-lane contexts (gathers). Not started.
+
+## 81. SIMD tile lanes for the symbol decoder (probe, measured, not built)
+
+The question (§80's lead): the group decoder runs about 66 instructions per symbol at near the core's retire width.
+Decoding the lockstep tiles as vector lanes should cut instructions without a format change. Does it cut time?
+
+**Probe** (`docs/bench/scripts/s1_simd_probe.py` patches a copy of the tree; `LP_SIMD` picks the mode at run time,
+so the A/B compares one binary):
+- Plane-1 magnitudes as 4 lanes (one per tile); plane-0/2 magnitudes as 8 lanes in refill order (tile 0 plane 0,
+  tile 0 plane 2, tile 1 plane 0, ...).
+- Per step and lane: the context from a transposed copy of the tiles' magnitudes (the 3 neighbours of all lanes are 3
+  word loads), `hq_tab`, `slut` and a packed `freq | cum << 16` entry by AVX2 gather, the state update by one vector
+  multiply, the 16-bit refill for the lanes that need it in lane order (`pshufb` table indexed by the lane mask,
+  pointer += 2 × popcount). Zero-block lanes are masked; counts stay scalar. Unchecked path only.
+- Variant B: the same with each gather replaced by scalar loads into a vector.
+- Output: identical in every mode, on mc3, bbb, csgo and neon8 at 1 and 4 threads (and through every A/B run).
+
+**Results** (`s1_simd.jsonl`; charts `tests/bench/charts/s1_simd_time.png`, `s1_simd_instr.png`; median of 5
+alternating rounds; time / scalar, so above 1 is slower; Xeon 2.8 GHz host):
+
+| variant | 1 thread | 4 threads | csgo instructions / scalar |
+|---|---|---|---|
+| plane-1 pass, 4 lanes | 1.04–1.18× | 1.05–1.10× | 0.92 |
+| plane-0/2 pass, 8 lanes | 1.05–1.15× | 1.00–1.11× | 0.83 |
+| both passes, gathers | 1.18–1.31× | 1.11–1.21× | 0.74 (group decoder 0.60) |
+| both passes, scalar loads (B) | 1.13–1.18× | 1.03–1.12× | 0.80 |
+
+The scalar mode of the probe binary times the same as the current build (1.00×, 1.01×).
+
+**Why it loses.** Within a tile, each symbol's context needs the previous symbol's magnitude, so each tile is one
+serial chain.
+- Scalar: the 4 tiles' chains are independent and the core overlaps them freely.
+- Vector: the tiles advance together, so a step is one long chain: magnitude-word load → `hq` gather → `slut` gather
+  → `fcum` gather → multiply → refill mask, `movemask`, table `pshufb`, blend → store that the next step reloads.
+- That trades instructions, which were not the limit, for chain latency, which was. Gathers make the chain longer
+  still (B, without them, recovers about a third of the loss but stays slower).
+- Fast SIMD rANS decoders win with 16–32 independent states and fixed contexts. This format has 4 states (8 in the
+  plane-0/2 pass), each with a context from its own previous symbols: too few independent chains for lanes to pay.
+
+**Consequence.** The per-symbol limit is the number of independent chains in flight, not instructions or table
+latency (§79, §80). No format change leaves more chains than the lockstep tiles. What remains without one: two
+independent streams per thread, i.e. two slices' groups interleaved in one loop (8 scalar chains), for the
+1-thread case and for threads that hold several slices. Not built.

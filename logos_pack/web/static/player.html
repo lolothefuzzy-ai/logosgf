@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LOGOS player</title><link rel="stylesheet" href="/static/app.css">
+<style>
+.stage{background:#000;border-radius:10px;overflow:hidden;position:relative;display:flex;justify-content:center}
+canvas{max-width:100%;height:auto;display:block;image-rendering:auto}
+.ctl{display:flex;align-items:center;gap:10px;margin-top:10px}
+.seek{flex:1;height:22px;position:relative;cursor:pointer}
+.seek .trk{position:absolute;top:9px;left:0;right:0;height:4px;border-radius:2px;background:var(--grid)}
+.seek .buf{position:absolute;top:9px;left:0;height:4px;border-radius:2px;background:var(--axis)}
+.seek .pos{position:absolute;top:9px;left:0;height:4px;border-radius:2px;background:var(--s1)}
+.seek .key{position:absolute;top:6px;width:2px;height:10px;background:var(--ink2);opacity:.45}
+.seek .head{position:absolute;top:4px;width:14px;height:14px;border-radius:50%;background:var(--s1);border:2px solid var(--surf);margin-left:-7px}
+.time{font-variant-numeric:tabular-nums;color:var(--ink2);min-width:120px;text-align:right}
+#stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:12px}
+.open{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+</style></head><body><main>
+<header class="top"><h1>LOGOS player</h1><nav><a href="/">Test a video</a><a class="on" href="/player">Player</a></nav></header>
+<p class="sub" id="sub">Plays .lgf files while they download: frames are decoded in your browser (WebAssembly) and seeking jumps to the nearest keyframe.</p>
+<div class="card"><div class="open"><button id="openf">Open an .lgf file…</button><input type="file" id="file" accept=".lgf" class="hide"><span class="muted">or drop one on this page</span>
+<select id="jobs" class="hide"><option value="">…or pick an encoded video</option></select></div></div>
+<div class="card hide" id="pl"><h2 id="title"></h2>
+<div class="stage"><canvas id="cv"></canvas></div>
+<div class="ctl"><button id="pp" title="Play / pause (space)">Play</button><div class="seek" id="seek"><div class="trk"></div><div class="buf" id="buf"></div><div class="pos" id="pos"></div><div id="keys"></div><div class="head" id="head"></div></div><span class="time" id="time">0:00 / 0:00</span></div>
+<div id="stats"></div><p class="note" id="msg"></p></div>
+</main>
+<script type="module">
+import { ByteSource, openLgf, FrameReader } from '/static/lgf.js';
+const $ = id => document.getElementById(id);
+const fmtT = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const AHEAD = 8;            // decoded + in-flight frames kept ahead of the display
+const Q0 = new URLSearchParams(location.search);
+let P = null;               // the open player
+// Frame drawing. WebGL: the decoder's picture is uploaded as is (rgb24 as one RGB texture; YUV as Y, U, V luminance
+// textures) and drawn 1:1. YUV is converted to RGB in the shader, for display only: the file's matrix and range
+// (unknown: BT.709 from 720 lines, else BT.601; limited range, full for gray as ffmpeg), chroma interpolated bilinearly in high precision at
+// the file's chroma siting (unknown: left, as H.264 / HEVC). No HDR tone mapping or gamut conversion. Fallback (no
+// WebGL, or ?draw=2d): RGBA from the decoder (nearest chroma) and putImageData.
+function colourParams(hdr) {
+  let m = hdr.matrix; const autoM = [0, 2, 3, 8].includes(m) || m > 10;
+  if (autoM) m = hdr.height >= 720 ? 1 : 6;
+  const K = { 1: [0.2126, 0.0722], 4: [0.30, 0.11], 5: [0.299, 0.114], 6: [0.299, 0.114], 7: [0.212, 0.087], 9: [0.2627, 0.0593], 10: [0.2627, 0.0593] }[m] || [0.299, 0.114];
+  const [kr, kb] = K, kg = 1 - kr - kb, full = hdr.range === 1 || (hdr.range === 2 && hdr.layout === 3);   // unknown-range gray: full, as ffmpeg
+  const site = { 0: ['l', 'c'], 1: ['l', 'c'], 2: ['c', 'c'], 3: ['l', 't'], 4: ['c', 't'], 5: ['l', 'b'], 6: ['c', 'b'] }[hdr.chromaLoc] || ['l', 'c'];
+  const off = (k, s) => s === 1 ? 0 : k === 'c' ? 0 : k === 'b' ? -0.5 + 0.5 / s : 0.5 - 0.5 / s;   // u = X / s + off
+  const sx = 1 << hdr.csx, sy = 1 << hdr.csy;
+  return { kr, kb, full, matrix: m, autoMatrix: autoM, autoRange: hdr.range === 2, site, sx, sy,
+    yo: full ? 0 : 16 / 255, ys: full ? 1 : 255 / 219, cs: full ? 1 : 255 / 224,
+    rv: 2 * (1 - kr), gu: -2 * kb * (1 - kb) / kg, gv: -2 * kr * (1 - kr) / kg, bu: 2 * (1 - kb), ox: off(site[0], sx), oy: off(site[1], sy) };
+}
+const MATRIX_NAME = { 1: 'BT.709', 4: 'FCC', 5: 'BT.601', 6: 'BT.601', 7: 'SMPTE 240M', 9: 'BT.2020', 10: 'BT.2020 (CL as NCL)' };
+function makeRenderer(cv, hdr) {
+  const w = hdr.width, h = hdr.height, yuv = hdr.layout !== 0, gray = hdr.layout === 3;
+  const cw = Math.ceil(w / (1 << hdr.csx)), ch = Math.ceil(h / (1 << hdr.csy)), C = colourParams(hdr);
+  const gl = Q0.get('draw') !== '2d' && cv.getContext('webgl', { alpha: false, antialias: false, depth: false, preserveDrawingBuffer: true });
+  if (gl && w <= gl.getParameter(gl.MAX_TEXTURE_SIZE) && h <= gl.getParameter(gl.MAX_TEXTURE_SIZE)) {
+    const hp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT).precision > 0 ? 'highp' : 'mediump';
+    const sh = (t, src) => { const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o; };
+    const FS = yuv ? `precision ${hp} float;
+uniform sampler2D ty, tu, tv; uniform vec2 ls, csz, sub, off; uniform float yo, ys, cs, rv, gu, gv, bu, gray;
+float cfetch(sampler2D t, vec2 c) { // bilinear in chroma texel units (centre of texel j at j + 0.5), edges clamped
+  vec2 p = c - 0.5, i = floor(p), f = p - i;
+  vec2 a = clamp(i + 0.5, vec2(0.5), csz - 0.5), b = clamp(i + 1.5, vec2(0.5), csz - 0.5);
+  float s00 = texture2D(t, vec2(a.x, a.y) / csz).r, s10 = texture2D(t, vec2(b.x, a.y) / csz).r;
+  float s01 = texture2D(t, vec2(a.x, b.y) / csz).r, s11 = texture2D(t, vec2(b.x, b.y) / csz).r;
+  return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+void main() {
+  vec2 X = vec2(gl_FragCoord.x, ls.y - gl_FragCoord.y);          // luma pixel centre, rows from the top
+  float y = (texture2D(ty, X / ls).r - yo) * ys;
+  float u = 0.0, v = 0.0;
+  if (gray < 0.5) { vec2 c = X / sub + off; u = (cfetch(tu, c) - 128.0 / 255.0) * cs; v = (cfetch(tv, c) - 128.0 / 255.0) * cs; }
+  gl_FragColor = vec4(clamp(vec3(y + rv * v, y + gu * u + gv * v, y + bu * u), 0.0, 1.0), 1.0);
+}` : `precision ${hp} float; uniform sampler2D ty; uniform vec2 ls;
+void main() { gl_FragColor = vec4(texture2D(ty, vec2(gl_FragCoord.x, ls.y - gl_FragCoord.y) / ls).rgb, 1.0); }`;
+    const pr = gl.createProgram();
+    gl.attachShader(pr, sh(gl.VERTEX_SHADER, 'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}'));
+    gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(pr); gl.useProgram(pr);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const a = gl.getAttribLocation(pr, 'p'); gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    const U = n => gl.getUniformLocation(pr, n);
+    const tex = (unit, fmt, tw, th, name) => {
+      gl.activeTexture(gl.TEXTURE0 + unit); const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+      for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+      gl.texImage2D(gl.TEXTURE_2D, 0, fmt, tw, th, 0, fmt, gl.UNSIGNED_BYTE, null); gl.uniform1i(U(name), unit);
+      return { t, unit, fmt, tw, th };
+    };
+    const T = yuv ? [tex(0, gl.LUMINANCE, w, h, 'ty')].concat(gray ? [] : [tex(1, gl.LUMINANCE, cw, ch, 'tu'), tex(2, gl.LUMINANCE, cw, ch, 'tv')]) : [tex(0, gl.RGB, w, h, 'ty')];
+    gl.uniform2f(U('ls'), w, h);
+    if (yuv) {
+      gl.uniform2f(U('csz'), cw, ch); gl.uniform2f(U('sub'), C.sx, C.sy); gl.uniform2f(U('off'), C.ox, C.oy);
+      for (const k of ['yo', 'ys', 'cs', 'rv', 'gu', 'gv', 'bu']) gl.uniform1f(U(k), C[k]);
+      gl.uniform1f(U('gray'), gray ? 1 : 0);
+    }
+    gl.viewport(0, 0, w, h);
+    const sizes = yuv ? [w * h, cw * ch, cw * ch] : [w * h * 3];
+    return { rgba: false, kind: `WebGL ${hp}`, colour: C, draw(buf) {
+      const b = new Uint8Array(buf); let o = 0;
+      T.forEach((x, i) => { gl.activeTexture(gl.TEXTURE0 + x.unit); gl.bindTexture(gl.TEXTURE_2D, x.t);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, x.tw, x.th, x.fmt, gl.UNSIGNED_BYTE, b.subarray(o, o + sizes[i])); o += sizes[i]; });
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    } };
+  }
+  const ctx = cv.getContext('2d');
+  return { rgba: true, kind: '2D canvas', colour: C, draw(buf) { ctx.putImageData(new ImageData(new Uint8ClampedArray(buf), w, h), 0, 0); } };
+}
+function formatNote(hdr, C) {
+  const parts = [`${hdr.pixFmt} (${hdr.layoutName}${hdr.depth > 8 ? ', 10 bits decoded, shown rounded to 8' : ''})`];
+  if (hdr.layout !== 0) parts.push(`${hdr.layout === 3 ? '' : (MATRIX_NAME[C.matrix] || 'BT.601') + (C.autoMatrix ? ' (assumed)' : '') + ', '}${C.full ? 'full' : 'limited'} range${C.autoRange ? ' (assumed)' : ''}`);
+  const warn = [];
+  if (!hdr.lossless) warn.push(hdr.flags & 2 ? 'samples truncated to 8 bits' : 'converted from another pixel format');
+  if (hdr.transfer === 16 || hdr.transfer === 18) warn.push('HDR (' + (hdr.transfer === 16 ? 'PQ' : 'HLG') + ') shown without tone mapping');
+  else if (hdr.primaries === 9) warn.push('BT.2020 primaries shown without gamut conversion');
+  return { text: parts.join(' · '), warn: warn.join('; ') };
+}
+async function open(src, name) {
+  if (P) P.stop();
+  $('msg').textContent = ''; $('pl').classList.remove('hide'); $('title').textContent = name || 'video';
+  let file;
+  try { file = await openLgf(src); } catch (e) { $('msg').innerHTML = `<span class="err">${e.message}</span>`; return; }
+  const h = file.hdr, total = h.frames || (file.keys.length ? 0 : 0);
+  // a fresh canvas each time: a canvas keeps the context type (WebGL / 2D) it was first given
+  const old = $('cv'), cv = old.cloneNode(false); old.replaceWith(cv); cv.width = h.width; cv.height = h.height;
+  const R = makeRenderer(cv, h);
+  const worker = new Worker('/static/decoder_worker.js');
+  const info = await new Promise((res, rej) => { worker.onmessage = e => e.data.type === 'ready' ? res(e.data) : rej(new Error('decoder init failed'));
+    worker.postMessage({ type: 'init', hdr: h.raw, rgba: R.rgba, threads: +(Q0.get('threads') || 0) }); });
+  const FN = formatNote(h, R.colour);
+  const st = { src, file, worker, gen: 0, queue: [], inflight: 0, playing: false, eof: false, shown: -1, target: 0, t0: 0, f0: 0,
+    decMs: [], drawMs: [], bytes: [], threads: info.threads, draw: R.kind, colour: R.colour, format: FN, drawn: 0, drawT: performance.now(), behind: 0, reader: null, total, err: null, startAt: 0 };
+  P = st; window.lgfPlayer = st; // test and debug hook
+  st.stop = () => { st.dead = true; worker.terminate(); };
+  worker.onmessage = e => {
+    const m = e.data; if (m.gen !== st.gen) return;
+    st.inflight--;
+    if (m.type === 'error') {                                            // damaged frame: resume at the next keyframe
+      const nk = file.keys.find(k => k.frame > m.n);
+      st.skipped = (st.skipped || 0) + 1;
+      if (nk) { st.note = `frame ${m.n} is damaged: skipped to keyframe ${nk.frame}`; seekTo(nk.frame); }
+      else { st.err = `frame ${m.n} is damaged and no keyframe follows: playback stopped`; st.eof = true; }
+      return;
+    }
+    st.decMs.push(m.ms); if (st.decMs.length > 60) st.decMs.shift();
+    if (m.n >= st.startAt) st.queue.push(m);
+    feed();
+  };
+  // keyframe ticks
+  const dur = (st.total || 1) / h.fps;
+  $('keys').innerHTML = st.total ? file.keys.map(k => `<div class="key" style="left:${100 * k.frame / st.total}%"></div>`).join('') : '';
+  const seekTo = f => {
+    if (!file.keys.length) f = 0;
+    let k = 0; for (let i = 0; i < file.keys.length; i++) if (file.keys[i].frame <= f) k = i;
+    const key = file.keys[k] || { frame: 0, offset: 64 };
+    st.gen++; st.queue = []; st.inflight = 0; st.eof = false; st.err = null;
+    st.reader = new FrameReader(src, file, key.offset, key.frame); st.startAt = f;
+    worker.postMessage({ type: 'reset' });
+    st.f0 = f; st.t0 = performance.now(); st.shown = f - 1; st.seeking = true;
+    feed();
+  };
+  st.seekTo = seekTo;
+  async function feed() {
+    if (st.feeding || st.dead) return; st.feeding = true;
+    try {
+      while (!st.eof && st.queue.length + st.inflight < AHEAD) {
+        const g = st.gen, r = await st.reader.next();
+        if (g !== st.gen) continue;
+        if (!r) { st.eof = true; worker.postMessage({ type: 'flush', gen: st.gen }); break; }   // the decoder keeps one frame in its pipeline
+        st.bytes.push(r.data.length); if (st.bytes.length > 60) st.bytes.shift();
+        st.inflight++;
+        worker.postMessage({ type: 'frame', data: r.data, n: r.n, key: r.key, gen: st.gen }, [r.data.buffer]);
+      }
+    } catch (e) { st.err = e.message; st.eof = true; }
+    st.feeding = false;
+  }
+  seekTo(0);
+  st.playing = true; $('pp').textContent = 'Pause';
+  const loop = () => {
+    if (st.dead) return;
+    st.queue.sort((a, b) => a.n - b.n);
+    const now = performance.now();
+    let want = st.playing ? st.f0 + Math.floor((now - st.t0) * h.fps / 1000) : st.shown;
+    if (st.seeking) want = Math.max(want, st.startAt);
+    let pick = null;
+    while (st.queue.length && st.queue[0].n <= want) pick = st.queue.shift();
+    if (pick) {
+      const td = performance.now(); R.draw(pick.pix); st.drawMs.push(performance.now() - td); if (st.drawMs.length > 60) st.drawMs.shift();
+      st.shown = pick.n; st.seeking = false; st.drawn++;
+    } else if (st.playing && !st.queue.length && !st.eof && want > st.shown + 1) {
+      if (!st.seeking && st.shown >= st.startAt + 4) st.behind++;       // count stalls after the start-up frames only
+      st.f0 = st.shown + 1; st.t0 = now;                                // decoder behind real time: hold the clock
+    }
+    if (st.playing && st.eof && !st.queue.length && !st.inflight) { st.playing = false; $('pp').textContent = 'Play'; }
+    if (!st.playing && !pick) st.t0 = now, st.f0 = st.shown + 1;
+    feed(); ui(); requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+  function ui() {
+    const tot = st.total || Math.max(st.shown + 1, 1), t = (st.shown + 1) / h.fps;
+    $('time').textContent = `${fmtT(Math.max(0, t))} / ${st.total ? fmtT(st.total / h.fps) : '?'}`;
+    const pc = 100 * (st.shown + 1) / tot; $('pos').style.width = pc + '%'; $('head').style.left = pc + '%';
+    $('buf').style.width = (100 * Math.min(1, (st.reader ? st.reader.buffered : 0) / file.end)) + '%';
+    const ms = st.decMs.length ? st.decMs.reduce((a, b) => a + b) / st.decMs.length : 0;
+    const dms = st.drawMs.length ? st.drawMs.reduce((a, b) => a + b) / st.drawMs.length : 0;
+    const bpf = st.bytes.length ? st.bytes.reduce((a, b) => a + b) / st.bytes.length : 0;
+    const cap = ms ? 1000 / ms : 0;
+    if (now() - st.drawT > 1000) { st.fpsShown = st.drawn * 1000 / (now() - st.drawT); st.drawn = 0; st.drawT = now(); }
+    const tiles = [['Frame', `${st.shown + 1}${st.total ? ' / ' + st.total : ''}`, `${h.width}×${h.height} · ${+h.fps.toFixed(3)} fps`],
+      ['Decode time', ms ? ms.toFixed(1) + ' ms' : '…', `per frame, WebAssembly, ${st.threads} thread${st.threads > 1 ? 's' : ''}`],
+      ['Draw time', dms ? dms.toFixed(2) + ' ms' : '…', `per frame, ${st.draw}`],
+      ['Decode capacity', cap ? cap.toFixed(0) + ' fps' : '…', cap ? (cap / h.fps).toFixed(1) + '× real time' : ''],
+      ['Shown', (st.fpsShown || 0).toFixed(1) + ' fps', st.behind ? st.behind + ' stalls (decoder behind real time)' : 'on time'],
+      ['Bitrate', bpf ? (bpf * h.fps * 8 / 1e6).toFixed(1) + ' Mbit/s' : '…', `file ${(file.size / 1e6).toFixed(1)} MB · ${file.keys.length} keyframes`]];
+    $('stats').innerHTML = tiles.map(([k, v, n]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="n">${n}</div></div>`).join('');
+    const fmt = `<span class="fmt">${st.format.text}</span>` + (st.format.warn ? ` <span class="err">${st.format.warn}</span>` : '');
+    $('msg').innerHTML = fmt + (st.err ? `<br><span class="err">${st.err}</span>` : st.note ? `<br><span class="err">${st.note}</span>` : '');
+  }
+  const now = () => performance.now();
+}
+$('pp').onclick = () => { if (!P) return; if (!P.playing && P.eof && !P.queue.length) P.seekTo(0); P.playing = !P.playing; $('pp').textContent = P.playing ? 'Pause' : 'Play'; };
+document.addEventListener('keydown', e => { if (e.code === 'Space' && P) { e.preventDefault(); $('pp').click(); } });
+$('seek').onclick = e => { if (!P || !P.total) return; const r = $('seek').getBoundingClientRect(); P.seekTo(Math.max(0, Math.min(P.total - 1, Math.floor((e.clientX - r.left) / r.width * P.total)))); };
+$('openf').onclick = () => $('file').click();
+$('file').onchange = () => { const f = $('file').files[0]; if (f) open(ByteSource.file(f), f.name); };
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) open(ByteSource.file(f), f.name); });
+if (Q0.get('src')) open(ByteSource.url(Q0.get('src')), Q0.get('name') || Q0.get('src'));
+fetch('/api/jobs').then(r => r.ok ? r.json() : []).then(js => {
+  js = js.filter(j => j.results && j.results.lgf); if (!js.length) return;
+  const s = $('jobs'); s.classList.remove('hide');
+  js.forEach(j => { const o = document.createElement('option'); o.value = j.id; o.textContent = decodeURIComponent(j.name); s.appendChild(o); });
+  s.onchange = () => { const j = js.find(x => x.id === s.value); if (j) open(ByteSource.url(`/files/${j.id}/out.lgf`), decodeURIComponent(j.name)); };
+}).catch(() => {});
+</script></body></html>

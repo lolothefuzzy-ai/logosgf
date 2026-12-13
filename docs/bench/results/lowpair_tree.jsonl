@@ -1,0 +1,16 @@
+{"clip": "nocturne", "mode": "cold", "frames": 10, "flat64": 1.387, "sw8x8": 1.3816, "tree64": 1.3937, "tree256": 1.3822, "tree1024": 1.386, "morton64": 1.3671, "morton256": 1.365, "morton1024": 1.3874}
+{"clip": "neon", "mode": "cold", "frames": 10, "flat64": 1.2722, "sw8x8": 1.2716, "tree64": 1.2706, "tree256": 1.2693, "tree1024": 1.27, "morton64": 1.2648, "morton256": 1.2648, "morton1024": 1.2692}
+{"clip": "cosmos", "mode": "cold", "frames": 10, "flat64": 1.8096, "sw8x8": 1.8086, "tree64": 1.8125, "tree256": 1.8104, "tree1024": 1.8098, "morton64": 1.81, "morton256": 1.8094, "morton1024": 1.8126}
+{"clip": "meridianshore", "mode": "cold", "frames": 3, "flat64": 1.8295, "sw8x8": 1.8294, "tree64": 1.8295, "tree256": 1.8293, "tree1024": 1.8292, "morton64": 1.8297, "morton256": 1.8296, "morton1024": 1.8296}
+{"clip": "sparkselevator", "mode": "cold", "frames": 10, "flat64": 1.9457, "sw8x8": 1.945, "tree64": 1.9482, "tree256": 1.9461, "tree1024": 1.9451, "morton64": 1.948, "morton256": 1.9465, "morton1024": 1.9466}
+{"clip": "smithy", "mode": "cold", "frames": 10, "flat64": 1.9662, "sw8x8": 1.9654, "tree64": 1.968, "tree256": 1.9664, "tree1024": 1.9659, "morton64": 1.905, "morton256": 1.9044, "morton1024": 1.9064}
+{"clip": "crowdrun", "mode": "cold", "frames": 3, "flat64": 1.9979, "sw8x8": 1.9978, "tree64": 1.9984, "tree256": 1.9981, "tree1024": 1.9978, "morton64": 1.9982, "morton256": 1.998, "morton1024": 1.9978}
+{"clip": "carmixed", "mode": "cold", "frames": 10, "flat64": 0.0533, "sw8x8": 0.0336, "tree64": 0.0318, "tree256": 0.031, "tree1024": 0.0304, "morton64": 0.0304, "morton256": 0.0302, "morton1024": 0.03}
+{"clip": "nocturne", "mode": "warm", "frames": 10, "flat64": 1.3479, "sw8x8": 1.3473, "tree64": 1.3487, "tree256": 1.3466, "tree1024": 1.3462, "morton64": 1.3324, "morton256": 1.3316, "morton1024": 1.3343}
+{"clip": "neon", "mode": "warm", "frames": 10, "flat64": 1.2642, "sw8x8": 1.2642, "tree64": 1.2603, "tree256": 1.2602, "tree1024": 1.2602, "morton64": 1.2571, "morton256": 1.2571, "morton1024": 1.2576}
+{"clip": "cosmos", "mode": "warm", "frames": 10, "flat64": 1.7995, "sw8x8": 1.7994, "tree64": 1.7997, "tree256": 1.7995, "tree1024": 1.7994, "morton64": 1.7989, "morton256": 1.7988, "morton1024": 1.7992}
+{"clip": "meridianshore", "mode": "warm", "frames": 3, "flat64": 1.8284, "sw8x8": 1.8284, "tree64": 1.8282, "tree256": 1.8281, "tree1024": 1.8281, "morton64": 1.8286, "morton256": 1.8286, "morton1024": 1.8286}
+{"clip": "sparkselevator", "mode": "warm", "frames": 10, "flat64": 1.9425, "sw8x8": 1.9424, "tree64": 1.9429, "tree256": 1.9426, "tree1024": 1.9425, "morton64": 1.9431, "morton256": 1.9429, "morton1024": 1.9429}
+{"clip": "smithy", "mode": "warm", "frames": 10, "flat64": 1.9638, "sw8x8": 1.9638, "tree64": 1.9642, "tree256": 1.964, "tree1024": 1.9639, "morton64": 1.9111, "morton256": 1.911, "morton1024": 1.9112}
+{"clip": "crowdrun", "mode": "warm", "frames": 3, "flat64": 1.9976, "sw8x8": 1.9976, "tree64": 1.9979, "tree256": 1.9978, "tree1024": 1.9977, "morton64": 1.9978, "morton256": 1.9977, "morton1024": 1.9976}
+{"clip": "carmixed", "mode": "warm", "frames": 10, "flat64": 0.0054, "sw8x8": 0.0034, "tree64": 0.0033, "tree256": 0.0033, "tree1024": 0.0032, "morton64": 0.0031, "morton256": 0.0031, "morton1024": 0.003}

@@ -1,0 +1,39 @@
+# Player colour check: canvas readback vs NumPy reference (ref.py) and vs ffmpeg swscale
+gl       d.lgf            fr  0 | ref: max  1  exact 100.00%  ≤1 100.00% | ffmpeg: max  39  mean 2.330  ≤2:  69.01%
+gl       d.lgf            fr 17 | ref: max  1  exact 100.00%  ≤1 100.00% | ffmpeg: max  34  mean 1.880  ≤2:  75.58%
+gl       d.lgf            fr 29 | ref: max  1  exact 100.00%  ≤1 100.00% | ffmpeg: max  30  mean 1.913  ≤2:  75.06%
+gl       hdr.lgf          fr  3 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max 149  mean 2.188  ≤2:  91.01%
+gl       mj.lgf           fr  0 | ref: max  1  exact  99.99%  ≤1 100.00% | ffmpeg: max  89  mean 1.048  ≤2:  93.63%
+gl       mj.lgf           fr  7 | ref: max  1  exact  99.99%  ≤1 100.00% | ffmpeg: max  89  mean 1.260  ≤2:  92.90%
+gl       t_gray.lgf       fr  6 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max   0  mean 0.000  ≤2: 100.00%
+gl       t_rgb24.lgf      fr  2 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: -
+gl       t_yuv411p.lgf    fr  5 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max 170  mean 4.349  ≤2:  86.13%
+gl       t_yuv422p.lgf    fr  0 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max 113  mean 1.731  ≤2:  94.26%
+gl       t_yuv422p.lgf    fr  9 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max 113  mean 1.814  ≤2:  93.93%
+gl       t_yuv440p.lgf    fr  5 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max  89  mean 1.214  ≤2:  94.49%
+gl       t_yuv444p.lgf    fr  4 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max   1  mean 0.000  ≤2: 100.00%
+draw=2d  d.lgf            fr  0 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max  65  mean 2.584  ≤2:  74.04%
+draw=2d  d.lgf            fr 17 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max  53  mean 2.102  ≤2:  77.51%
+draw=2d  d.lgf            fr 29 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max  52  mean 2.136  ≤2:  77.10%
+draw=2d  hdr.lgf          fr  3 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max 226  mean 2.408  ≤2:  91.86%
+draw=2d  mj.lgf           fr  0 | ref: max  1  exact  99.97%  ≤1 100.00% | ffmpeg: max 222  mean 2.665  ≤2:  89.15%
+draw=2d  mj.lgf           fr  7 | ref: max  1  exact  99.95%  ≤1 100.00% | ffmpeg: max 218  mean 2.909  ≤2:  88.21%
+draw=2d  t_gray.lgf       fr  6 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max   0  mean 0.000  ≤2: 100.00%
+draw=2d  t_rgb24.lgf      fr  2 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: -
+draw=2d  t_yuv411p.lgf    fr  5 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max 169  mean 3.004  ≤2:  89.33%
+draw=2d  t_yuv422p.lgf    fr  0 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max 113  mean 1.729  ≤2:  94.31%
+draw=2d  t_yuv422p.lgf    fr  9 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max 113  mean 1.811  ≤2:  93.99%
+draw=2d  t_yuv440p.lgf    fr  5 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max 178  mean 1.215  ≤2:  97.09%
+draw=2d  t_yuv444p.lgf    fr  4 | ref: max  0  exact 100.00%  ≤1 100.00% | ffmpeg: max   1  mean 0.000  ≤2: 100.00%
+
+# vs zimg (zscale, bilinear chroma, explicit matrix/range/siting): independent reference
+d.lgf           fr  0 siting left   | ref vs zimg: max  0 ≤1 100.00% | player(WebGL) vs zimg: max  1 ≤1 100.00%  exact 100.00%
+d.lgf           fr 17 siting left   | ref vs zimg: max  1 ≤1 100.00% | player(WebGL) vs zimg: max  1 ≤1 100.00%  exact 100.00%
+mj.lgf          fr  0 siting center | ref vs zimg: max  1 ≤1 100.00% | player(WebGL) vs zimg: max  1 ≤1 100.00%  exact 100.00%
+mj.lgf          fr  7 siting center | ref vs zimg: max  1 ≤1 100.00% | player(WebGL) vs zimg: max  1 ≤1 100.00%  exact 100.00%
+hdr.lgf         fr  3 siting left   | ref vs zimg: max  0 ≤1 100.00% | player(WebGL) vs zimg: max  0 ≤1 100.00%  exact 100.00%
+t_yuv422p.lgf   fr  0 siting left   | ref vs zimg: max  0 ≤1 100.00% | player(WebGL) vs zimg: max  0 ≤1 100.00%  exact 100.00%
+t_yuv422p.lgf   fr  9 siting left   | ref vs zimg: max  0 ≤1 100.00% | player(WebGL) vs zimg: max  0 ≤1 100.00%  exact 100.00%
+t_yuv440p.lgf   fr  5 siting left   | ref vs zimg: max  0 ≤1 100.00% | player(WebGL) vs zimg: max  0 ≤1 100.00%  exact 100.00%
+t_yuv411p.lgf   fr  5 siting left   | ref vs zimg: max  0 ≤1 100.00% | player(WebGL) vs zimg: max  0 ≤1 100.00%  exact 100.00%
+t_yuv444p.lgf   fr  4 siting left   | ref vs zimg: max  0 ≤1 100.00% | player(WebGL) vs zimg: max  0 ≤1 100.00%  exact 100.00%

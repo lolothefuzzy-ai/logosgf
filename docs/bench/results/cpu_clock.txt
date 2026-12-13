@@ -1,0 +1,5 @@
+multiply chain: 0.787 ns per step -> effective clock 3.81 GHz (x=1)
+memcpy       64 KiB: 92.5 GB/s
+memcpy      512 KiB: 88.3 GB/s
+memcpy     4096 KiB: 18.9 GB/s
+memcpy    32768 KiB: 10.0 GB/s

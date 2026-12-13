@@ -1,0 +1,5 @@
+{"clip":"neon","ctx_ns":3.55,"rc_fixed_ns":6.79,"rc_adaptive1_ns":8.08,"full_ns":20.13,"rc_fixed_local_ns":6.81,"rc_fixed_branchfree_ns":8.25}
+{"clip":"smithy","ctx_ns":3.55,"rc_fixed_ns":5.90,"rc_adaptive1_ns":7.45,"full_ns":19.52,"rc_fixed_local_ns":5.94,"rc_fixed_branchfree_ns":8.21}
+{"clip":"cosmos","ctx_ns":3.57,"rc_fixed_ns":6.11,"rc_adaptive1_ns":7.69,"full_ns":19.46,"rc_fixed_local_ns":6.11,"rc_fixed_branchfree_ns":8.21}
+{"clip":"carmixed","ctx_ns":3.56,"rc_fixed_ns":5.90,"rc_adaptive1_ns":7.22,"full_ns":14.08,"rc_fixed_local_ns":5.88,"rc_fixed_branchfree_ns":8.21}
+{"clip":"nocturne","ctx_ns":3.34,"rc_fixed_ns":6.69,"rc_adaptive1_ns":8.29,"full_ns":20.12,"rc_fixed_local_ns":6.78,"rc_fixed_branchfree_ns":8.06}

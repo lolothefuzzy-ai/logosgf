@@ -1,0 +1,16 @@
+{"clip": "nocturne", "mode": "cold", "frames": 10, "p8": 1.391, "p16sw": 1.3701, "p64sw": 1.3668, "p64sw2": 1.3666}
+{"clip": "cosmos", "mode": "cold", "frames": 10, "p8": 1.8179, "p16sw": 1.8107, "p64sw": 1.8101, "p64sw2": 1.81}
+{"clip": "carmixed", "mode": "cold", "frames": 10, "p8": 0.033, "p16sw": 0.0331, "p64sw": 0.0336, "p64sw2": 0.0336}
+{"clip": "neon", "mode": "cold", "frames": 10, "p8": 1.3244, "p16sw": 1.2904, "p64sw": 1.2647, "p64sw2": 1.2645}
+{"clip": "smithy", "mode": "cold", "frames": 10, "p8": 1.9057, "p16sw": 1.9042, "p64sw": 1.905, "p64sw2": 1.9051}
+{"clip": "nocturne", "mode": "warm", "frames": 10, "p8": 1.3701, "p16sw": 1.345, "p64sw": 1.3343, "p64sw2": 1.3343}
+{"clip": "sparkselevator", "mode": "cold", "frames": 10, "p8": 1.9487, "p16sw": 1.9473, "p64sw": 1.9478, "p64sw2": 1.948}
+{"clip": "neon", "mode": "warm", "frames": 10, "p8": 1.3248, "p16sw": 1.2882, "p64sw": 1.2576, "p64sw2": 1.2576}
+{"clip": "meridianshore", "mode": "cold", "frames": 3, "p8": 1.8341, "p16sw": 1.8311, "p64sw": 1.8297, "p64sw2": 1.8297}
+{"clip": "crowdrun", "mode": "cold", "frames": 3, "p8": 1.9977, "p16sw": 1.9978, "p64sw": 1.9982, "p64sw2": 1.9982}
+{"clip": "smithy", "mode": "warm", "frames": 10, "p8": 1.9141, "p16sw": 1.9121, "p64sw": 1.9111, "p64sw2": 1.9111}
+{"clip": "sparkselevator", "mode": "warm", "frames": 10, "p8": 1.9466, "p16sw": 1.9447, "p64sw": 1.9431, "p64sw2": 1.9432}
+{"clip": "cosmos", "mode": "warm", "frames": 10, "p8": 1.8108, "p16sw": 1.8026, "p64sw": 1.7993, "p64sw2": 1.7993}
+{"clip": "carmixed", "mode": "warm", "frames": 10, "p8": 0.0033, "p16sw": 0.0033, "p64sw": 0.0034, "p64sw2": 0.0034}
+{"clip": "meridianshore", "mode": "warm", "frames": 3, "p8": 1.8335, "p16sw": 1.8304, "p64sw": 1.8289, "p64sw2": 1.8289}
+{"clip": "crowdrun", "mode": "warm", "frames": 3, "p8": 1.9976, "p16sw": 1.9976, "p64sw": 1.9978, "p64sw2": 1.9978}

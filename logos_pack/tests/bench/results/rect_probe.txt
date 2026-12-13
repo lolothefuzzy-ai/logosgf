@@ -1,0 +1,48 @@
+Rectangular partitions probe (LP_RTPROBE, analysis only; bitstream unchanged). Dec 2026, source v10gc.
+Question: the gem branch (logos_codec v6.3) found rectangular GF partitions beat square ones by 1.4-13.4% on single
+intra frames. Does the inter equivalent pay in logos_pack, where a split tile is four 8x8 quarters with own sources?
+
+Method: 30 frames, hist 17, auto slices, 1 encoder thread. Every inter tile the encoder considers for a split
+(chosen cost > SPLIT_MIN, not a copy / history hit) is re-searched per shape, each part with its own t-1 vector
+(integer diamond, half / quarter-pel bilinear; seeds 0, tile vector, 4 neighbour candidates, previous part).
+- H 16x8, V 8x16, Q 8x8: mapped onto split quarters ("same" codes), costed exactly by split_eval with header coding.
+  Already expressible in bitstream 10: a gain here is search only.
+- SH 4x(16x4), SV 4x(4x16), off-centre halves H 4|12, H 12|4, V 4|12, V 12|4: need new syntax. Residual costed
+  exactly (eval_bounded, best cross-channel), header estimated 2 B + 1 B or 3 B per new nonzero vector.
+Gain = chosen cost - shape cost when below, summed per clip, as % of the file. Every tile is judged alone (no effect
+on neighbours' candidates or the carried model), parts are t-1 only (no panel frame, no IBC per part).
+
+Per-shape gain, % of file (shapes beyond H/V/Q at 3 B per new vector):
+clip         st    H 16x8  V 8x16   Q 8x8 SH 16x4 SV 4x16  H 4|12  H 12|4  V 4|12  V 12|4 | H|V ex 2part3B  all3B  all1B
+appbrowsing  PASS    0.03    0.07    0.05    0.03    0.06    0.04    0.03    0.05    0.04 |   0.09    0.17   0.22   0.45
+bbb          PASS    0.10    0.05    0.02    0.28    0.07    0.17    0.15    0.05    0.07 |   0.15    0.47   0.54   0.77
+clip         PASS    0.02    0.02    0.02    0.02    0.02    0.01    0.01    0.01    0.01 |   0.04    0.07   0.09   0.16
+csgo         PASS    0.21    0.15    0.12    0.26    0.16    0.20    0.22    0.18    0.19 |   0.32    0.65   0.75   1.11
+ducks        PASS    0.09    0.07    0.01    0.01    0.01    0.03    0.03    0.02    0.02 |   0.14    0.16   0.17   0.41
+fence_pan    PASS    0.12    0.79    0.07    8.88    6.89    0.46    8.48    3.66    3.43 |   0.91   16.29  16.49  17.41
+hgame        PASS    0.12    0.09    0.06    0.12    0.09    0.06    0.05    0.04    0.04 |   0.22    0.32   0.39   0.63
+mc3          PASS    0.20    0.25    0.08    0.67    0.54    0.35    0.66    0.45    0.43 |   0.41    1.36   1.49   2.20
+neon         PASS    0.01    0.01    0.01    0.01    0.00    0.00    0.00    0.00    0.00 |   0.02    0.02   0.03   0.08
+pan          PASS    0.01    0.02    0.02    0.03    0.11    0.02    0.01    0.00    0.11 |   0.03    0.17   0.19   0.38
+parallax3    PASS    0.42    1.31    0.83    2.21    7.66    1.64    1.20    4.24    3.85 |   1.69   10.49  11.52  12.36
+sc           PASS    0.09    0.07    0.03    0.11    0.05    0.10    0.08    0.07    0.06 |   0.14    0.28   0.31   0.56
+shake        PASS    0.08    0.10    0.10    0.31    0.54    0.04    0.26    0.06    0.45 |   0.18    0.96   1.16   1.39
+smithy       PASS    0.01    0.01    0.00    0.04    0.05    0.04    0.04    0.04    0.04 |   0.02    0.08   0.08   0.13
+sprites      PASS    0.42    0.28    0.16    1.18    1.02    0.73    0.66    0.64    0.56 |   0.69    2.89   3.03   3.20
+subpel_pan   PASS    0.03    0.04    0.00    1.05    1.05    1.10    1.10    1.11    1.10 |   0.05    1.19   1.19   1.29
+text_scroll  PASS    1.14    0.00    0.23    3.93    0.32    1.92    0.03    0.16    0.05 |   1.14    3.16   4.86   5.64
+geomean all 17: H|V exact 0.37%  2-part 3B 2.38%  all 3B 2.61%  all 1B 2.96%
+geomean real 11: H|V exact 0.14%  2-part 3B 0.34%  all 3B 0.39%  all 1B 0.63%
+
+Columns: H|V ex = best of H, V (exact, existing syntax); 2part3B = H, V and off-centre halves at 3 B / vector;
+all3B / all1B = every shape at 3 B / 1 B per vector. Bytes of the probe build = reference build (fence_pan 1557370).
+
+Findings:
+1. Existing syntax, better search (H|V joint vectors): 0.14% geomean on real clips, 0.37% on all 17. Encoder only.
+2. Off-centre two-part splits carry almost all of the rectangular gain: 0.34% vs 0.39% (all shapes) on real clips;
+   fence_pan 16.3% vs 16.5%, parallax3 10.5% vs 11.5%. Four strips add little beyond two parts with a movable cut.
+3. Where it pays: motion edges that are not on the 8-px grid. Stress: fence_pan 16%, parallax3 10.5%, text_scroll
+   3.2%, sprites 2.9%. Real: mc3 1.4%, csgo 0.65%, bbb 0.47%; camera footage (ducks, neon, smithy) <= 0.16%.
+4. The intra GF result does not transfer: on real RGB video the inter equivalent is 0.3-0.4% geomean.
+Next if built: a split mode "cut at 4 / 8 / 12, horizontal or vertical, two sources" (one shape code + two
+quarter-style sources), searched only on tiles that already try a split; measure encode time against the gain.

@@ -14,8 +14,9 @@ Bitstream 10 is unreleased, so versions after v0.10 changed the format without a
 
 | tag | status | what |
 |---|---|---|
-| `src/logos_pack.c` | **IN USE** | = v10gc |
-| v10gc | **IN USE** (last snapshot) | G-channel cost cache in the encoder: −5.2…−5.5% encoder instructions, bytes identical. clang -Werror clean (dead find_sym removed). `results/v1/encoder_speed.txt` |
+| `src/logos_pack.c` | **IN USE** | = v10mask |
+| v10mask | **IN USE** (last snapshot) | mask split: two sources + 16-bit 4×4-block mask in the split tile (escape SAME…SAME), neighbour vectors as candidates. Real clips −0.55%, held-out −0.39% at 60 frames, stress −2.33%. Spec §67, `results/mask_split.txt` |
+| v10gc | LINEAGE | G-channel cost cache in the encoder: −5.2…−5.5% encoder instructions, bytes identical. clang -Werror clean (dead find_sym removed). `results/v1/encoder_speed.txt` |
 | v10hr | LINEAGE | encoder panel budget 128 MiB with a 4-frame floor (4K P5, 8K P4): 4K decoder memory −47%, bytes identical up to 1080p. Spec §64 |
 | v10v1 | LINEAGE (V1 snapshot) | v10mem + `PAN_BUDGET_MB` compile knob (encoder panel budget, default 512 MiB; bytes identical). V1 preset: RESULTS.md § V1 |
 | v10mem | LINEAGE | decoder memory cap: counted allocator, `mem_limit` (1 GiB default), lazy encoder/decoder buffers, LP_E_MEMLIMIT, `lp_decode_mem` / `lp_frame_info`. Spec §62 |
@@ -24,7 +25,8 @@ Bitstream 10 is unreleased, so versions after v0.10 changed the format without a
 
 | tag | bitstream | status | what it added | spec |
 |---|---|---|---|---|
-| v10gc | 10 | IN USE | G-channel cost cache (encoder only, bytes identical) | — |
+| v10mask | 10 | IN USE | mask split (two sources, 4×4-block mask) | §67 |
+| v10gc | 10 | LINEAGE | G-channel cost cache (encoder only, bytes identical) | — |
 | v10hr | 10 | LINEAGE | encoder panel budget 128 MiB, floor 4 | §64 |
 | v10v1 | 10 | LINEAGE | `PAN_BUDGET_MB` compile knob | §63 |
 | v10mem | 10 | LINEAGE | decoder memory cap (see above) | §62 |

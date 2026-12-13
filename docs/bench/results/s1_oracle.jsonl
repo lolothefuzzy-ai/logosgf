@@ -1,0 +1,8 @@
+{"file": "mc3.lgf", "threads": 1, "before_ms": 11.74, "after_ms": 10.82, "ratio_median": 0.939, "ratio_min": 0.646, "ratio_max": 1.043, "output_same": true, "rounds": 7, "reps": 6}
+{"file": "mc3.lgf", "threads": 4, "before_ms": 6.15, "after_ms": 5.38, "ratio_median": 0.957, "ratio_min": 0.788, "ratio_max": 1.008, "output_same": true, "rounds": 7, "reps": 6}
+{"file": "bbb.lgf", "threads": 1, "before_ms": 7.73, "after_ms": 6.94, "ratio_median": 0.913, "ratio_min": 0.635, "ratio_max": 1.277, "output_same": true, "rounds": 7, "reps": 6}
+{"file": "bbb.lgf", "threads": 4, "before_ms": 4.17, "after_ms": 4.08, "ratio_median": 0.95, "ratio_min": 0.826, "ratio_max": 0.996, "output_same": true, "rounds": 7, "reps": 6}
+{"file": "csgo.lgf", "threads": 1, "before_ms": 66.89, "after_ms": 58.98, "ratio_median": 0.885, "ratio_min": 0.872, "ratio_max": 0.911, "output_same": true, "rounds": 7, "reps": 6}
+{"file": "csgo.lgf", "threads": 4, "before_ms": 23.67, "after_ms": 23.8, "ratio_median": 0.975, "ratio_min": 0.756, "ratio_max": 1.141, "output_same": true, "rounds": 7, "reps": 6}
+{"file": "neon8.lgf", "threads": 1, "before_ms": 56.99, "after_ms": 53.92, "ratio_median": 0.947, "ratio_min": 0.684, "ratio_max": 1.029, "output_same": true, "rounds": 7, "reps": 6}
+{"file": "neon8.lgf", "threads": 4, "before_ms": 22.69, "after_ms": 21.03, "ratio_median": 0.865, "ratio_min": 0.744, "ratio_max": 0.977, "output_same": true, "rounds": 7, "reps": 6}

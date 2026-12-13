@@ -1,0 +1,3 @@
+{"K1":18.56,"K2":16.69,"K4":16.68,"K8":18.02,"clip":"neon","plane":1,"adaptive_ns":19.77,"static_ns":18.12,"adaptive_bits":1.0877,"static_bits_per_frame_table":1.1791}
+{"K1":20.62,"K2":20.19,"K4":19.95,"K8":21.00,"clip":"smithy","plane":1,"adaptive_ns":19.74,"static_ns":20.24,"adaptive_bits":1.8596,"static_bits_per_frame_table":1.8588}
+{"K1":20.82,"K2":20.31,"K4":19.98,"K8":21.46,"clip":"cosmos","plane":1,"adaptive_ns":20.22,"static_ns":20.39,"adaptive_bits":1.8777,"static_bits_per_frame_table":1.9183}

@@ -1,0 +1,51 @@
+Mask split (bitstream 10, spec §67). Dec 2026, source v10mask (from v10gc).
+A split tile whose four quarter types read SAME|A|B|SAME carries two sources (t-1 vector, panel vector or colocated)
+and a 16-bit mask: bit i = 4x4 block i (raster order) takes A. Bit 0 is always 1; 0xFFFF, A == B and a zero vector
+written as a vector are rejected. Encoder: candidates = split_try's quarter sources (t-1 and panel), the tile vector,
+zero, and the global / left / above tile vectors (MASK_NBR); per pair the best mask by 4x4-block SAD, the 2 best
+pairs (MASK_PAIRS) costed exactly. Keyframes never use it.
+
+1. Matrix, 49 clips (25 real, 24 stress), 30 frames, hist 17, auto slices, 1 thread (results/mask_matrix.csv)
+   245 encodes, 245 decoded byte-identical. Size vs LP_MASK=0, geometric mean:
+                         real   tuning(14)  held-out real(11)  stress(24)  screen  game   cg     camera
+   1 pair               -0.47%   -0.60%       -0.31%            -1.53%    -0.56  -0.60  -0.45  -0.28
+   2 pairs              -0.53%   -0.67%       -0.36%            -1.61%    -0.61  -0.67  -0.52  -0.33
+   4 pairs              -0.59%   -0.72%       -0.42%            -1.66%    -0.67  -0.73  -0.59  -0.38
+   2 pairs + neighbours -0.55%   -0.68%       -0.37%            -2.33%    -0.63  -0.69  -0.53  -0.34   <- built
+   Every real clip is smaller (neon -0.02% ... mc3 -1.68%). Stress: fence_pan -22.4%, parallax3 -10.6%, sprites -7.1%,
+   checker_dither -3.1%; desktop_idle, static, hue_shift, noise, fade: 0 ... +0.007% (worst: fade).
+
+2. 60-frame windows (skeptic's test; results/mask_60f_windows.csv). Tuning clips: frames 0-59 and 60-119; V1 clips:
+   frames 0-59. Built encoder vs LP_MASK=0, geometric mean, 95% CI by clip-clustered bootstrap (5000 resamples):
+     tuning    10 clips / 20 windows   -0.71%  [-1.08, -0.39]
+     held-out  11 clips / 11 windows   -0.39%  [-0.51, -0.27]
+     all       21 clips / 31 windows   -0.60%  [-0.85, -0.38]
+   All 31 windows smaller; second windows track the first (mc3 -2.10 / -1.56, hgame -0.89 / -1.29, sc -0.48 / -0.34).
+   Falsification bar (held-out geomean < 0.15% or CI containing 0): not met.
+
+3. Neighbour candidates (MASK_NBR), 12 clips, 30 frames: fence_pan -10.7%, parallax3 -4.35%, text_scroll -0.58%
+   (was +0.22% vs no mask at 10 frames), sprites -0.20%, real clips -0.005 ... -0.04%; clip +0.001%.
+   Decoder memory identical. Decode time, best of 5 interleaved: -10.2% ... +5.7% per clip (noise; mean about -2%).
+   Encoder instructions (callgrind, 4 frames): mask +4.1% mc3 / +8.4% sc; with neighbours +5.6% / +10.7%.
+
+4. Probe vs build. The shape probe (§66) judged tiles alone with estimated costs; real gains are larger on most
+   clips (mc3 1.7% vs 0.85%, bbb 0.9% vs 0.32%, csgo 0.9% vs 0.45%).
+
+5. Hard tests (built source)
+   - gcc and clang -Wall -Wextra -Werror; ctest 100%.
+   - Bytes identical at 1/2/4/8 encoder threads (14 clips, lp_encode).
+   - ASan + UBSan, 11 clips 40x24 ... 2048x2732: 0 errors; LeakSanitizer: no leak inside the codec.
+   - TSan, 4 threads, 4 clips: 0 races.
+   - CRC-valid mutation fuzz (frames damaged, CRC recomputed so the parsers see it), ASan + UBSan: 12,000 frames on
+     parallax3, sprites, text_scroll, panel on and off: no fault. Critic's header-byte fuzz: ~950k mask-entry
+     parses, no fault.
+
+6. Review panel (critic, skeptic, pragmatist, optimist): open items
+   - REPEAT runs are not priced in the mask cost (hdr_vcost does not see the last entry).
+   - Mask bits: ideal entropy 13.6-14.9 bits in the two shared contexts vs 16 charged; per-row contexts save
+     0.4-1.0 bit per mask (< 0.05% of the file).
+   - Spare codes (bit 0 = 0) could carry decoder-derived modes: AVG and a causal per-pixel switch. Probe estimate:
+     screen -0.96% with signalled masks vs -0.62% without; the switch adds serial per-pixel decoder work.
+   - Per-part half / off-centre searches: +0.14 points (probe) for an estimated +30-45% encode time. Deferred.
+   - Before IBC sources are allowed in a mask: rows_wait and the IBC bounds check assume 8x8 quarters.
+   - lp_stats.split_tiles counts mask tiles (58-70% of split tiles).

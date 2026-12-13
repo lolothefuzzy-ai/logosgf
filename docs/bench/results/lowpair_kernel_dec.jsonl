@@ -1,0 +1,10 @@
+{"clip":"carmixed","kernels":0,"adaptive_ns":14.42,"static_spec_ns":9.78,"adaptive_bits":0.0012,"static_bits_no_table":0.0011,"kernel_tiles":0.0000}
+{"clip":"carmixed","kernels":1,"adaptive_ns":14.65,"static_spec_ns":0.36,"adaptive_bits":0.0012,"static_bits_no_table":0.0001,"kernel_tiles":1.0000}
+{"clip":"neon","kernels":0,"adaptive_ns":18.61,"static_spec_ns":11.69,"adaptive_bits":1.1367,"static_bits_no_table":1.1448,"kernel_tiles":0.0000}
+{"clip":"neon","kernels":1,"adaptive_ns":18.45,"static_spec_ns":10.72,"adaptive_bits":1.1367,"static_bits_no_table":1.1301,"kernel_tiles":0.2127}
+{"clip":"nocturne","kernels":0,"adaptive_ns":19.76,"static_spec_ns":11.01,"adaptive_bits":1.3654,"static_bits_no_table":1.3522,"kernel_tiles":0.0000}
+{"clip":"nocturne","kernels":1,"adaptive_ns":20.47,"static_spec_ns":11.12,"adaptive_bits":1.3654,"static_bits_no_table":1.3534,"kernel_tiles":0.0418}
+{"clip":"smithy","kernels":0,"adaptive_ns":20.33,"static_spec_ns":11.44,"adaptive_bits":1.8318,"static_bits_no_table":1.8224,"kernel_tiles":0.0000}
+{"clip":"smithy","kernels":1,"adaptive_ns":20.53,"static_spec_ns":13.61,"adaptive_bits":1.8318,"static_bits_no_table":1.8225,"kernel_tiles":0.0000}
+{"clip":"cosmos","kernels":0,"adaptive_ns":20.49,"static_spec_ns":11.27,"adaptive_bits":1.8773,"static_bits_no_table":1.8746,"kernel_tiles":0.0000}
+{"clip":"cosmos","kernels":1,"adaptive_ns":19.39,"static_spec_ns":10.94,"adaptive_bits":1.8773,"static_bits_no_table":1.8747,"kernel_tiles":0.0005}

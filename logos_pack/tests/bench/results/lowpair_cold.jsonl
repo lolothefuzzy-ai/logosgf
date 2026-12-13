@@ -1,0 +1,8 @@
+{"clip": "nocturne", "frames": 10, "flat8": 1.4279, "flat64": 1.387, "hier8_8": 1.3814, "hier8_8_m4": 1.3845, "hier8_8_m64": 1.3785}
+{"clip": "neon", "frames": 10, "flat8": 1.3561, "flat64": 1.2722, "hier8_8": 1.2716, "hier8_8_m4": 1.272, "hier8_8_m64": 1.2713}
+{"clip": "cosmos", "frames": 10, "flat8": 1.8188, "flat64": 1.8096, "hier8_8": 1.8086, "hier8_8_m4": 1.8091, "hier8_8_m64": 1.8082}
+{"clip": "meridianshore", "frames": 3, "flat8": 1.834, "flat64": 1.8295, "hier8_8": 1.8294, "hier8_8_m4": 1.8294, "hier8_8_m64": 1.8294}
+{"clip": "sparkselevator", "frames": 10, "flat8": 1.9477, "flat64": 1.9457, "hier8_8": 1.9451, "hier8_8_m4": 1.9455, "hier8_8_m64": 1.9446}
+{"clip": "smithy", "frames": 10, "flat8": 1.9675, "flat64": 1.9662, "hier8_8": 1.9654, "hier8_8_m4": 1.9658, "hier8_8_m64": 1.9651}
+{"clip": "crowdrun", "frames": 3, "flat8": 1.9976, "flat64": 1.9979, "hier8_8": 1.9978, "hier8_8_m4": 1.9978, "hier8_8_m64": 1.9977}
+{"clip": "carmixed", "frames": 10, "flat8": 0.033, "flat64": 0.0533, "hier8_8": 0.0329, "hier8_8_m4": 0.0329, "hier8_8_m64": 0.0329}
