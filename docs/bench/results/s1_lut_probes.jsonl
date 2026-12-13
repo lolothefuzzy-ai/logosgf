@@ -1,0 +1,28 @@
+{"file": "mc3.lgf", "threads": 1, "before_ms": 8.03, "after_ms": 7.92, "ratio_median": 0.964, "ratio_min": 0.856, "ratio_max": 1.015, "output_same": true, "rounds": 5, "reps": 6, "probe": "hugectx"}
+{"file": "mc3.lgf", "threads": 4, "before_ms": 3.69, "after_ms": 3.72, "ratio_median": 1.01, "ratio_min": 0.957, "ratio_max": 1.058, "output_same": true, "rounds": 5, "reps": 6, "probe": "hugectx"}
+{"file": "bbb.lgf", "threads": 1, "before_ms": 4.91, "after_ms": 4.89, "ratio_median": 0.944, "ratio_min": 0.92, "ratio_max": 1.116, "output_same": true, "rounds": 5, "reps": 6, "probe": "hugectx"}
+{"file": "bbb.lgf", "threads": 4, "before_ms": 2.49, "after_ms": 2.52, "ratio_median": 1.012, "ratio_min": 0.947, "ratio_max": 1.032, "output_same": true, "rounds": 5, "reps": 6, "probe": "hugectx"}
+{"file": "csgo.lgf", "threads": 1, "before_ms": 44.16, "after_ms": 43.62, "ratio_median": 0.99, "ratio_min": 0.968, "ratio_max": 1.014, "output_same": true, "rounds": 5, "reps": 6, "probe": "hugectx"}
+{"file": "csgo.lgf", "threads": 4, "before_ms": 14.99, "after_ms": 14.72, "ratio_median": 0.967, "ratio_min": 0.956, "ratio_max": 1.005, "output_same": true, "rounds": 5, "reps": 6, "probe": "hugectx"}
+{"file": "neon8.lgf", "threads": 1, "before_ms": 40.94, "after_ms": 40.61, "ratio_median": 0.997, "ratio_min": 0.913, "ratio_max": 1.026, "output_same": true, "rounds": 5, "reps": 6, "probe": "hugectx"}
+{"file": "neon8.lgf", "threads": 4, "before_ms": 14.43, "after_ms": 14.5, "ratio_median": 0.995, "ratio_min": 0.973, "ratio_max": 1.008, "output_same": true, "rounds": 5, "reps": 6, "probe": "hugectx"}
+{"file": "mc3.lgf", "threads": 1, "before_ms": 8.8, "after_ms": 8.47, "ratio_median": 0.981, "ratio_min": 0.881, "ratio_max": 1.069, "output_same": true, "rounds": 5, "reps": 6, "probe": "pin"}
+{"file": "mc3.lgf", "threads": 4, "before_ms": 3.96, "after_ms": 3.85, "ratio_median": 0.988, "ratio_min": 0.972, "ratio_max": 1.01, "output_same": true, "rounds": 5, "reps": 6, "probe": "pin"}
+{"file": "bbb.lgf", "threads": 1, "before_ms": 5.15, "after_ms": 5.11, "ratio_median": 1.0, "ratio_min": 0.988, "ratio_max": 1.103, "output_same": true, "rounds": 5, "reps": 6, "probe": "pin"}
+{"file": "bbb.lgf", "threads": 4, "before_ms": 2.61, "after_ms": 2.67, "ratio_median": 1.034, "ratio_min": 0.997, "ratio_max": 1.041, "output_same": true, "rounds": 5, "reps": 6, "probe": "pin"}
+{"file": "csgo.lgf", "threads": 1, "before_ms": 43.72, "after_ms": 44.36, "ratio_median": 1.009, "ratio_min": 0.993, "ratio_max": 1.096, "output_same": true, "rounds": 5, "reps": 6, "probe": "pin"}
+{"file": "csgo.lgf", "threads": 4, "before_ms": 15.11, "after_ms": 15.0, "ratio_median": 0.944, "ratio_min": 0.918, "ratio_max": 1.005, "output_same": true, "rounds": 5, "reps": 6, "probe": "pin"}
+{"file": "neon8.lgf", "threads": 1, "before_ms": 42.64, "after_ms": 42.57, "ratio_median": 0.995, "ratio_min": 0.96, "ratio_max": 1.023, "output_same": true, "rounds": 5, "reps": 6, "probe": "pin"}
+{"file": "neon8.lgf", "threads": 4, "before_ms": 15.24, "after_ms": 15.02, "ratio_median": 1.003, "ratio_min": 0.96, "ratio_max": 1.041, "output_same": true, "rounds": 5, "reps": 6, "probe": "pin"}
+{"file": "mc3.lgf", "threads": 1, "before_ms": 8.49, "after_ms": 8.8, "ratio_median": 1.032, "ratio_min": 0.913, "ratio_max": 1.138, "output_same": true, "rounds": 5, "reps": 6, "probe": "hotlut"}
+{"file": "mc3.lgf", "threads": 4, "before_ms": 3.91, "after_ms": 4.04, "ratio_median": 1.02, "ratio_min": 0.977, "ratio_max": 1.053, "output_same": true, "rounds": 5, "reps": 6, "probe": "hotlut"}
+{"file": "bbb.lgf", "threads": 1, "before_ms": 5.0, "after_ms": 5.75, "ratio_median": 1.139, "ratio_min": 0.978, "ratio_max": 1.216, "output_same": true, "rounds": 5, "reps": 6, "probe": "hotlut"}
+{"file": "bbb.lgf", "threads": 4, "before_ms": 2.46, "after_ms": 2.61, "ratio_median": 1.065, "ratio_min": 1.044, "ratio_max": 1.068, "output_same": true, "rounds": 5, "reps": 6, "probe": "hotlut"}
+{"file": "csgo.lgf", "threads": 1, "before_ms": 44.22, "after_ms": 52.65, "ratio_median": 1.182, "ratio_min": 1.125, "ratio_max": 1.222, "output_same": true, "rounds": 5, "reps": 6, "probe": "hotlut"}
+{"file": "csgo.lgf", "threads": 4, "before_ms": 15.23, "after_ms": 17.59, "ratio_median": 1.155, "ratio_min": 1.117, "ratio_max": 1.179, "output_same": true, "rounds": 5, "reps": 6, "probe": "hotlut"}
+{"file": "neon8.lgf", "threads": 1, "before_ms": 41.71, "after_ms": 46.62, "ratio_median": 1.106, "ratio_min": 1.074, "ratio_max": 1.135, "output_same": true, "rounds": 5, "reps": 6, "probe": "hotlut"}
+{"file": "neon8.lgf", "threads": 4, "before_ms": 14.63, "after_ms": 16.02, "ratio_median": 1.092, "ratio_min": 1.075, "ratio_max": 1.121, "output_same": true, "rounds": 5, "reps": 6, "probe": "hotlut"}
+{"probe": "hotlut_mixed", "file": "mc3.lgf", "symbols": 20774052, "mixed": 1422210, "mixed_share": 0.0685}
+{"probe": "hotlut_mixed", "file": "bbb.lgf", "symbols": 14693542, "mixed": 1116209, "mixed_share": 0.076}
+{"probe": "hotlut_mixed", "file": "csgo.lgf", "symbols": 200042792, "mixed": 21961966, "mixed_share": 0.1098}
+{"probe": "hotlut_mixed", "file": "neon8.lgf", "symbols": 47325536, "mixed": 3502248, "mixed_share": 0.074}

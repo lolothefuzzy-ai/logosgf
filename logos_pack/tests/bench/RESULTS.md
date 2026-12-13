@@ -284,6 +284,20 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## S1 probes: keeping the symbol table hot (Dec 2026; spec §79, nothing built)
+
+Three patched copies of the S1 tree against S1 (`scripts/s1_lut_probes.py`, `results/s1_lut_probes.jsonl`;
+median after/before ratio over mc3, bbb, csgo, neon8; identical output in every run):
+
+| probe | 1 thread | 4 threads |
+|---|---|---|
+| decoder context in a 2 MiB huge page | 0.94–1.00× | 0.97–1.01× |
+| pool workers pinned to cores | 0.98–1.01× | 0.94–1.03× |
+| L1 first-level symbol table (64 blocks per context; 6.9–11.0% of symbols fall back) | 1.03–1.18× | 1.02–1.16× |
+
+The first two are within noise; the third is slower. The table's L2 reads are hidden by the four lockstep tile
+chains, so it is already hot enough.
+
 ## S1 built: base-layer decoder speed, output-identical (Dec 2026; spec §78)
 
 The 8-bit decoder (also the top 8 bits of 10-bit files) without any format or model change. Decoded pictures and

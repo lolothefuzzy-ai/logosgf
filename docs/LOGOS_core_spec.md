@@ -2992,3 +2992,32 @@ Code: `src/logos_pack.c`, `include/logos_pack.h` (`lp_decode_planes`), `src/lgf.
 - WASM build (no x86 intrinsics, so the scalar paths): identical to the native decode on 5 10-bit routes and 2 8-bit
   files.
 - `slut` after every change-only rewrite equals a full rebuild (debug build, all test files).
+
+## 79. Keeping the symbol table hot: three probes (measured, none built)
+
+The question (after S1): the decoder's symbol table `slut` (174 contexts × 4096 slots, 712 KiB, one byte per slot)
+is read once per symbol at a uniformly random slot of the context's row. Can it be made hotter, without any format
+or model change? Three probes, each on a patched copy of the S1 tree, timed against S1 with the S1 harness
+(alternating rounds, sum of per-frame minima, 5 rounds × 6 reps; `docs/bench/scripts/s1_lut_probes.py`, results
+`s1_lut_probes.jsonl`). Every variant decoded identical pictures.
+
+| probe | what | 1 thread | 4 threads |
+|---|---|---|---|
+| hugectx | decoder context (797 KiB, holds `slut`) 2 MiB-aligned + `MADV_HUGEPAGE`; huge page confirmed in `smaps` | 0.94–1.00× | 0.97–1.01× |
+| pin | pool worker *i* pinned to CPU *i*+1 (also tried with the caller on CPU 0: 0.99–1.00×) | 0.98–1.01× | 0.94–1.03× |
+| hotlut | two-level lookup: 64 one-byte blocks per context (11 KiB, L1-resident); a single-symbol block answers directly, a mixed block falls back to `slut` | 1.03–1.18× | 1.02–1.16× |
+
+(median ratio after / before per clip, mc3, bbb, csgo, neon8; VM noise is about ±8%, so hugectx and pin are neutral.)
+
+- **TLB:** neutral. 174 4 KiB pages fit the second-level TLB; one huge page removes misses that were not occurring.
+- **Core migration:** neutral. On an otherwise idle machine the scheduler already keeps the pool threads in place,
+  so each core's L2 keeps its copy of `slut` (712 KiB of a 2 MiB L2).
+- **L1 first level:** slower. 6.9–11.0% of symbols land in a mixed block (mc3 6.9%, bbb 7.6%, neon8 7.4%, csgo
+  11.0%). Those branches are data-random; their mispredicts cost more than the L2 latency the other 89–93% save.
+- Together with §78 (cum-compare: 99% fewer simulated L1 misses, slower), this closes the question: the `slut` L2
+  reads are not what limits the entropy loop. The four lockstep tile chains hide them. A faster loop needs fewer
+  instructions or mispredicts per symbol, not a hotter table.
+- The table *is* kept hot across frames already: S1's change-only rewrite stores only the slots whose symbol moved,
+  so the slice threads' cached lines stay valid between frames.
+- Nothing changes in the source. S2 (frames in flight with the tile store) remains the next speed step: the
+  measured idle time is in the slice phase (76–90% busy at 4 threads, 9 slices on 4 threads).
