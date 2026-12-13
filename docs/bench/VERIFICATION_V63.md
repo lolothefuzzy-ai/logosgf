@@ -1,6 +1,6 @@
 # LOGOS v6.3 Lossless Verification Report
 
-> **Version Branch:** `v6.3-lossless-verification` (local) · upstream `gem` (synced with `origin/main` through Spec §81).
+> **Version Branch:** `v6.3-lossless-verification` (local) · upstream `gem` (synced with `origin/main` through Spec §82).
 > **Note:** Separate verification document; does not modify existing READMEs or protocol docs.
 
 ## Verification Stack Summary (All Checks Run After Latest C11 Edit)
@@ -31,4 +31,4 @@
 6. **Odd-Width Bit-Grid Quotient Bucketing Verification (`collect_gf32_buckets.py`):**
    - Compiled & ran [gf_bucket_probe.c](scripts_v63/gf_bucket_probe.c), [gf_width_and_subsampling_probe.c](scripts_v63/gf_width_and_subsampling_probe.c), and [gf_native16_integration_probe.c](scripts_v63/gf_native16_integration_probe.c) under MSVC C11 (`/O2 /W4 /WX /std:c11`, `0` warnings).
    - Verified `100%` `memcmp == 0` active-bucket encode/decode round-trips, `Can4`/`Can16`/`Can10`/`3-Orbit` table bijections, exact disjointness (`hit[i] == 1`) of the `20×20` `5-Cross` lattice tiling, and emitted [data/gf32_bucket_results.json](data/gf32_bucket_results.json).
-   - Synced `gem` branch cleanly with `origin/main` (`bd1e617`, Spec §68–§81) with `0` overlapping files or conflicts.
+   - Synced `gem` branch cleanly with `origin/main` (`5d88225`, Spec §68–§82) with `0` overlapping files or conflicts.
