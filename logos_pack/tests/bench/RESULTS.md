@@ -284,6 +284,22 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## Static low-pair tables: compact coding (Dec 2026; spec §76, P5d step 0)
+
+Restart every 8 frames; bits per pair against the adaptive coder with the same restarts. Table period chosen per chunk
+(1, 2 or 8 frames). `results/lowpair_tables.jsonl`, `scripts/lowpair_tables.c`.
+
+| clip | raw 12-bit tables (bound) | compact (S3: precision choice, Elias-gamma differences, previous-table prior) |
+|---|---|---|
+| nocturne (360p) | +1.87% | +0.49% |
+| neon | +0.54% | +0.36% |
+| smithy | +0.55% | +0.04% (per-frame tables) |
+| cosmos | +0.24% | +0.07% |
+| sparkselevator, meridianshore, crowdrun | +0.0–0.3% | −0.04…+0.01% |
+
+What is left on neon and smithy is lost within-chunk adaptation, not table cost (the ideal static coder is already
+above adaptive there). Adaptive entropy coding of the table differences gains ≤ 0.0002 bits more, so S3 is the format.
+
 ## Flashed low-pair kernels (Dec 2026; spec §75, measured, not built)
 
 8×8 tiles whose whole low pair is zero, the previous frame's, or `hi >> 6`, filled with vector stores before the sample

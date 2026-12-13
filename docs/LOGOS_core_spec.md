@@ -2594,3 +2594,63 @@ A context's most likely symbol cannot be flashed: each sample's context needs th
 - SIMD for the data-parallel parts.
 - Decoder pipeline with chunk workers.
 - Measure compact table coding first.
+
+## 76. Static low-pair tables: compact coding (P5d step 0, measured)
+
+The static tables of §74–75 must be sent: one resolved table per fine context (2048 per plane), per table period. §74
+assumed raw 12-bit tables (1 bit per context + 36 bits per sent table), a bound of +0.1–1.1%. Real, decodable table
+codes were measured. All choices are encoder enumeration (smallest data + table bits); there is no weighting. Data:
+`results/lowpair_tables.jsonl`. Script: `scripts/lowpair_tables.c`.
+
+**Schemes** (per plane and table period):
+- **S0, raw:** the §74 bound.
+- **S1, chosen precision:**
+  - Each fine context picks one of: unused (no samples), coarse fallback, or its own table at precision 2^b
+    (b = 3–12, raw 3b bits).
+  - Coarse tables pick b the same way, rebuilt from the contexts that fall back (3 rounds).
+  - Mode symbols cost their two-pass entropy + ½ log2 n per used mode.
+- **S2:** S1 with each table sent as Elias-gamma differences from a prior at the same precision:
+  - fine: its coarse table;
+  - coarse: one of 8 relative-state tables (8 × 36 bits).
+- **S3:** S2, plus:
+  - a fine context may use the previous table of the same restart chunk as prior (+1 bit), or reuse it as is;
+  - tables never reach across a restart (chunks stay independent).
+- **S4:** S3 with the differences costed as an adaptive entropy coder (two-pass entropy + ½ log2 n per used value).
+
+**Bits per pair, restart every 8 frames** (10 frames; 4K: 4), table period 8 / 2 / 1 frames; adaptive = the coder as
+built with the same restarts:
+
+| clip | adaptive | ideal (no table), period 8 | S0 | S2 | S3 | S4 | S3, best period |
+|---|---|---|---|---|---|---|---|
+| carmixed | 0.0014 | 0.0000 | 0.0017 | 0.0010 | 0.0010 | 0.0010 | 0.0010 (8) |
+| nocturne | 1.3300 | 1.3233 | 1.3549 | 1.3366 | 1.3366 | 1.3365 | +0.49% (8) |
+| neon | 1.2491 | 1.2514 | 1.2559 | 1.2537 | 1.2537 | 1.2536 | +0.36% (8 or 2) |
+| cosmos | 1.7979 | 1.7969 | 1.8022 | 1.7993 | 1.7993 | 1.7992 | +0.07% (8) |
+| smithy | 1.9129 | 1.9180 | 1.9235 | 1.9203 | 1.9203 | 1.9203 | **+0.04% (1)** |
+| sparkselevator | 1.9440 | 1.9414 | 1.9493 | 1.9443 | 1.9443 | 1.9442 | +0.01% (8) |
+| meridianshore | 1.8281 | 1.8275 | 1.8284 | 1.8279 | 1.8279 | 1.8279 | −0.01% (8) |
+| crowdrun | 1.9985 | 1.9974 | 1.9986 | 1.9978 | 1.9978 | 1.9978 | −0.04% (8) |
+
+- **Table cost:** bounded by the raw tables at +0.1–1.1%; with compact coding, the static coder is −0.04…+0.49% against
+  the adaptive coder (low-pair bits; about half that on the file).
+- **Table period:** depends on content, so the encoder picks it per chunk by enumeration.
+  - Per-frame tables help smithy (+0.39% → +0.04%).
+  - They hurt small frames (nocturne +1.49%).
+- **Scheme:** S4 gains ≤ 0.0002 bits over S3, so S3 is the format: Elias-gamma differences, coarse or previous-table
+  prior, a "reuse" mode.
+- **What is left is model loss, not table cost.** On neon and smithy, even the ideal static coder with period 8 is
+  above adaptive (1.2514 vs 1.2491; 1.9180 vs 1.9129). Within-chunk adaptation is worth 0.2–0.4% there.
+  - Kernel tiles (§75) recover more than that on neon (−1.3%).
+- **P5d against P5c as built** (restart every 8 + static tables, before kernels and cut restarts):
+  - neon +0.46%, smithy +0.50%, nocturne +0.82%, cosmos +0.10%, the others within ±0.04%;
+  - in exchange, low-pair decode about 1.8× faster per sample, plus chunk parallelism.
+  - Cuts: −3.5% (§74). Kernels: carmixed and neon (§75).
+
+**Table format chosen for P5d** (per plane, at each table change):
+- 8 relative-state tables, 12-bit.
+- Per coarse context: precision class (unused, or b = 3–12), then 3 Elias-gamma differences against its
+  relative-state table.
+- Per fine context: mode (unused / coarse / reuse previous / own at b with prior coarse or previous), then 3
+  Elias-gamma differences.
+- Modes and precision classes are adaptively coded.
+- A table holds until the next table change (encoder: period 1, 2 or 8 frames by enumeration) or the next restart.
