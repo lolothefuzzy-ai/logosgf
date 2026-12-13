@@ -6,7 +6,9 @@
 #include <immintrin.h>
 #endif
 
+#if !defined(__AVX2__)
 static inline uint8_t zz8_enc_s(int8_t d)  { return (uint8_t)(((uint8_t)d << 1) ^ (uint8_t)(d >> 7)); }
+#endif
 static inline uint8_t zz8_dec_s(uint8_t z) { return (uint8_t)((z >> 1) ^ (uint8_t)(-(int8_t)(z & 1u))); }
 
 /* Precomputed GF(16) multiplication table (x^4 + x + 1 = 0x13), 256 bytes = 16 x 16B vpshufb vectors */

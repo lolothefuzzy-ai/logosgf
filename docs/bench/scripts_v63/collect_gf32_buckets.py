@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """
 Compile and run the three C11 odd-width / group-quotient probes in scripts_v63/
-with MSVC (/O2 /W4 /WX /std:c11) into a temporary directory and write verified
-JSON outputs to docs/bench/data/gf32_bucket_results.json.
+using C11 strict flags (-Wall -Wextra -Werror -std=c11 on GCC/Clang; /W4 /WX on MSVC)
+into a temporary directory and write verified JSON outputs to
+docs/bench/data/gf32_bucket_results.json.
+
+Usage:
+  python collect_gf32_buckets.py [--clips-dir DIR] [--telemetry FILE]
+Or set LOGOS_CLIPS_DIR environment variable (expects .y4m sequences).
 """
 
+import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
@@ -18,39 +24,65 @@ BENCH_DIR = SCRIPTS_DIR.parent
 DATA_DIR = BENCH_DIR / "data"
 REPO_ROOT = BENCH_DIR.parent.parent
 
-DEFAULT_CLIPS = Path(
-    r"C:\Users\Nauti\.gemini\antigravity\brain\4d12581c-3432-4e48-a361-e4df05a8e4e5\scratch\public_clips"
-)
-DEFAULT_TEL = REPO_ROOT / "code" / "codec" / "test_inputs" / "telemetry_16b.bin"
-if not DEFAULT_TEL.exists():
-    DEFAULT_TEL = REPO_ROOT / "logos_codec" / "test_inputs" / "telemetry_16b.bin"
+DEFAULT_CLIPS = Path(os.environ.get("LOGOS_CLIPS_DIR", str(SCRIPTS_DIR / "public_clips")))
+DEFAULT_TEL = Path(os.environ.get("LOGOS_TELEMETRY_BIN", str(REPO_ROOT / "logos_codec" / "test_inputs" / "telemetry_16b.bin")))
+if not DEFAULT_TEL.exists() and (REPO_ROOT / "code" / "codec" / "test_inputs" / "telemetry_16b.bin").exists():
+    DEFAULT_TEL = REPO_ROOT / "code" / "codec" / "test_inputs" / "telemetry_16b.bin"
 
 VCVARS = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat")
 
 
 def compile_and_run(c_file: Path, build_dir: Path, args: list[str]) -> str:
-    exe = build_dir / (c_file.stem + ".exe")
-    obj = build_dir / (c_file.stem + ".obj")
-    bat = build_dir / (c_file.stem + ".bat")
-    arg_str = " ".join(f'"{a}"' for a in args)
-    bat.write_text(
-        f'@echo off\r\n'
-        f'call "{VCVARS}" x64 >nul\r\n'
-        f'if errorlevel 1 exit /b 1\r\n'
-        f'cl /nologo /O2 /W4 /WX /std:c11 /Fe:"{exe}" /Fo:"{obj}" "{c_file}"\r\n'
-        f'if errorlevel 1 exit /b 1\r\n'
-        f'"{exe}" {arg_str}\r\n',
-        encoding="utf-8",
-    )
-    res = subprocess.run(["cmd", "/c", str(bat)], capture_output=True, text=True)
+    exe = build_dir / (c_file.stem + (".exe" if os.name == "nt" else ""))
+    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if cc and os.name != "nt":
+        subprocess.run(
+            [cc, "-O3", "-Wall", "-Wextra", "-Werror", "-std=c11", str(c_file), "-o", str(exe)],
+            check=True,
+        )
+        res = subprocess.run([str(exe), *args], capture_output=True, text=True)
+    elif os.name == "nt" and VCVARS.exists():
+        obj = build_dir / (c_file.stem + ".obj")
+        bat = build_dir / (c_file.stem + ".bat")
+        arg_str = " ".join(f'"{a}"' for a in args)
+        bat.write_text(
+            f'@echo off\r\n'
+            f'call "{VCVARS}" x64 >nul\r\n'
+            f'if errorlevel 1 exit /b 1\r\n'
+            f'cl /nologo /O2 /W4 /WX /std:c11 /Fe:"{exe}" /Fo:"{obj}" "{c_file}"\r\n'
+            f'if errorlevel 1 exit /b 1\r\n'
+            f'"{exe}" {arg_str}\r\n',
+            encoding="utf-8",
+        )
+        res = subprocess.run(["cmd", "/c", str(bat)], capture_output=True, text=True)
+    elif cc:
+        subprocess.run(
+            [cc, "-O3", "-Wall", "-Wextra", "-Werror", "-std=c11", str(c_file), "-o", str(exe)],
+            check=True,
+        )
+        res = subprocess.run([str(exe), *args], capture_output=True, text=True)
+    else:
+        raise RuntimeError("No C11 compiler found (set CC or install gcc/clang/MSVC BuildTools)")
+
     if res.returncode != 0:
         raise RuntimeError(f"Failed {c_file.name} (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
     return res.stdout
 
 
 def main():
-    clips_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_CLIPS
-    tel_path = Path(sys.argv[2]) if len(sys.argv) > 2 else DEFAULT_TEL
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--clips-dir", type=Path, default=DEFAULT_CLIPS)
+    ap.add_argument("--telemetry", type=Path, default=DEFAULT_TEL)
+    ns = ap.parse_args()
+
+    clips_dir = ns.clips_dir
+    tel_path = ns.telemetry
+    if not clips_dir.exists():
+        raise FileNotFoundError(
+            f"Clips directory not found: {clips_dir}. Pass --clips-dir or set LOGOS_CLIPS_DIR "
+            "(expects Debugging_1920x1080_420.y4m, MobileScreen_1078x2220_420.y4m, "
+            "Wikipedia_1920x1080_420.y4m, NoiseOcean_1920x1080_420.y4m, DucksTakeOff_1280x720_444.y4m)."
+        )
 
     with tempfile.TemporaryDirectory() as tmp:
         bdir = Path(tmp)
@@ -61,7 +93,7 @@ def main():
         out_nat = compile_and_run(SCRIPTS_DIR / "gf_native16_integration_probe.c", bdir, [str(clips_dir)])
 
     data = {
-        "compiler": "MSVC C11 /O2 /W4 /WX",
+        "compiler": "C11 -Wall -Wextra -Werror / MSVC /O2 /W4 /WX",
         "width_sweep_8x40": [],
         "width_sweep_8x24": [],
         "lattice_20x20": [],
@@ -73,7 +105,6 @@ def main():
         "decode_throughput_1t": {},
     }
 
-    # Parse width_sweep_8x40 & 8x24 & 20x20 & telemetry & yuv444 & speed
     re_8x40 = re.compile(
         r"\[(?P<clip>\S+) \| 8x40 \| (?P<mode>\w+)\s*\] R1-BP=\s*(?P<r1>[0-9.]+)% \| 1x2=\s*(?P<w2>[0-9.]+)% \| 1x4=\s*(?P<w4>[0-9.]+)% \| 2x2=\s*(?P<w2x2>[0-9.]+)% \| 1x5\(GF32\)=\s*(?P<w5>[0-9.]+)% \| Can16\+R1\+M=\s*(?P<c16>[0-9.]+)% \| 1x8=\s*(?P<w8>[0-9.]+)%"
     )
@@ -117,7 +148,6 @@ def main():
         ):
             data["decode_throughput_1t"] = {"bench_mb": float(m["mb"]), "dec_mbs": float(m["mbs"])}
 
-    # Parse gf_bucket_probe.c (8x30 GRAY & 12x20 GRAY + MED Rice)
     cur_clip = None
     cur_mode = None
     lines_b = out_bucket.splitlines()
@@ -146,7 +176,6 @@ def main():
                 "hybrid_bytes": int(m["hb"]), "hybrid_pct": float(m["hp"]), "saved_bytes": int(m["sb"]),
             })
 
-    # Parse native 16x16 integration probe
     lines_n = out_nat.splitlines()
     for i, ln in enumerate(lines_n):
         if m := re.match(r"\[(?P<clip>\S+) \| Native 16x16\]", ln):

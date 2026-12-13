@@ -1,5 +1,5 @@
 {
-  "compiler": "MSVC C11 /O2 /W4 /WX",
+  "compiler": "C11 -Wall -Wextra -Werror / MSVC /O2 /W4 /WX",
   "width_sweep_8x40": [
     {
       "clip": "Debugging_Y",
@@ -401,6 +401,6 @@
   },
   "decode_throughput_1t": {
     "bench_mb": 57.2,
-    "dec_mbs": 650.2
+    "dec_mbs": 665.4
   }
 }

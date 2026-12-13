@@ -7,6 +7,10 @@
  * 4x(4x16), 4x(16x4)} on real video frames/planes with full bit-exact decode!
  */
 
+#if !defined(_MSC_VER) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>

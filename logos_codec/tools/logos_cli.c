@@ -1,5 +1,5 @@
-#ifndef _WIN32
-#define _POSIX_C_SOURCE 199309L
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
 #endif
 #include "../src/core/compat.h"
 #include "logos_codec.h"

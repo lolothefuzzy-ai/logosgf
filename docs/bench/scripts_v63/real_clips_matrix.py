@@ -275,13 +275,14 @@ def run_rect_gf_ab(clip_name: str, w: int, h: int, fmt: int, frame0: bytes):
 def main():
     print(f"LOGOS Real-Clip Matrix | SIMD ISA: {LIB.logos_simd_isa_name().decode('ascii')}")
 
+    local_dir = Path(os.environ.get("LOGOS_LOCAL_CLIPS_DIR", str(Path(__file__).resolve().parent / "local_clips")))
     clip_specs = [
-        ("Hades_1080p60_Game", r"C:\Users\Nauti\Videos\gyg\Hades - 2022.02.07 21.58.05.mp4", "00:00:05", 1920, 1080, 20, "nv12", PIX_NV12),
-        ("OBS_Capture_1080p60", r"C:\Users\Nauti\Videos\2022-01-20 12-50-44.mkv", "00:00:05", 1920, 1080, 20, "nv12", PIX_NV12),
-        ("MobileRec_1280x590_RGB", r"C:\Users\Nauti\Downloads\17.12.2025_18.32.44_REC.mp4", "00:00:03", 1280, 590, 20, "rgb24", PIX_RGB24),
-        ("Polyrhythm_1280x586_RGB", r"C:\Users\Nauti\Downloads\Polyrhythm.mp4", "00:00:05", 1280, 586, 20, "rgb24", PIX_RGB24),
-        ("HighNoiseStream_1080p", r"C:\Users\Nauti\Downloads\2xScalingLiveStreamHighNoise.webm", "00:00:02", 1920, 1080, 16, "nv12", PIX_NV12),
-        ("ChemLab_720p_Camera", r"C:\Users\Nauti\Downloads\Tech\Chem lab\chem lab.mp4", "00:00:05", 1280, 720, 20, "nv12", PIX_NV12),
+        ("Hades_1080p60_Game", str(local_dir / "hades_1080p60.mp4"), "00:00:05", 1920, 1080, 20, "nv12", PIX_NV12),
+        ("OBS_Capture_1080p60", str(local_dir / "obs_capture_1080p60.mkv"), "00:00:05", 1920, 1080, 20, "nv12", PIX_NV12),
+        ("MobileRec_1280x590_RGB", str(local_dir / "mobile_rec_1280x590.mp4"), "00:00:03", 1280, 590, 20, "rgb24", PIX_RGB24),
+        ("Polyrhythm_1280x586_RGB", str(local_dir / "polyrhythm_1280x586.mp4"), "00:00:05", 1280, 586, 20, "rgb24", PIX_RGB24),
+        ("HighNoiseStream_1080p", str(local_dir / "high_noise_1080p.webm"), "00:00:02", 1920, 1080, 16, "nv12", PIX_NV12),
+        ("ChemLab_720p_Camera", str(local_dir / "chem_lab_720p.mp4"), "00:00:05", 1280, 720, 20, "nv12", PIX_NV12),
     ]
 
     configs = [
