@@ -2371,3 +2371,104 @@ Gradients and smithy prefer faster adaptation; grain prefers slower. 4096 is wit
 - (b) Per-frame static tables from the carried counts with interleaved rANS, like the 8-bit layer. This loses
   within-frame adaptation; measure first (§72: cold vs warm 1–3% on gradients).
 - (c) Slices within a plane, each starting from the frame's tables. This changes the model; measure first.
+
+## 74. 10-bit decode speed: overlap, chunks and scene tables (measured, not built)
+
+PREFLIGHT C13: 10-bit files decode at 0.35–0.45× the speed of their top 8 bits (§73). The low pair of one 1080p plane is
+about 40 ms of serial work per frame. Three ideas were measured: overlap frames, chunk frames, and freeze the tables
+per scene ("a scene holds its low-bit statistics; update on a scene change"). Data: `results/lowpair_overlap.jsonl`,
+`results/lowpair_chunk.jsonl`, `results/lowpair_static_dec.jsonl`, `results/lowpair_fast_dec.jsonl`. Scripts:
+`scripts/lowpair_overlap.{sh,c}`, `scripts/lowpair_chunk.c`, `scripts/lowpair_static_dec.c`,
+`scripts/lowpair_fast_dec.c`.
+
+**Reasoning check.** The low bits themselves rarely repeat across frames: grain is about 2.0 bits per pair, close to
+noise. Where they do repeat (static areas), the skip-linked "low pair unchanged" flag already takes them (carmixed:
+0.001 bits per pair). What holds within a scene is their statistics. So chunking can buy speed, not size, except at
+scene cuts (below).
+
+**1. Overlap (no format change).** The base layer of frame t+1 and the low pair of frame t share no data. A 2-stage
+pipeline (base on its own thread, low pair in frame order) was measured against serial decode. Output was identical in
+every run.
+
+| file | serial fps (4 threads) | base / low ms per frame | pipelined fps | speedup (4 threads) | speedup (1 thread per stage) |
+|---|---|---|---|---|---|
+| neon 1080p 4:4:4 | 12.0 | 27.9 / 41.6 | 15.6 | 1.30 | 1.43 |
+| neon 1080p 4:2:0 | 13.8 | 26.9 / 38.6 | 20.3 | 1.47 | 1.80 |
+| nocturne 360p 4:4:4 | 86.5 | 4.5 / 5.5 | 111.0 | 1.28 | 1.35 |
+| nocturne 360p 4:2:0 | 113.1 | 3.9 / 4.2 | 185.4 | 1.64 | 1.65 |
+| crowdrun 4K 4:4:4 | 3.0 | 111.7 / 165.8 | 3.6 | 1.20 | 1.37 |
+| crowdrun 4K 4:2:0 | 3.2 | 117.5 / 164.9 | 4.5 | 1.40 | 1.58 |
+
+- The low stage is now the limit.
+- On 4:4:4, the 3 low-pair planes and the base threads also contend for the 4 cores.
+
+**2. Chunks: restart the low pair every N frames, base unchanged.** A restart ("low key") resets the low-pair tables and
+drops the previous-frame pair and the copy flags for one frame. The base layer stays inter-coded. Frames in different
+chunks then decode their low pairs independently, on different cores. Measured with the real coder (bits per pair; A0 =
+as built, restart only at frame 0):
+
+| clip | A0 | every 8 | every 4 | every 2 | every frame |
+|---|---|---|---|---|---|
+| neon | 1.2478 | +0.1% | +0.2% | +0.5% | +0.8% |
+| smithy | 1.9041 | +0.5% | +1.0% | +2.1% | +3.2% |
+| nocturne | 1.3256 | +0.3% | +0.7% | +1.3% | +1.8% |
+| cosmos | 1.7975 | +0.0% | +0.0% | +0.1% | +0.0% |
+| sparkselevator | 1.9435 | +0.0% | +0.1% | +0.1% | +0.0% |
+| carmixed | 0.0013 | +0.0001 | +0.0001 | +0.0003 | +0.0007 |
+
+- Chunks of 8 cost at most 0.5% of the low-pair bits, which is at most 0.25% of the file (the low pair is about half
+  of a 10-bit file).
+- **Scene cuts:** a cut clip was built from neon → smithy → carmixed → neon, 4 frames each.
+  - Adaptive, no restart (as built): 1.1434.
+  - **Restart at each cut: 1.1034 (−3.5%).**
+  - Tables and the previous pair from another scene cost more than starting cold. Restarting at cuts is a gain in any
+    design.
+- **Core budget** (1 thread per stage, per 1080p frame; base + low): neon 4:4:4 66 + 115 ms, neon 4:2:0 62 + 59 ms.
+  - With overlap and chunks spread over 4 cores: about 22 fps (4:4:4) and 33 fps (4:2:0). Today: 12.0 and 13.8.
+    Top 8 bits alone: 36 and 37 fps.
+  - More cores scale further, because chunks are independent.
+
+**3. Static tables per scene (two-pass, table sent).** Per chunk, tables are built from the chunk's own counts:
+- quantised to 12 bits;
+- fine table where it holds ≥ 64 samples, else the coarse table built from those samples;
+- sent with an upper-bound cost of 1 bit per context plus 36 bits per used context.
+
+| clip | one table per scene (10 frames) | one table per frame | lagged (earlier frames' counts, nothing sent) |
+|---|---|---|---|
+| neon | +0.4% | +1.5% | +3.3% |
+| smithy | +0.5% | +1.0% | +0.8% |
+| nocturne | +1.1% | +8.0% | +3.9% |
+| cosmos | +0.1% | +1.2% | +0.9% |
+| sparkselevator | +0.1% | +1.5% | +0.2% |
+
+- Cut clip:
+  - one table per scene, restarted at cuts: 1.1107 (+0.7% vs the adaptive coder restarted at cuts);
+  - one table across all scenes: 1.2610 (+10%).
+- The scene idea holds for compression: per-scene tables are close to adaptive, and a cut must update them.
+- The lagged variant loses because frame 0 has no previous pair, so frame 1's contexts start empty. Fixable, but not
+  needed (below).
+
+**4. Where the decode time goes (1080p plane, ns per sample, one thread).**
+- Adaptive (as built): 18.5–20.2.
+- Static tables, same contexts, total 4096, so `range >> 12` and no updates: 18.1–20.4. **No gain.**
+- Static tables with K row coders on a diagonal (independent chains): K=2 16.7, K=4 16.7, K=8 18.0 on neon; within 4%
+  on smithy and cosmos. **No useful gain.**
+- Adaptive with a leaner loop (same format, output identical): 14.2–17.9, a 7–12% gain.
+  - The loop precomputes the 10-bit up row, the top 8 bits × 4 and the tile's table base, peels off the borders, and
+    handles copied tiles as runs.
+- carmixed (almost no entropy) still takes 14–15 ns.
+- So the time is neither in the range coder's arithmetic nor in the table updates. It is the per-sample dependency
+  chain: neighbours → MED → context → table → symbol → next neighbour, plus the table entry written by the previous
+  sample in the same context. Freezing the tables removes only the second part, and the measurement shows it was not
+  the limit.
+
+**Decision (proposed build, P5d).**
+- **Format:** flags byte bit 1 = "low-pair restart". The low pair resets as on a keyframe; the base continues.
+- **Encoder:** restart every 8 frames (≤ 0.5% of low-pair bits) and at scene cuts (−3.5% on the cut clip).
+  - Cut choice by enumeration: code the low pair both ways and keep the smaller.
+  - To keep encode time, try it only when the base record grows past a fixed ratio over the previous frame.
+  - Measure the gate first.
+- **Decoder:** the base stage on its own thread, then low-pair chunks on a worker pool, in frame order at the output.
+  - This needs a push/pull API with a few frames of lookahead (CLI, server, WASM worker).
+  - Plus the leaner loop (7–12%, no format change).
+- **Not built:** static per-scene tables (no speed gain, +0.1–1.1%) and interleaved row coders (no gain).

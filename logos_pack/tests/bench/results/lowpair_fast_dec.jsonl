@@ -1,0 +1,4 @@
+{"clip":"neon","plane":1,"decode_ns":18.48,"fast_ns":16.43,"activity_ns":1.53,"identical":true}
+{"clip":"smithy","plane":1,"decode_ns":20.23,"fast_ns":17.88,"activity_ns":1.81,"identical":true}
+{"clip":"cosmos","plane":1,"decode_ns":19.38,"fast_ns":17.55,"activity_ns":1.56,"identical":true}
+{"clip":"carmixed","plane":1,"decode_ns":15.20,"fast_ns":14.20,"activity_ns":1.65,"identical":true}

@@ -284,6 +284,23 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## 10-bit decode speed: overlap, chunks, scene tables (Dec 2026; spec §74, measured, not built)
+
+PREFLIGHT C13. Full tables in spec §74. `results/lowpair_{overlap,chunk,static_dec,fast_dec}.jsonl`;
+`scripts/lowpair_overlap.{sh,c}`, `scripts/lowpair_{chunk,static_dec,fast_dec}.c`.
+
+| idea | result |
+|---|---|
+| Overlap: base of frame t+1 while the low pair of t decodes (no format change) | 1.20–1.64× at 4 threads, 1.35–1.80× with 1 thread per stage; output identical. The low stage is then the limit |
+| Low-pair restart every N frames (base unchanged): chunks decode on separate cores | N = 8: +0.0–0.5% low-pair bits; N = 4: +0.0–1.0%. 4-core budget: about 22 fps 1080p 4:4:4, 33 fps 4:2:0 (today 12.0 / 13.8; top 8 alone 36 / 37) |
+| Restart at scene cuts (neon → smithy → carmixed → neon, 4 frames each) | **−3.5%** low-pair bits against the coder as built |
+| Static two-pass tables per scene (table sent) | +0.1–1.1% (per frame: +1.0–8.0%; one table across scenes: +10%) |
+| Decoder: static tables / static + K interleaved row coders | No speed gain (18.1–20.4 vs 18.5–20.2 ns per sample; K = 2–8: at most −10%) |
+| Decoder: leaner adaptive loop (same format) | 7–12% faster, output identical |
+
+Proposed P5d: a low-pair restart bit (every 8 frames and at cuts), a decoder pipeline with chunk workers, and the leaner
+loop. Static scene tables are not built.
+
 ## P5c built: 10-bit sources stored losslessly (Dec 2026; spec §73)
 
 `lgf encode` now keeps all 10 bits of 10-bit YUV and gray sources: the top 8 bits through the 8-bit codec, the low

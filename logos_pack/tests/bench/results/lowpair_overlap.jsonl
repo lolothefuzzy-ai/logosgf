@@ -1,0 +1,12 @@
+{"file":"neon_444.lgf","threads":4,"frames":10,"serial_fps":12.02,"base_ms":27.9,"low_ms":41.6,"pipe_fps":15.59,"speedup":1.30,"identical":true}
+{"file":"neon_420.lgf","threads":4,"frames":10,"serial_fps":13.83,"base_ms":26.9,"low_ms":38.6,"pipe_fps":20.32,"speedup":1.47,"identical":true}
+{"file":"nocturne_444.lgf","threads":4,"frames":10,"serial_fps":86.52,"base_ms":4.5,"low_ms":5.5,"pipe_fps":111.04,"speedup":1.28,"identical":true}
+{"file":"nocturne_420.lgf","threads":4,"frames":10,"serial_fps":113.13,"base_ms":3.9,"low_ms":4.2,"pipe_fps":185.43,"speedup":1.64,"identical":true}
+{"file":"crowdrun_444.lgf","threads":4,"frames":4,"serial_fps":3.01,"base_ms":111.7,"low_ms":165.8,"pipe_fps":3.61,"speedup":1.20,"identical":true}
+{"file":"crowdrun_420.lgf","threads":4,"frames":4,"serial_fps":3.22,"base_ms":117.5,"low_ms":164.9,"pipe_fps":4.52,"speedup":1.40,"identical":true}
+{"file":"neon_444.lgf","threads":1,"frames":10,"serial_fps":5.15,"base_ms":65.6,"low_ms":114.6,"pipe_fps":7.36,"speedup":1.43,"identical":true}
+{"file":"neon_420.lgf","threads":1,"frames":10,"serial_fps":7.84,"base_ms":61.5,"low_ms":59.1,"pipe_fps":14.12,"speedup":1.80,"identical":true}
+{"file":"nocturne_444.lgf","threads":1,"frames":10,"serial_fps":47.11,"base_ms":6.4,"low_ms":13.3,"pipe_fps":63.77,"speedup":1.35,"identical":true}
+{"file":"nocturne_420.lgf","threads":1,"frames":10,"serial_fps":76.20,"base_ms":5.9,"low_ms":6.5,"pipe_fps":125.65,"speedup":1.65,"identical":true}
+{"file":"crowdrun_444.lgf","threads":1,"frames":4,"serial_fps":1.20,"base_ms":315.4,"low_ms":464.6,"pipe_fps":1.64,"speedup":1.37,"identical":true}
+{"file":"crowdrun_420.lgf","threads":1,"frames":4,"serial_fps":1.79,"base_ms":293.1,"low_ms":237.1,"pipe_fps":2.83,"speedup":1.58,"identical":true}
