@@ -33,6 +33,7 @@ both sides code on parallel threads.
 | Native layouts (`.lgf` v2) | The container stores the source's pixel format: planar YUV as a luma and a chroma stream, 4:4:4 as U,Y,V, gray; colour tags kept; the player converts for display only | §68, §71 |
 | 10-bit (`.lgf` v3) | Top 8 bits through this codec; the low 2 bits as one 4-symbol state, adaptive range coder, table keyed by tile activity × previous-frame pair × relative state (`src/lowpair.c`); "low pair unchanged" tile flag; raw fallback per plane | §69, §72, §73 |
 | 10-bit decode (`.lgf` v4) | Static low-pair tables per context (compact table records, chosen per frame), speculative next contexts, 8×8 kernel tiles (zero / previous frame / top 8 bits >> 6), planes in bands that decode on worker threads, base of frame t+1 decoded while the low pair of t decodes (`src/lowpair4.c`, `lgf_codec_push`); v3 files still decode | §74–77 |
+| Decoder speed (S1) | Slice jobs write the output planes; tile-store update in parallel passes, in huge pages; SIMD reconstruction; the symbol table rewritten only where it changed. No format change, output identical | §78 |
 | Memory cap | Counted decoder allocations against `mem_limit` (default 1 GiB); `LP_E_MEMLIMIT` instead of allocating. `lp_decode_mem` / `lp_frame_info` size a stream first | §62 |
 | Frame-parallel batches | `lp_encode_frames` / `lp_decode_frames`. Runs only with history and panel off (AUDIT_V1 5.3) | §29–34 |
 | Encoder speed | Cost cache for the G channel; `fast = 1` preset | RESULTS § V1 |

@@ -1,4 +1,7 @@
 /* logos_pack.c — reference implementation v0.10-dev (bitstream version 10), see include/logos_pack.h */
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE /* posix_memalign, madvise (the tile store in huge pages) */
+#endif
 #include "logos_pack.h"
 
 #include <limits.h>
@@ -8,6 +11,9 @@
 #endif
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #if defined(__SSE2__)
 #include <emmintrin.h>
@@ -120,6 +126,8 @@ struct lp_ctx {
     const uint8_t *cpyp;      /* the bitmap recon uses (own cpy, or the batch's row for this frame) */
     int dmg_ok;               /* the last call was a successful lp_decode_damage */
     int dmg_out;              /* lp_decode_damage: the output buffer holds the previous output, write changed tiles */
+    uint8_t *pl_out[3];       /* lp_decode_planes: channel k of each pixel goes to pl_out[k] (NULL = not written) */
+    int pl_on;
     uint32_t (*wcnt)[NCTX][16]; /* decoder: per-slice symbol counts */
     struct enc_slice_s *es;   /* encoder: per-slice state */
     struct enc_job_s *ejobs;  /* encoder: slice jobs */
@@ -134,6 +142,7 @@ struct lp_ctx {
     uint32_t cnt[NCTX][16];     /* v0.7 model: symbol counts per context */
     uint16_t freq[NCTX][16], cum[NCTX][17], cost[NCTX][16];
     uint8_t slut[NCTX][4096];   /* decoder: symbol of every slot (PTOT), rebuilt with the context's table */
+    uint16_t scum[NCTX][17];    /* decoder: the cum that slut holds now (all 0 = nothing written yet) */
     uint8_t slot0[NCTX][64];    /* decoder: first symbol whose range reaches slot block (slot >> 6) */
     uint32_t fc[NCTX][16];     /* symbol counts of the current frame */
     uint32_t pend[LP_DELAY][NCTX][16]; /* counts of the last LP_DELAY frames, not yet in cnt */
@@ -174,7 +183,9 @@ static inline int bitlen8(unsigned v) { return v ? 32 - __builtin_clz(v) : 0; }
 #else
 static inline int bitlen8(unsigned v) { int n = 0; while (v) { n++; v >>= 1; } return n; }
 #endif
+#if !defined(__SSSE3__) /* the SSSE3 build unzigzags 16 at a time (res_ev_row) */
 static inline uint8_t unzz(uint8_t z) { return (uint8_t)((z >> 1) ^ (uint8_t)(-(int)(z & 1))); }
+#endif
 static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 /* ---------------- 16-value bitplane pack ---------------- */
@@ -370,6 +381,21 @@ static void *mx(lp_ctx *c, size_t n, int zero, int kind) {
     if (kind == MX_CHK) { c->mem += n; *c->mtot += n; } else c->emem += n;
     return p;
 }
+/* the tile store (hcap x 768 B, 96 MiB at hist 17): on Linux in 2 MiB-aligned memory marked for transparent huge pages.
+   It fills as a ring over the first frames; with 4 KiB pages every new page of it is a fault (most of the store update
+   time until the ring wraps), and its random reads (history fetches) miss the TLB. Freed with free(). */
+static void *mx_store(lp_ctx *c, size_t n) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (n > c->mlimit || *c->mtot > c->mlimit - n) { c->err = LP_E_MEMLIMIT; return NULL; }
+    void *p = NULL;
+    if (posix_memalign(&p, (size_t)1 << 21, n)) { c->err = LP_E_NOMEM; return NULL; }
+    (void)madvise(p, n, MADV_HUGEPAGE); /* advice only: without it (or if refused) the store works the same */
+    c->mem += n; *c->mtot += n;
+    return p;
+#else
+    return mx(c, n, 0, MX_CHK);
+#endif
+}
 static void hist_free(lp_ctx *c) { c->mem -= c->hmem; *c->mtot -= c->hmem; c->hmem = 0; free(c->hpix); free(c->hkeys); free(c->hnext); free(c->hhead); free(c->hfr); c->hpix = NULL; c->hkeys = NULL; c->hnext = c->hhead = c->hfr = NULL; c->hlog = 0; c->hcap = 0; }
 static void hist_reset(lp_ctx *c) {
     if (!c->hlog) return;
@@ -384,7 +410,7 @@ static int hist_alloc(lp_ctx *c, int lg) {
     if (lg < 8 || lg > 20) return 0;
     const size_t m0 = c->mem;
     c->hlog = lg; c->hcap = 1u << lg;
-    c->hpix = (uint8_t *)mx(c, (size_t)c->hcap * T * TROW, 0, MX_CHK);
+    c->hpix = (uint8_t *)mx_store(c, (size_t)c->hcap * T * TROW);
     c->hkeys = c->hpix ? (uint64_t *)mx(c, (size_t)c->hcap * sizeof *c->hkeys, 0, MX_CHK) : NULL;
     c->hnext = c->hkeys ? (uint32_t *)mx(c, (size_t)c->hcap * 4, 0, MX_CHK) : NULL; c->hhead = c->hnext ? (uint32_t *)mx(c, (size_t)c->hcap * 4, 0, MX_CHK) : NULL;
     c->hfr = c->hhead ? (uint32_t *)mx(c, (size_t)c->hcap * 4, 0, MX_CHK) : NULL;
@@ -405,35 +431,29 @@ static void hist_unlink(lp_ctx *c, uint32_t s) {
     while (*pp != s) pp = &c->hnext[*pp];
     *pp = c->hnext[s]; c->hkeys[s] = 0;
 }
-/* insert the non-skipped tiles of frame buf: skip = per-tile bytes (encoder) or bits (decoder). Two passes:
-   hash every changed tile, then do the table work with the bucket heads and evicted slots prefetched a few
-   tiles ahead (the table is DRAM-sized: misses dominate otherwise) */
+/* insert the non-skipped tiles of frame buf: skip = per-tile bytes (encoder) or bits (decoder). Three passes:
+   hash every changed tile (parallel, by tile ranges), then the table work in raster order with the bucket heads and
+   evicted slots prefetched a few tiles ahead (the table is DRAM-sized: misses dominate otherwise), then copy the
+   inserted tiles into their slots (parallel). Inserted tiles take consecutive slots from hpos, so the copies are
+   fixed by the serial pass and only the last hcap of them survive when one frame inserts more than hcap. */
 #define HPF 8
-static void hist_update(lp_ctx *c, const uint8_t *buf, const uint8_t *skipbytes, const uint8_t *skipbits) {
-    if (!c->hlog) return;
-    c->hframe++;
-    const int nt = c->tx * c->ty;
-    int n = 0;
-    for (int t = 0; t < nt; t++) {
-        if (skipbytes ? skipbytes[t] : (skipbits[t >> 3] >> (t & 7) & 1)) continue;
-        c->htile[n] = t;
-        c->hkey_t[n++] = tile_hash(buf + (size_t)(t / c->tx) * T * c->stride + (size_t)(t % c->tx) * TROW, c->stride);
+#define HJOBS 16
+typedef struct { lp_ctx *c; const uint8_t *buf, *skb, *skbits; int n; uint32_t pos0; } hist_job;
+static void hist_hash_job(void *a, int j) {
+    const hist_job *H = (const hist_job *)a; lp_ctx *c = H->c;
+    const int nt = c->tx * c->ty, t0 = (int)((int64_t)nt * j / HJOBS), t1 = (int)((int64_t)nt * (j + 1) / HJOBS);
+    for (int t = t0; t < t1; t++) {
+        if (H->skb ? H->skb[t] : (H->skbits[t >> 3] >> (t & 7) & 1)) continue;
+        c->hkey_t[t] = tile_hash(H->buf + (size_t)(t / c->tx) * T * c->stride + (size_t)(t % c->tx) * TROW, c->stride);
     }
-    for (int i = 0; i < n; i++) {
-        if (i + HPF < n) {
-            __builtin_prefetch(&c->hhead[hbucket(c, c->hkey_t[i + HPF])]);
-            const uint32_t es = (c->hpos + HPF) & (c->hcap - 1);
-            __builtin_prefetch(&c->hkeys[es + HPF < c->hcap ? es + HPF : es]);
-            if (c->hkeys[es]) __builtin_prefetch(&c->hhead[hbucket(c, c->hkeys[es])]);
-        }
+}
+static void hist_copy_job(void *a, int j) {
+    const hist_job *H = (const hist_job *)a; const lp_ctx *c = H->c;
+    const int i0 = (int)((int64_t)H->n * j / HJOBS), i1 = (int)((int64_t)H->n * (j + 1) / HJOBS);
+    for (int i = i0; i < i1; i++) {
         const int t = c->htile[i];
-        const uint8_t *src = buf + (size_t)(t / c->tx) * T * c->stride + (size_t)(t % c->tx) * TROW;
-        const uint64_t k = c->hkey_t[i];
-        const int64_t f = hist_find(c, k);
-        if (f >= 0) { if (c->hfr[f] == c->hframe) continue; hist_unlink(c, (uint32_t)f); }
-        const uint32_t s = c->hpos;
-        if (c->hkeys[s]) hist_unlink(c, s);
-        uint8_t *d = c->hpix + (size_t)s * T * TROW;
+        const uint8_t *src = H->buf + (size_t)(t / c->tx) * T * c->stride + (size_t)(t % c->tx) * TROW;
+        uint8_t *d = c->hpix + (size_t)((H->pos0 + (uint32_t)i) & (c->hcap - 1)) * T * TROW;
 #if defined(__SSE2__)
         for (int y = 0; y < T; y++) /* streaming stores: the store is cold, skip the read-for-ownership */
             for (int k2 = 0; k2 < TROW; k2 += 16)
@@ -441,14 +461,45 @@ static void hist_update(lp_ctx *c, const uint8_t *buf, const uint8_t *skipbytes,
 #else
         for (int y = 0; y < T; y++) memcpy(d + y * TROW, src + (size_t)y * c->stride, TROW);
 #endif
+    }
+#if defined(__SSE2__)
+    _mm_sfence();   /* this thread's streaming stores are visible before the job counts as done */
+#endif
+}
+static void hist_update(lp_ctx *c, const uint8_t *buf, const uint8_t *skipbytes, const uint8_t *skipbits) {
+    if (!c->hlog) return;
+    c->hframe++;
+    const int nt = c->tx * c->ty;
+    hist_job H = {c, buf, skipbytes, skipbits, 0, 0};
+    pool_run(c->pool, hist_hash_job, &H, HJOBS);
+    int n = 0;
+    for (int t = 0; t < nt; t++) if (!(skipbytes ? skipbytes[t] : (skipbits[t >> 3] >> (t & 7) & 1))) c->htile[n++] = t;
+    const uint32_t pos0 = c->hpos;
+    int m = 0;   /* inserted tiles, compacted into htile[0..m) in order (m <= i: in place) */
+    for (int i = 0; i < n; i++) {
+        if (i + HPF < n) {
+            __builtin_prefetch(&c->hhead[hbucket(c, c->hkey_t[c->htile[i + HPF]])]);
+            const uint32_t es = (c->hpos + HPF) & (c->hcap - 1);
+            __builtin_prefetch(&c->hkeys[es + HPF < c->hcap ? es + HPF : es]);
+            if (c->hkeys[es]) __builtin_prefetch(&c->hhead[hbucket(c, c->hkeys[es])]);
+        }
+        const int t = c->htile[i];
+        const uint64_t k = c->hkey_t[t];
+        const int64_t f = hist_find(c, k);
+        if (f >= 0) { if (c->hfr[f] == c->hframe) continue; hist_unlink(c, (uint32_t)f); }
+        const uint32_t s = c->hpos;
+        if (c->hkeys[s]) hist_unlink(c, s);
+        c->htile[m++] = t;
         c->hkeys[s] = k; c->hfr[s] = c->hframe;
         const uint32_t b = hbucket(c, k);
         c->hnext[s] = c->hhead[b]; c->hhead[b] = s;
         c->hpos = (s + 1) & (c->hcap - 1);
     }
-#if defined(__SSE2__)
-    _mm_sfence();
-#endif
+    /* copies: only the last hcap inserts hold their slot at the end of the frame */
+    const int skip = m > (int)c->hcap ? m - (int)c->hcap : 0;
+    H.n = m - skip; H.pos0 = pos0 + (uint32_t)skip;
+    if (skip) memmove(c->htile, c->htile + skip, (size_t)H.n * sizeof *c->htile);
+    pool_run(c->pool, hist_copy_job, &H, HJOBS);
 }
 /* encoder: store slot holding exactly the tile at (x0, y0) of cur, or -1 */
 static int64_t hist_match(const lp_ctx *c, int x0, int y0) {
@@ -668,10 +719,16 @@ static void vmap_build(lp_ctx *c, int ch) { /* vbits[ch] -> vfwd / vinv */
     }
 }
 static void vmap_apply(const uint8_t lut[3][256], int mask, uint8_t *d, size_t npix) {
-    for (size_t i = 0; i < npix; i++, d += 3) {
-        if (mask & 1) d[0] = lut[0][d[0]];
-        if (mask & 2) d[1] = lut[1][d[1]];
-        if (mask & 4) d[2] = lut[2][d[2]];
+    const uint8_t *l0 = lut[0], *l1 = lut[1], *l2 = lut[2];
+    switch (mask & 7) { /* the mask is hoisted: one loop per channel set */
+    case 7: for (size_t i = 0; i < npix; i++, d += 3) { d[0] = l0[d[0]]; d[1] = l1[d[1]]; d[2] = l2[d[2]]; } break;
+    case 1: for (size_t i = 0; i < npix; i++, d += 3) d[0] = l0[d[0]]; break;
+    case 2: for (size_t i = 0; i < npix; i++, d += 3) d[1] = l1[d[1]]; break;
+    case 4: for (size_t i = 0; i < npix; i++, d += 3) d[2] = l2[d[2]]; break;
+    case 3: for (size_t i = 0; i < npix; i++, d += 3) { d[0] = l0[d[0]]; d[1] = l1[d[1]]; } break;
+    case 5: for (size_t i = 0; i < npix; i++, d += 3) { d[0] = l0[d[0]]; d[2] = l2[d[2]]; } break;
+    case 6: for (size_t i = 0; i < npix; i++, d += 3) { d[1] = l1[d[1]]; d[2] = l2[d[2]]; } break;
+    default: break;
     }
 }
 /* change the maps of channels `chg` mid-stream: ref and the tile store are converted through lut (extend: old rank ->
@@ -1021,7 +1078,18 @@ static void norm_ctx(lp_ctx *c, int ctx, const uint64_t *w, int enc) {
     cu[0] = 0;
     for (int s = 0; s < NS; s++) { c->freq[ctx][s] = (uint16_t)f[s]; cu[s + 1] = (uint16_t)(cu[s] + f[s]); }
     for (int b = 0, s = 0; b < 64; b++) { while (cu[s + 1] <= (unsigned)b << 6) s++; c->slot0[ctx][b] = (uint8_t)s; }
-    if (!enc) for (int s = 0; s < NS; s++) memset(c->slut[ctx] + cu[s], s, f[s]);
+    if (!enc) { /* only the slots whose symbol changes are written: between each old and new boundary. The table is
+                   read by every slice thread; an unchanged line is not stored to, so it stays in their caches */
+        uint8_t *sl = c->slut[ctx];
+        uint16_t *oc = c->scum[ctx];
+        for (int s = 0; s < NS; s++) {
+            const unsigned a = cu[s], b = cu[s + 1], oa = oc[s], ob = oc[s + 1];
+            if (oa >= ob) { memset(sl + a, s, b - a); continue; } /* s held no slots */
+            if (a < oa) memset(sl + a, s, (b < oa ? b : oa) - a);
+            if (b > ob) { const unsigned l = a > ob ? a : ob; memset(sl + l, s, b - l); }
+        }
+        memcpy(oc, cu, sizeof c->scum[ctx]);
+    }
     if (enc)
         for (int s = 0; s < NS; s++) /* encoder cost in 1/16 bit: -log2(p) + raw bits */
             c->cost[ctx][s] = (uint16_t)(16.0 * (PSCALE - log2((double)f[s])) + 0.5) + (uint16_t)(16 * (s < 2 ? 0 : s / 2 - 1));
@@ -1373,8 +1441,46 @@ static int decode_group(const lp_ctx *c, uint32_t (*cnt)[NS], rd_t *d, uint8_t (
     if (d->end - d->p >= 2 * k * (3 * TP + 48) + 8) return decode_group_impl(c, cnt, d, r, k, 0);
     return decode_group_impl(c, cnt, d, r, k, 1);
 }
+/* LSB pass, fast path: the group's raw bits (at most k * 3 * TP * 7) are known to lie inside the buffer, so each
+   read is one unaligned 8-byte load at the bit position, no refill branches. Reads the same bits in the same order
+   as the br_t path; the reader state is handed back to br_t form at the end. */
+static void lsb_pass_fast(br_t *lb, uint8_t (*r)[3][TP], int k) {
+    const int nb = (lb->n + 7) >> 3;
+    const uint8_t *base = lb->p - nb; /* the bits still in acc start in these bytes */
+    size_t pos = (size_t)(nb * 8 - lb->n);
+#define LSB_RD(dst, s) do { const int nr_ = snr_tab[s]; uint64_t w_; memcpy(&w_, base + (pos >> 3), 8); \
+        dst = (uint8_t)(sbase_tab[s] | (unsigned)((w_ >> (pos & 7)) & ((1u << nr_) - 1))); pos += (size_t)nr_; } while (0)
+    for (int b = 0; b < 16; b++)
+        for (int j = 0; j < 16; j++) {
+            const int i = BI(b, j);
+            for (int t = 0; t < k; t++) { const int s = r[t][1][i]; LSB_RD(r[t][1][i], s); }
+        }
+    for (int b = 0; b < 16; b++)
+        for (int j = 0; j < 16; j++) {
+            const int i = BI(b, j);
+            for (int t = 0; t < k; t++) {
+                const int s0 = r[t][0][i], s2 = r[t][2][i];
+                LSB_RD(r[t][0][i], s0);
+                LSB_RD(r[t][2][i], s2);
+            }
+        }
+#undef LSB_RD
+    lb->p = base + (pos >> 3);
+    const int rb = (int)(pos & 7);
+    if (rb) { lb->acc = (uint64_t)(*lb->p++ >> rb); lb->n = 8 - rb; }
+    else { lb->acc = 0; lb->n = 0; }
+}
 /* LSB pass over a decoded group (order as code_group): symbols -> values */
 static int lsb_pass(br_t *lb, uint8_t (*r)[3][TP], int k) {
+    if (lb->end - lb->p >= (ptrdiff_t)k * 3 * TP * 7 / 8 + 16) { lsb_pass_fast(lb, r, k); return !lb->bad; }
+    { /* near the stream end: count the group's exact raw bits (snr_tab[s] = max(s / 2 - 1, 0)) */
+        uint32_t need = 0;
+        for (int t = 0; t < k; t++) {
+            const uint8_t *q = r[t][0];
+            for (int i = 0; i < 3 * TP; i++) { const unsigned h = q[i] >> 1; need += h ? h - 1 : 0; }
+        }
+        if ((ptrdiff_t)(need >> 3) + 16 <= (lb->end - lb->p) + (lb->n >> 3)) { lsb_pass_fast(lb, r, k); return !lb->bad; }
+    }
     for (int b = 0; b < 16; b++)
         for (int j = 0; j < 16; j++) {
             const int i = BI(b, j);
@@ -3922,6 +4028,49 @@ static size_t enc_frame(lp_ctx *c, const uint8_t *rgb, const uint8_t *prev, uint
 }
 size_t lp_encode(lp_ctx *c, const uint8_t *rgb, uint8_t *out, lp_stats *st) { if (!enc_alloc(c)) return 0; return enc_frame(c, rgb, NULL, out, st, NULL, 0); }
 
+/* one tile row (16 pixels) of residuals as interleaved values ev[48]: mode 0 unzigzag, 1 unzigzag + colour transform
+   (ev0 += ev1, ev2 += ev1), 2 raw (xor residual) */
+static inline void res_ev_row(const uint8_t (*res)[TP], int y, int mode, uint8_t *ev) {
+#if defined(__SSSE3__)
+    __m128i r0 = _mm_loadu_si128((const __m128i *)(res[0] + y * T)), r1 = _mm_loadu_si128((const __m128i *)(res[1] + y * T)),
+            r2 = _mm_loadu_si128((const __m128i *)(res[2] + y * T));
+    if (mode != 2) {
+        const __m128i k7f = _mm_set1_epi8(0x7F), k1 = _mm_set1_epi8(1), z = _mm_setzero_si128();
+#define LP_UNZZ(v) _mm_xor_si128(_mm_and_si128(_mm_srli_epi16(v, 1), k7f), _mm_sub_epi8(z, _mm_and_si128(v, k1)))
+        r0 = LP_UNZZ(r0); r1 = LP_UNZZ(r1); r2 = LP_UNZZ(r2);
+#undef LP_UNZZ
+        if (mode == 1) { r0 = _mm_add_epi8(r0, r1); r2 = _mm_add_epi8(r2, r1); }
+    }
+    const __m128i a0 = _mm_setr_epi8(0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1, -1, 5),
+                  a1 = _mm_setr_epi8(-1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1, -1),
+                  a2 = _mm_setr_epi8(-1, -1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1),
+                  b0 = _mm_setr_epi8(-1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1, 10, -1),
+                  b1 = _mm_setr_epi8(5, -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1, 10),
+                  b2 = _mm_setr_epi8(-1, 5, -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1),
+                  c0 = _mm_setr_epi8(-1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15, -1, -1),
+                  c1 = _mm_setr_epi8(-1, -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15, -1),
+                  c2 = _mm_setr_epi8(10, -1, -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15);
+    _mm_storeu_si128((__m128i *)ev, _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(r0, a0), _mm_shuffle_epi8(r1, a1)), _mm_shuffle_epi8(r2, a2)));
+    _mm_storeu_si128((__m128i *)(ev + 16), _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(r0, b0), _mm_shuffle_epi8(r1, b1)), _mm_shuffle_epi8(r2, b2)));
+    _mm_storeu_si128((__m128i *)(ev + 32), _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(r0, c0), _mm_shuffle_epi8(r1, c1)), _mm_shuffle_epi8(r2, c2)));
+#else
+    for (int x = 0; x < T; x++) {
+        const int i = y * T + x;
+        if (mode == 2) { ev[3 * x] = res[0][i]; ev[3 * x + 1] = res[1][i]; ev[3 * x + 2] = res[2][i]; continue; }
+        uint8_t e0 = unzz(res[0][i]), e1 = unzz(res[1][i]), e2 = unzz(res[2][i]);
+        if (mode == 1) { e0 = (uint8_t)(e0 + e1); e2 = (uint8_t)(e2 + e1); }
+        ev[3 * x] = e0; ev[3 * x + 1] = e1; ev[3 * x + 2] = e2;
+    }
+#endif
+}
+/* d = b + residual, one tile (b: T rows of TROW bytes) */
+static void add_res_tile(uint8_t *d, size_t stride, const uint8_t *b, size_t bstride, const uint8_t (*res)[TP], int cc) {
+    uint8_t ev[TROW];
+    for (int y = 0; y < T; y++, d += stride, b += bstride) {
+        res_ev_row(res, y, cc, ev);
+        for (int i = 0; i < TROW; i++) d[i] = (uint8_t)(b[i] + ev[i]);
+    }
+}
 /* reconstruct tile row ty (headers validated and vectors resolved by the header pass); ys = first pixel row
    of the slice: intra prediction treats rows above it as unavailable */
 static void recon_row(lp_ctx *c, int ty, int ys, const uint8_t *skipmap, const uint8_t (*hdr)[3]) {
@@ -3968,16 +4117,7 @@ static void recon_row(lp_ctx *c, int ty, int ys, const uint8_t *skipmap, const u
             }
             const int scc = hdr[t][0] >> 1 & 1;
             uint8_t (*res)[TP] = c->fres[ri++];
-            for (int y = 0; y < T; y++) {
-                uint8_t *d = c->cur + (size_t)(y0 + y) * stride + (size_t)x0 * 3;
-                const uint8_t *b = blk + y * TROW;
-                for (int x = 0; x < T; x++) {
-                    const int i = y * T + x;
-                    uint8_t ev[3] = {unzz(res[0][i]), unzz(res[1][i]), unzz(res[2][i])};
-                    if (scc) { ev[0] = (uint8_t)(ev[0] + ev[1]); ev[2] = (uint8_t)(ev[2] + ev[1]); }
-                    for (int ch = 0; ch < 3; ch++) d[x * 3 + ch] = (uint8_t)(b[x * 3 + ch] + ev[ch]);
-                }
-            }
+            add_res_tile(c->cur + (size_t)y0 * stride + (size_t)x0 * 3, stride, blk, TROW, (const uint8_t (*)[TP])res, scc);
             continue;
         }
         if (hdr[t][0] >> 4 == IBC_HDR) {
@@ -3988,31 +4128,40 @@ static void recon_row(lp_ctx *c, int ty, int ys, const uint8_t *skipmap, const u
         const int kind = (hdr[t][0] >> 4) & 7, cc = hdr[t][0] >> 7, arg = hdr[t][0] & 15;
         if (kind == LP_K_CODED) {
             const int op = arg >> 2;
-            uint8_t (*res)[TP] = c->fres[ri++];
+            const uint8_t (*res)[TP] = (const uint8_t (*)[TP])c->fres[ri++];
+            uint8_t ev[TROW];
+            if (op == LP_OP_TSUB) { const size_t o = (size_t)y0 * stride + (size_t)x0 * 3; add_res_tile(c->cur + o, stride, c->ref + o, stride, res, cc); continue; }
             for (int y = 0; y < T; y++) {
                 const int Y = y0 + y;
-                for (int x = 0; x < T; x++) {
-                    const int X = x0 + x, i = y * T + x;
-                    const size_t o = (size_t)Y * stride + (size_t)X * 3;
-                    if (op == LP_OP_TXOR) {
-                        for (int ch = 0; ch < 3; ch++) c->cur[o + ch] = (uint8_t)(c->ref[o + ch] ^ res[ch][i]);
-                        continue;
+                uint8_t *d = c->cur + (size_t)Y * stride + (size_t)x0 * 3;
+                if (op == LP_OP_TXOR) {
+                    const uint8_t *r = c->ref + (size_t)Y * stride + (size_t)x0 * 3;
+                    res_ev_row(res, y, 2, ev);
+                    for (int i = 0; i < TROW; i++) d[i] = (uint8_t)(r[i] ^ ev[i]);
+                    continue;
+                }
+                res_ev_row(res, y, cc, ev);
+                if (op == LP_OP_LEFT) {   /* pr = left sample, 0 in column 0 */
+                    int i = 0;
+                    if (!x0) for (; i < 3; i++) d[i] = ev[i];
+                    for (; i < TROW; i++) d[i] = (uint8_t)(d[i - 3] + ev[i]);
+                    continue;
+                }
+                /* MED: a left, b up, cn up-left; 0 outside the frame's column 0 and above the slice's first row */
+                const uint8_t *u = d - stride;
+                if (x0 && Y > ys) {
+                    for (int i = 0; i < TROW; i++) {
+                        const int a = d[i - 3], b = u[i], cn = u[i - 3];
+                        const int mx = a > b ? a : b, mn = a < b ? a : b;
+                        d[i] = (uint8_t)((cn >= mx ? mn : (cn <= mn ? mx : a + b - cn)) + ev[i]);
                     }
-                    uint8_t ev[3] = {unzz(res[0][i]), unzz(res[1][i]), unzz(res[2][i])};
-                    if (cc) { ev[0] = (uint8_t)(ev[0] + ev[1]); ev[2] = (uint8_t)(ev[2] + ev[1]); }
-                    for (int ch = 0; ch < 3; ch++) {
-                        const size_t q = o + ch;
-                        int pr;
-                        if (op == LP_OP_TSUB) pr = c->ref[q];
-                        else if (op == LP_OP_LEFT) pr = X ? c->cur[q - 3] : 0;
-                        else {
-                            int a = X ? c->cur[q - 3] : 0, b = Y > ys ? c->cur[q - stride] : 0;
-                            int cn = (X && Y > ys) ? c->cur[q - stride - 3] : 0;
-                            int mx = a > b ? a : b, mn = a < b ? a : b;
-                            pr = cn >= mx ? mn : (cn <= mn ? mx : a + b - cn);
-                        }
-                        c->cur[q] = (uint8_t)(pr + ev[ch]);
-                    }
+                    continue;
+                }
+                for (int i = 0; i < TROW; i++) {
+                    const int X = x0 + i / 3;
+                    const int a = X ? d[i - 3] : 0, b = Y > ys ? u[i] : 0, cn = (X && Y > ys) ? u[i - 3] : 0;
+                    const int mx = a > b ? a : b, mn = a < b ? a : b;
+                    d[i] = (uint8_t)((cn >= mx ? mn : (cn <= mn ? mx : a + b - cn)) + ev[i]);
                 }
             }
             continue;
@@ -4031,16 +4180,7 @@ static void recon_row(lp_ctx *c, int ty, int ys, const uint8_t *skipmap, const u
             continue;
         }
         uint8_t (*res)[TP] = c->fres[ri++];
-        for (int y = 0; y < T; y++) {
-            uint8_t *d = c->cur + (size_t)(y0 + y) * stride + (size_t)x0 * 3;
-            const uint8_t *b = blk + y * TROW;
-            for (int x = 0; x < T; x++) {
-                const int i = y * T + x;
-                uint8_t ev[3] = {unzz(res[0][i]), unzz(res[1][i]), unzz(res[2][i])};
-                if (cc) { ev[0] = (uint8_t)(ev[0] + ev[1]); ev[2] = (uint8_t)(ev[2] + ev[1]); }
-                for (int ch = 0; ch < 3; ch++) d[x * 3 + ch] = (uint8_t)(b[x * 3 + ch] + ev[ch]);
-            }
-        }
+        add_res_tile(c->cur + (size_t)y0 * stride + (size_t)x0 * 3, stride, blk, TROW, (const uint8_t (*)[TP])res, cc);
     }
 }
 /* ---------------- slices (decoder) ----------------
@@ -4048,6 +4188,34 @@ static void recon_row(lp_ctx *c, int ty, int ys, const uint8_t *skipmap, const u
    bytes), then per slice its H, M, L streams. Slice s = tile rows ty*s/S .. ty*(s+1)/S - 1. Slices share
    only the frame tables and the reference frame: each one parses its headers, entropy-decodes and
    reconstructs its rows independently (thread pool). */
+/* planar output of one picture row: channel k of the n pixels at s to o[k] (NULL = skip), then the value map per plane
+   (the same result as mapping the interleaved row first: each map is per channel) */
+static void row_planes(const lp_ctx *c, const uint8_t *s, size_t n, uint8_t *const o[3]) {
+    uint8_t *a = o[0], *b = o[1], *e = o[2];
+    size_t i = 0;
+#if defined(LP_HAVE_SSSE3)
+    /* 16 pixels (48 bytes) per step: each channel gathered from the three 16-byte loads with byte shuffles */
+    const __m128i r0 = _mm_setr_epi8(0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1),
+                  r1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14, -1, -1, -1, -1, -1),
+                  r2 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, 4, 7, 10, 13),
+                  g0 = _mm_setr_epi8(1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1),
+                  g1 = _mm_setr_epi8(-1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1),
+                  g2 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14),
+                  b0 = _mm_setr_epi8(2, 5, 8, 11, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1),
+                  b1 = _mm_setr_epi8(-1, -1, -1, -1, -1, 1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1),
+                  b2 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15);
+    for (; i + 16 <= n; i += 16) {
+        const __m128i v0 = _mm_loadu_si128((const __m128i *)(s + 3 * i)), v1 = _mm_loadu_si128((const __m128i *)(s + 3 * i + 16)),
+                      v2 = _mm_loadu_si128((const __m128i *)(s + 3 * i + 32));
+        if (a) _mm_storeu_si128((__m128i *)(a + i), _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(v0, r0), _mm_shuffle_epi8(v1, r1)), _mm_shuffle_epi8(v2, r2)));
+        if (b) _mm_storeu_si128((__m128i *)(b + i), _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(v0, g0), _mm_shuffle_epi8(v1, g1)), _mm_shuffle_epi8(v2, g2)));
+        if (e) _mm_storeu_si128((__m128i *)(e + i), _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(v0, b0), _mm_shuffle_epi8(v1, b1)), _mm_shuffle_epi8(v2, b2)));
+    }
+#endif
+    for (; i < n; i++) { if (a) a[i] = s[3 * i]; if (b) b[i] = s[3 * i + 1]; if (e) e[i] = s[3 * i + 2]; }
+    for (int ch = 0; ch < 3; ch++)
+        if ((c->vmask >> ch & 1) && o[ch]) { const uint8_t *l = c->vinv[ch]; uint8_t *d = o[ch]; for (size_t k = 0; k < n; k++) d[k] = l[d[k]]; }
+}
 typedef struct slice_job_s {
     lp_ctx *c; const uint8_t *hp, *mp, *lp; size_t hl, ml, ll; int r0, r1, key; const int *g;
     const uint8_t *skipmap; uint8_t *rgb; int ok, hf, hac;
@@ -4231,7 +4399,13 @@ static void slice_decode(void *arg, int s) {
                     if (c->vmask) vmap_apply((const uint8_t (*)[256])c->vinv, c->vmask, d, (size_t)wd / 3);
                 }
             }
-        } else
+        } else if (c->pl_on)
+            for (int y = r * T; y < y1; y++) {
+                const size_t o = (size_t)y * c->w;
+                uint8_t *const pl[3] = {c->pl_out[0] ? c->pl_out[0] + o : NULL, c->pl_out[1] ? c->pl_out[1] + o : NULL, c->pl_out[2] ? c->pl_out[2] + o : NULL};
+                row_planes(c, c->cur + (size_t)y * c->stride, (size_t)c->w, pl);
+            }
+        else
             for (int y = r * T; y < y1; y++) {
                 uint8_t *d = j->rgb + (size_t)y * c->w * 3;
                 memcpy(d, c->cur + (size_t)y * c->stride, (size_t)c->w * 3);
@@ -4401,6 +4575,14 @@ static size_t dec_one(lp_ctx *c, const uint8_t *in, size_t in_len, uint8_t *rgb)
     return r;
 }
 size_t lp_decode(lp_ctx *c, const uint8_t *in, size_t in_len, uint8_t *rgb) { c->dmg_out = c->dmg_ok = 0; return dec_one(c, in, in_len, rgb); }
+size_t lp_decode_planes(lp_ctx *c, const uint8_t *in, size_t in_len, uint8_t *const planes[3]) {
+    c->dmg_out = c->dmg_ok = 0;
+    for (int k = 0; k < 3; k++) c->pl_out[k] = planes[k];
+    c->pl_on = 1;
+    const size_t r = dec_one(c, in, in_len, NULL);
+    c->pl_on = 0;
+    return r;
+}
 size_t lp_decode_damage(lp_ctx *c, const uint8_t *in, size_t in_len, uint8_t *rgb) {
     /* the buffer holds the previous output only after a successful lp_decode_damage into it */
     c->dmg_out = c->dmg_ok;

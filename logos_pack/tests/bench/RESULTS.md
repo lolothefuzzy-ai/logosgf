@@ -284,6 +284,64 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## S1 built: base-layer decoder speed, output-identical (Dec 2026; spec §78)
+
+The 8-bit decoder (also the top 8 bits of 10-bit files) without any format or model change. Decoded pictures and
+encoded bytes are identical to the P5d build on every test file (spec §78, Checks).
+
+Changes:
+- slice jobs write the output planes directly (`lp_decode_planes`), instead of a serial deinterleave after the
+  frame;
+- tile-store update in parallel hash and copy passes around the serial table pass;
+- the store in huge pages (Linux): most of its update time in short clips was first-touch page faults;
+- SIMD residual rows in reconstruction;
+- a branch-free low-bit reader when the group's bits are known to lie in the buffer;
+- the symbol table is rewritten only where a boundary moved (it stays in the slice threads' caches).
+
+Setup:
+- This VM after a restart: 4 vCPUs, Xeon at 2.3 GHz. Absolute times differ from the tables below; compare only
+  within this table.
+- Each cell alternates the P5d and S1 builds, 5 rounds. Each run is 6 decodes of the file; time = the sum of
+  each frame's fastest decode.
+- Data and scripts: `results/s1_bench.jsonl`, `results/s1_phases.jsonl`, `scripts/s1_bench.py`, `scripts/s1_dt.c`,
+  `scripts/s1_phases.py`.
+
+| clip | 1 thread: ms/frame | ratio | 4 threads: ms/frame | ratio | 4 threads: fps |
+|---|---|---|---|---|---|
+| mc3 1080p screen | 11.5 → 9.3 | 0.79× | 6.5 → 4.2 | **0.61×** | 155 → 240 |
+| bbb 1080p cg | 7.3 → 5.9 | 0.77× | 4.1 → 2.7 | **0.70×** | 243 → 366 |
+| sc 720p game | 20.6 → 18.6 | 0.90× | 8.6 → 6.9 | **0.80×** | 116 → 145 |
+| ducks 720p camera | 23.8 → 20.0 | 0.84× | 10.7 → 7.8 | **0.72×** | 93 → 128 |
+| csgo 1080p game | 54.4 → 47.7 | 0.90× | 22.4 → 16.7 | **0.76×** | 45 → 60 |
+| neon8 1080p (10-bit source, top 8 bits) | 56.6 → 44.5 | 0.79× | 22.5 → 15.7 | **0.70×** | 44 → 64 |
+| neon 1080p 10-bit 4:4:4 (whole file, 4 frames) | 134.1 → 122.7 | 0.92× | 48.6 → 42.1 | **0.87×** | 21 → 24 |
+
+- Ratio: median over 5 alternating rounds (ranges in the data file). ms/frame: the best of the rounds.
+- 4:4:4 sources, 30 frames (neon8: 10). The pictures hash the same before and after in every run.
+- The 10-bit file gains less: its low pair (`src/lowpair4.c`) is not part of S1.
+- Phases at 4 threads after S1 (`results/s1_phases.jsonl`):
+  - frame setup 0.2–0.6 ms;
+  - slices busy 76–90%;
+  - store update 0.4–1.9 ms with a new codec, 0.3–1.0 ms once the store is mapped.
+
+**Decode**
+- 4 threads: 0.61–0.80× the time on the 8-bit clips (mc3 155 → 240 fps, bbb 243 → 366, csgo 45 → 60).
+- 1 thread: 0.77–0.90×.
+- The 10-bit file: 0.92× (1 thread) and 0.87× (4 threads); its low pair is not part of S1.
+- Browser module: +9.5 KiB (120.6 → 130.0 KiB).
+
+**Measured and not kept**
+- Symbol from the 34 B cumulative table instead of the slot table: 99% fewer simulated L1 misses, but 7–16% slower.
+  The L2 hits were already hidden by the 4 interleaved tile chains.
+- Left-neighbour symbol held in a register with a combined context table: 1–5% slower.
+- Entropy loop specialised for full groups and unrolled: neutral at `-O3`, +19 KiB in the browser module.
+
+**Limits** (phase timers, 4 threads)
+- The slice jobs keep the threads 76–90% busy: 9 slices on 4 threads.
+- Each job also runs about 1.5× slower when four run at once (shared host cores or memory bandwidth).
+- The entropy decode is latency-bound, about 12 cycles per symbol on csgo.
+- Next, S2 (not built): frames in flight with the tile store.
+
 ## P5d built: static low-pair tables, kernel tiles, bands, pipelined decode (Dec 2026; spec §77)
 
 `.lgf` version 4 for 10-bit files (`src/lowpair4.c`); version 3 files still decode. Contents:

@@ -20,6 +20,8 @@ every clip tried. Decode speed, 30 frames, one thread:
 
 Screen and CG content plays above real time at 1080p on one thread; camera and game content is at the real-time edge
 at 720p.
+These are the measurements of that time, on the machine of that time. S1 (spec §78) since made the native decoder
+0.77–0.90× the time on one thread, 0.61–0.80× on four, with identical output; the WASM build was not re-timed.
 
 Slice threads (P3.1, Dec 2026): the codec's own slice threads compiled with Emscripten pthreads (`lgfdec_mt`, needs a
 cross-origin isolated page) and the CLI decoder on 4 threads. Output identical in every mode. 4-core container,

@@ -311,9 +311,6 @@ size_t lgf_codec_mem(const lgf_codec *k) {
 static void inter3(const uint8_t *a, const uint8_t *b, const uint8_t *c, size_t n, uint8_t *o) { /* NULL plane = 128 */
     for (size_t i = 0; i < n; i++) { o[3 * i] = a ? a[i] : 128; o[3 * i + 1] = b[i]; o[3 * i + 2] = c ? c[i] : 128; }
 }
-static void deinter3(const uint8_t *s, size_t n, uint8_t *a, uint8_t *b, uint8_t *c) { /* channel 0, 1, 2 of s; NULL = skip */
-    for (size_t i = 0; i < n; i++) { a[i] = s[3 * i]; if (b) b[i] = s[3 * i + 1]; if (c) c[i] = s[3 * i + 2]; }
-}
 static void w32le(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> 8 * i); }
 
 static size_t encode8(lgf_codec *k, const uint8_t *pic, uint8_t *out) {
@@ -341,21 +338,24 @@ static int decode8(lgf_codec *k, const uint8_t *in, size_t len, uint8_t *pic) {
     case LGF_RGB:
         if (lp_decode(k->c[0], in, len, pic) != len) { k->err = lp_error(k->c[0]); return 0; }
         return 1;
-    case LGF_YUV444:
-        if (lp_decode(k->c[0], in, len, k->buf[0]) != len) { k->err = lp_error(k->c[0]); return 0; }
-        deinter3(k->buf[0], np, pic + np, pic, pic + 2 * np); return 1;
-    case LGF_GRAY:
-        if (lp_decode(k->c[0], in, len, k->buf[0]) != len) { k->err = lp_error(k->c[0]); return 0; }
-        deinter3(k->buf[0] + 1, np, pic, NULL, NULL); return 1;
+    case LGF_YUV444: { /* U,Y,V channels straight to the Y, U, V planes (deinterleaved in the decoder's slice jobs) */
+        uint8_t *const pl[3] = {pic + np, pic, pic + 2 * np};
+        if (lp_decode_planes(k->c[0], in, len, pl) != len) { k->err = lp_error(k->c[0]); return 0; }
+        return 1;
+    }
+    case LGF_GRAY: {
+        uint8_t *const pl[3] = {NULL, pic, NULL};
+        if (lp_decode_planes(k->c[0], in, len, pl) != len) { k->err = lp_error(k->c[0]); return 0; }
+        return 1;
+    }
     default: {
         if (len < 4) { k->err = -1; return 0; }
         const size_t a = g32(in);
         if (a == 0 || a > len - 4) { k->err = -1; return 0; }
-        if (lp_decode(k->c[0], in + 4, a, k->buf[0]) != a) { k->err = lp_error(k->c[0]); return 0; }
-        if (lp_decode(k->c[1], in + 4 + a, len - 4 - a, k->buf[1]) != len - 4 - a) { k->err = lp_error(k->c[1]); return 0; }
         const size_t nc = (size_t)k->w[1] * k->ht[1];
-        deinter3(k->buf[0] + 1, np, pic, NULL, NULL);
-        deinter3(k->buf[1], nc, pic + np, pic + np + nc, NULL);
+        uint8_t *const p0[3] = {NULL, pic, NULL}, *const p1[3] = {pic + np, pic + np + nc, NULL};
+        if (lp_decode_planes(k->c[0], in + 4, a, p0) != a) { k->err = lp_error(k->c[0]); return 0; }
+        if (lp_decode_planes(k->c[1], in + 4 + a, len - 4 - a, p1) != len - 4 - a) { k->err = lp_error(k->c[1]); return 0; }
         return 1;
     }
     }

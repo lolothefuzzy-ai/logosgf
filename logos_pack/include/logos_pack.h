@@ -184,6 +184,9 @@ lp_ctx *lp_create_cfg(int width, int height, const lp_config *cfg);
 /* lp_decode_damage: like lp_decode, but rgb must hold this context's previous output (the same buffer every
  * call, e.g. a display surface): only tiles that changed are written (static content: most of the frame). */
 size_t lp_decode_damage(lp_ctx *c, const uint8_t *in, size_t in_len, uint8_t *rgb);
+/* lp_decode_planes: like lp_decode, but channel k of every pixel is written to planes[k] (width * height bytes; NULL =
+ * that channel is not written). The deinterleave runs in the slice jobs, in parallel with the decode. */
+size_t lp_decode_planes(lp_ctx *c, const uint8_t *in, size_t in_len, uint8_t *const planes[3]);
 size_t lp_encode_frames(lp_ctx *c, const uint8_t *const *rgb, int n, uint8_t *const *out, size_t *len, lp_stats *st);
 int lp_decode_frames(lp_ctx *c, const uint8_t *const *in, const size_t *len, int n, uint8_t *const *rgb);
 void    lp_destroy(lp_ctx *c);

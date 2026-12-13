@@ -2830,3 +2830,165 @@ Version 3 files still decode (read only, `src/lowpair.c`). 8-bit files stay vers
 - Remaining low-pair work is the data-parallel part (activity, join, copies: about 8 ms per 1080p 4:4:4 frame) with
   SIMD (§75).
 - A deeper pipeline, two records ahead, would help 4K at 4 threads and above.
+
+## 78. S1: base-layer decoder speed, output-identical (built)
+
+S1 speeds up the decoder of the 8-bit base layer (every `.lgf` file; for 10-bit files, the top 8 bits). Rules:
+- No format change and no change to any probability model.
+- Every change keeps the decoded pictures and the encoded bytes identical, checked by hash and byte comparison on
+  every test file (Checks).
+- Only implementation changes: threads, memory layout, SIMD, removing redundant work.
+
+Code: `src/logos_pack.c`, `include/logos_pack.h` (`lp_decode_planes`), `src/lgf.c`; WASM rebuilt. Scripts and data:
+`scripts/s1_dt.c`, `scripts/s1_bench.py`, `scripts/s1_phases.py`, `results/s1_bench.jsonl`, `results/s1_phases.jsonl`.
+
+**Method**
+- The test machine is a VM (4 vCPUs). Whole-run times vary by ±8% and single runs by up to 2×, so one run says
+  nothing about a 3% change.
+- Every comparison alternates the two builds (A B, then B A), five rounds. Each run decodes the file six times.
+- Time per frame = the sum over frames of each frame's fastest time (`DT_FMIN`). Interference only adds time, so
+  the per-frame minimum filters it. With it, round-to-round ratios mostly stay within about ±5%.
+- Reported: the median of the per-round ratios.
+- Instruction counts (callgrind) for changes below the timing noise.
+- Phase times: `s1_phases.py`, which adds timers to a copy of the source (never to the tree).
+
+**Where the time was** (before S1, 1080p 4:4:4, 30 frames)
+- Instructions (callgrind):
+  - mc3: entropy decode (`decode_group`) 36%, reconstruction 24%, raw low bits (`lsb_pass`) 16%, deinterleave
+    to planes 11.5%;
+  - csgo: entropy 52%, reconstruction 18%, low bits 15%.
+- At 4 threads the slices scaled about 3×, while the serial work around them took 0.7–6 ms per frame, mostly the
+  tile-store update (hash 15%, copy 70% of it).
+
+**Changes** (each measured against the build before it; output identical in every run)
+
+1. **Planar output from the slice jobs** (`lp_decode_planes`).
+   - Before: each slice copied its rows into an interleaved buffer; `lgf` then split it into planes on one thread
+     (first with SSSE3 shuffles: 0.74–0.95× at 4 threads).
+   - Now: each slice writes its rows straight to the planes (16 pixels per step, SSSE3 shuffles) and applies the
+     value map per plane.
+   - The pictures are the same: each map works on one channel, so mapping before or after the split gives the
+     same values.
+   - Used for YUV 4:4:4, gray and the two-context planar layouts; RGB still uses `lp_decode`.
+   - Measured: mc3 0.87×, bbb 0.82× at 4 threads; 0.87–0.88× at 1 thread; 0.96–0.99× on the others.
+
+2. **Tile-store update in three passes**: 0.76–0.92× at 4 threads (sc 0.76, neon8 0.87, csgo 0.91; bbb, few tiles,
+   1.00). No change at 1 thread.
+   - Hash: in parallel, one key per tile.
+   - Table: serial, in raster order as before. Inserted tiles take consecutive slots.
+   - Copy: in parallel, with streaming stores. Only the last `hcap` inserts are copied, since earlier ones in the
+     same frame would be overwritten.
+   - The encoder uses the same function, so encoded bytes are unchanged.
+
+3. **The store in huge pages** (Linux: 2 MiB-aligned, `madvise(MADV_HUGEPAGE)`).
+   - The 96 MiB store fills as a ring over the first frames: about 16 frames of csgo, about 60 of mc3. Until then,
+     every new 4 KiB page is a page fault.
+   - Copy pass, 1 thread, new codec vs a codec whose store is already mapped:
+
+     | clip | new codec | already mapped |
+     |---|---|---|
+     | mc3 | 1.40 ms | 0.17 ms |
+     | csgo | 2.37 ms | 0.54 ms |
+     | neon8 | 3.48 ms | 0.56 ms |
+
+   - So most of the store-update time in a short clip was page faults, not copying.
+   - With huge pages: mc3 0.47 ms, csgo 1.26–1.54 ms. On this VM the kernel granted only part of the store as
+     huge pages (memory too fragmented to compact).
+   - mc3 end to end at 1 thread: 0.85×.
+   - The advice is harmless where refused. Other systems use `malloc`.
+
+4. **Reconstruction** (`recon_row`).
+   - Residual rows are un-zigzagged, colour-transformed and interleaved 16 pixels at a time (SSSE3).
+   - Branches per tile operation (add, xor, left, median) are hoisted out of the pixel loop.
+   - Measured: 0.83–0.97× at 1 thread, 0.87–0.96× at 4.
+
+5. **Raw low bits** (`lsb_pass`).
+   - When the group's bits are known to lie in the buffer, each read is one 8-byte load at the bit position, with
+     no refill branches. The same bits are read in the same order.
+   - Near the end of a slice's stream, the exact bit count of the group is summed first; the old reader is used
+     only if the group would read past the end.
+   - Effect: −6% (mc3) and −11% (csgo) instructions; time changes are within the noise.
+   - The old reader's branches were well predicted. About 15 instructions per symbol remain.
+
+6. **Value map** (`vmap_apply`): the channel mask is hoisted out of the pixel loop; −33% of its instructions.
+
+7. **The symbol table stays hot between frames** (`norm_ctx`).
+   - The symbol table `slut` has one 4 KiB row of 4096 slots per context: 712 KiB in all, read by every slice
+     thread.
+   - It used to be rewritten in full on the frame's own thread at every frame start. Each store invalidates that line
+     in the other cores' caches, even when it writes the same value, so every slice thread fetched the table again.
+   - Now only the slots whose symbol changes are written: between each old and new boundary of the cumulative table.
+   - A shadow copy (`scum`, 6 KiB) records which table the row holds. It starts all zero (nothing written), so the
+     first update writes the whole row.
+   - About 1.1–1.5 KiB of each 4 KiB row is written per update (csgo 1096 B, bbb 1325, mc3 1479).
+   - The rows equal a full rebuild in every update on every test file (checked in a debug build).
+   - Measured: 0.96–1.00× at 4 threads, 0.91–0.99× at 1 thread.
+
+**Tried and rejected**
+- **Full groups through a copy of the entropy loop with the tile count fixed at 4, unrolled** (`#pragma GCC unroll`).
+  - Measured 0.97–0.99× at `-O2`, and about neutral at `-O3` (0.98–1.00×, the release flags).
+  - It added 19 KiB (+15%) to the browser module: emcc also unrolls the generic loop. Removed.
+  - The rest of S1 adds 9.5 KiB to the module (120.6 → 130.0 KiB).
+- **Symbol from the cumulative table instead of `slut`** (SSE2: two 8-lane compares of `sl + 1` against
+  `cum[1..16]`, pack, movemask, ctz; `cum` strictly increases, so the lanes below `sl` are a prefix).
+  - The data per symbol drops from a 4 KiB row to 34 B. Simulated L1 read misses in the entropy decode fell 99%:
+    csgo 20.7 M → 0.23 M, mc3 2.37 M → 0.04 M (cachegrind, D1 48 KiB, L2 2 MiB).
+  - But it was 1.07–1.16× slower at 1 thread on 5 of 6 clips (mc3 0.99×), and 1.02–1.12× at 4 threads (mc3 0.94×).
+  - The `slut` reads hit in L2, and the 4 interleaved tile chains hide that latency. The compare sequence put more
+    latency on the chain than the L2 hit it replaced.
+  - So the table is kept, and kept warm instead (change 7).
+- Left neighbour as the symbol just decoded (a combined table `hq2[s][a] = hq_tab[msym(s) + a]`, so the
+  magnitude store and reload are off the dependency chain): 1.01–1.05× slower. The extra select cost more than the
+  store-forward it removed.
+
+**Result** (`results/s1_bench.jsonl`; before = the P5d tree, after = S1)
+
+| clip | 1 thread: ms/frame | ratio | 4 threads: ms/frame | ratio | 4 threads: fps |
+|---|---|---|---|---|---|
+| mc3 1080p screen | 11.5 → 9.3 | 0.79× | 6.5 → 4.2 | **0.61×** | 155 → 240 |
+| bbb 1080p cg | 7.3 → 5.9 | 0.77× | 4.1 → 2.7 | **0.70×** | 243 → 366 |
+| sc 720p game | 20.6 → 18.6 | 0.90× | 8.6 → 6.9 | **0.80×** | 116 → 145 |
+| ducks 720p camera | 23.8 → 20.0 | 0.84× | 10.7 → 7.8 | **0.72×** | 93 → 128 |
+| csgo 1080p game | 54.4 → 47.7 | 0.90× | 22.4 → 16.7 | **0.76×** | 45 → 60 |
+| neon8 1080p (10-bit source, top 8 bits) | 56.6 → 44.5 | 0.79× | 22.5 → 15.7 | **0.70×** | 44 → 64 |
+| neon 1080p 10-bit 4:4:4 (whole file, 4 frames) | 134.1 → 122.7 | 0.92× | 48.6 → 42.1 | **0.87×** | 21 → 24 |
+
+- Ratio: median over 5 alternating rounds (ranges in the data file). ms/frame: the best of the rounds.
+- 4:4:4 sources, 30 frames (neon8: 10). The pictures hash the same before and after in every run.
+- The 10-bit file gains less: its low pair (`src/lowpair4.c`) is not part of S1.
+- Phases at 4 threads after S1 (`results/s1_phases.jsonl`):
+  - frame setup 0.2–0.6 ms;
+  - slices busy 76–90%;
+  - store update 0.4–1.9 ms with a new codec, 0.3–1.0 ms once the store is mapped.
+
+**What remains**
+- The entropy decode is latency-bound, not instruction-bound. In csgo, about 12 cycles per symbol come from the
+  chain: symbol → magnitude → neighbour context → table row → next symbol. Each of the 4 interleaved tiles is
+  its own chain.
+  - Shortening the chain means a different context, which is a model change and outside S1.
+- At 4 threads the slice jobs keep the threads 76–90% busy. Each frame has 9 slices, and 9 slices on 4 threads
+  cannot balance.
+  - Each job also runs about 1.5× slower when four run at once than alone, so the vCPUs share host cores or memory
+    bandwidth. No scheduling change on this machine recovers that.
+- **Next step (S2, not built): frames in flight with the tile store.**
+  - The model already allows it: counts join the model `LP_DELAY` frames late.
+  - The batch decoder already runs several frames' entropy at once, but only when no store, map or panel is in use.
+  - With the store, frame t+1's entropy decode could run during frame t's last slices and store update. Frame
+    t+1's reconstruction would wait for the store.
+  - Ceiling on this machine: the idle 10–24% of the slice phase plus the serial store update.
+
+**Checks** (hard tests, `hard8`)
+- ASan+UBSan, TSan and clang UBSan on the unit tests (`test_lgf`, `test_pack`, `test_lowpair4`): clean.
+- ASan+UBSan damage fuzz of v4, v3 and 8-bit layout files through decode and push at 1 and 4 threads: 596 runs, 0
+  faults. Clang UBSan fuzz subset and TSan (threaded damaged decode and push, CLI decode / verify / encode): clean.
+- ASan CLI per 10-bit route at 1 and 3 threads: 12 ok. Clang release build: ctest 3 of 3.
+- gcc / clang and 1 / 4 threads: identical output.
+- Against the source before S1: decoded pictures hash the same for the 6 clips, the 8-bit layout files and the v4 /
+  v3 10-bit files at 1 and 4 threads (46 of 46).
+  - Encoded bytes are identical for sc, mc3, csgo and two 10-bit sources at 1 and 4 threads.
+  - ducks converted to gray, 4:2:0, 4:2:2 and RGB: identical bytes and decodes.
+- Baseline x86-64 build (no SSSE3, scalar fallbacks): unit tests under ASan+UBSan pass; decodes hash the same as
+  before S1.
+- WASM build (no x86 intrinsics, so the scalar paths): identical to the native decode on 5 10-bit routes and 2 8-bit
+  files.
+- `slut` after every change-only rewrite equals a full rebuild (debug build, all test files).
