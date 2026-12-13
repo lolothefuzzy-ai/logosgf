@@ -1,0 +1,42 @@
+Total Test time (real) =   0.01 sec
+clip codec bytes enc_s dec_s lossless
+sc v6.3_N16 26702516 1.246855523 .228869074 exact
+sc v6.3_N32 27634158 .446047477 .271851200 exact
+sc logos_pack 14714885 3.265440738 .322148285 exact
+luma0 sc pixels 921600 logos_pack 394782 ffv1 403670
+mc3 v6.3_N16 11393745 .709486872 .225123101 exact
+mc3 v6.3_N32 11473252 .332510487 .939475506 exact
+mc3 logos_pack 4009133 2.188838815 .413415408 exact
+luma0 mc3 pixels 2073600 logos_pack 404042 ffv1 419917
+csgo v6.3_N16 118281110 4.072069381 .867772690 exact
+csgo v6.3_N32 118593568 1.172468389 .940544890 exact
+csgo logos_pack 69896807 8.506936767 .897632446 exact
+luma0 csgo pixels 2073600 logos_pack 1215747 ffv1 1307827
+bbb v6.3_N16 5523253 .464802956 .230510636 exact
+bbb v6.3_N32 5655496 .275713553 .233537910 exact
+bbb logos_pack 3349854 1.063644485 .293976201 exact
+luma0 bbb pixels 2073600 logos_pack 414915 ffv1 388722
+ducks v6.3_N16 47696018 1.840284393 .389122256 exact
+ducks v6.3_N32 47591809 .504127049 .401619825 exact
+ducks logos_pack 43522849 3.173219789 .454305738 exact
+luma0 ducks pixels 921600 logos_pack 535823 ffv1 581755
+[Debugging_Y | RAW] Raw=907200
+[Debugging_Y | GRAY(x^(x>>1))] Raw=907200
+[Debugging_Y | MED(ZZ)] Raw=907200
+  MED Rice_240 = 441225 (51.36%) | Rice + Per-Plane GF32_Can16/3Orb = 440266 (51.47%, saved 959 B)
+[MobileScreen_Y | RAW] Raw=2073600
+[MobileScreen_Y | GRAY(x^(x>>1))] Raw=2073600
+[MobileScreen_Y | MED(ZZ)] Raw=2073600
+  MED Rice_240 = 604522 (70.85%) | Rice + Per-Plane GF32_Can16/3Orb = 595627 (71.28%, saved 8895 B)
+[Wikipedia_Y | RAW] Raw=2073600
+[Wikipedia_Y | GRAY(x^(x>>1))] Raw=2073600
+[Wikipedia_Y | MED(ZZ)] Raw=2073600
+  MED Rice_240 = 1320091 (36.34%) | Rice + Per-Plane GF32_Can16/3Orb = 1320091 (36.34%, saved 0 B)
+[NoiseOcean_Y | RAW] Raw=2073600
+[NoiseOcean_Y | GRAY(x^(x>>1))] Raw=2073600
+[NoiseOcean_Y | MED(ZZ)] Raw=2073600
+  MED Rice_240 = 507474 (75.53%) | Rice + Per-Plane GF32_Can16/3Orb = 498752 (75.95%, saved 8722 B)
+[DucksTakeOff_Y | RAW] Raw=907200
+[DucksTakeOff_Y | GRAY(x^(x>>1))] Raw=907200
+[DucksTakeOff_Y | MED(ZZ)] Raw=907200
+  MED Rice_240 = 541919 (40.26%) | Rice + Per-Plane GF32_Can16/3Orb = 541919 (40.26%, saved 0 B)

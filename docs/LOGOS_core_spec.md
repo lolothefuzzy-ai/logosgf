@@ -3174,3 +3174,54 @@ coder built around independent code blocks, with tier-2 parsing on the CPU):
 **Next steps.** (1) Encoder writes optional group checkpoints in a side record (container addition, CPU decode
 unchanged, byte-identical pictures). (2) A CPU reference that decodes from checkpoints in any order, to prove the
 split. (3) A GPU entropy kernel (CUDA or WebGPU), which needs a GPU-equipped environment. Not started.
+
+## 83. Review of the `gem` branch (standalone `logos_codec` v6.3), measured here
+
+The `gem` branch (another agent's work, commits up to b5cc82a) adds a separate codec tree, `logos_codec/` (v6.3:
+tile folding, GF(2)…GF(16) tables, IBC, AVX2 kernels, `.lgs` container, GF(16) Reed–Solomon transport) and
+`docs/bench/*_V63.md` with its own benchmarks, verified there with MSVC on Windows. Reviewed here on Linux
+(`docs/bench/scripts/gem_compare.sh`, results `gem_compare.txt`); nothing from it is merged.
+
+**Build and tests.**
+- gcc Release: builds clean, its `ctest` (1 test) passes; ASan + UBSan on that test: clean.
+- clang `-Werror`: fails on three counts. Two are portability bugs: `compat.h` uses `clock_gettime` /
+  `CLOCK_MONOTONIC` under `-std=c11` without `_POSIX_C_SOURCE`, and `logos_simd.c` has an unused static function
+  (`zz8_enc_s`). The third, `-march=native` on this AVX10 host, is a clang quirk, not the code.
+- `gf_bucket_probe.c` does not compile on gcc/Linux (`ptrdiff_t` without `<stddef.h>`).
+- TSan: 27 reports, all across an OpenMP region's join (write in `_omp_fn`, read after the region); consistent with
+  false positives from an uninstrumented libgomp, not confirmed.
+- Its docs cite `code/codec/...` paths; the code is in `logos_codec/`. Its probe inputs point to a private Windows path.
+
+**Whole-codec comparison** (30 frames, 4:4:4, 4 threads, all round trips byte-exact):
+
+| clip | v6.3 best N | logos_pack | v6.3 / logos_pack size | encode s v6.3 N32 / logos_pack |
+|---|---|---|---|---|
+| sc (screen) | 26.70 MB | 14.71 MB | 1.81× | 0.45 / 3.27 |
+| mc3 (game) | 11.39 MB | 4.01 MB | 2.84× | 0.33 / 2.19 |
+| csgo (game) | 118.28 MB | 69.90 MB | 1.69× | 1.17 / 8.51 |
+| bbb (animation) | 5.52 MB | 3.35 MB | 1.65× | 0.28 / 1.06 |
+| ducks (camera) | 47.59 MB | 43.52 MB | 1.09× | 0.50 / 3.17 |
+
+Decode wall time (including writing the raw output) is at parity (0.2–0.9 s either way; run-to-run spread is about as
+large as the gap). v6.3 encodes 4–7× faster and is 1.1–2.8× larger: a fast-encode design, not a size or decode win.
+Its own head-to-head table agrees (larger than FFV1 on natural content, e.g. MINECRAFT 20.7 vs 13.1 MiB).
+
+**Odd-width GF(8)/GF(32) quotient bucketing** (its newest probe, run on frame-0 luma of the same clips, filled into
+its 5 slots): its best scheme on every clip is plain MED + Rice; the GF(32) / Can16 buckets add 0–8.9 KB (0–1.5% of
+that size, 0 on two clips). Against real coders on the same luma frames, in bits per pixel:
+
+| clip | gem best (MED + Rice + GF32) | logos_pack | FFV1 level 3 |
+|---|---|---|---|
+| sc | 3.88 | 3.43 | 3.50 |
+| mc3 | 2.30 | 1.56 | 1.62 |
+| csgo | 5.09 | 4.69 | 5.05 |
+| bbb | 1.92 | 1.60 | 1.50 |
+| ducks | 4.78 | 4.65 | 5.05 |
+
+Its "% saved" figures are against raw bits, not against a real coder; against one they are 3–47% behind logos_pack.
+Nothing to take from the bucketing.
+
+**Worth a measurement here, not adopted:** rectangular partitions (8×16, 16×8, 4×16, 16×4). Its report: −9 to −13% on
+screen-content frame 0 inside v6.3, −1.4 to −4.9% on natural content. logos_pack already splits a tile into 8×8
+quarters for references (§ on 8×8 partitions); 16×8 / 8×16 halves would be a cheaper split signal. A gain inside a
+codec 1.1–2.8× larger does not transfer as is; it needs its own probe on logos_pack's header and residual coding.

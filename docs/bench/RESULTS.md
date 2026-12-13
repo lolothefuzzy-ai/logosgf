@@ -284,6 +284,14 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## Review of the gem branch (Dec 2026; spec §83)
+
+`scripts/gem_compare.sh`, `results/gem_compare.txt`. Its standalone codec (v6.3) against logos_pack, 30 frames 4:4:4,
+4 threads, byte-exact: v6.3 is 1.81× (sc), 2.84× (mc3), 1.69× (csgo), 1.65× (bbb), 1.09× (ducks) larger, encodes
+4–7× faster, decodes at parity. Its GF(32) bucketing on frame-0 luma: 0–1.5% over its own MED + Rice, and 3–47%
+behind logos_pack in bits per pixel. Build issues found: clang `-Werror` (POSIX clock, unused function), probe needs
+`<stddef.h>` on gcc/Linux.
+
 ## GPU split points (Dec 2026; spec §82, measured, nothing built)
 
 `scripts/s1_gpu_units.py`, `results/s1_gpu_units.jsonl`, chart `charts/s1_gpu_units.png` (`scripts/s1_gpu_plot.py`).
