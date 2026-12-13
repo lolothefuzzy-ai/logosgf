@@ -85,7 +85,7 @@ Line counts are approximate (function bodies, not counting shared plumbing).
 |---|---|---|---|---|---|---|
 | 7.1 | fast = 1 | Full search every 8th frame; MREF_BAR 12. | Encode speed. | v0.10: ≤ 0.2% size except bbb +2.6%; recovers only 3–17% of encode time. V1: +0.82% for about −33% encode time. | — | KEEP as the V1 "fast" preset. |
 | 7.2 | fast = 2 | Faster gating. | Encode speed. | v0.10: +5–9% size. V1: +2.56%, photobrowsing +12.8%. | — | REMOVE candidate (or redesign); not a V1 preset. |
-| 7.3 | Analysis switches (LP_PTPROBE, LP_DUMP, LP_HDUMP, LP_IBCPROBE, LP_IBCLOG, MREF_FORCE, ablation macros) | Compile-time probes. | Future measurement. | Each produced a results file. | Dead code in release builds. | REVISIT before the source push: move probes out of the release file. |
+| 7.3 | Analysis switches (LP_PTPROBE, LP_DUMP, LP_HDUMP, LP_IBCPROBE, LP_IBCLOG, MREF_FORCE, ablation macros) | Compile-time probes. | Future measurement. | Each produced a results file. | Dead code in release builds. | DONE (spec §84): analysis probes removed, −421 lines, output identical. Tuning constants kept for the tuning matrix. |
 
 ## 8. Measurement tooling (not shipped, but it decides everything above)
 
