@@ -634,17 +634,6 @@ lp_ctx *lp_create_cfg(int width, int height, const lp_config *cfg) {
 }
 lp_ctx *lp_create(int width, int height) { return lp_create_cfg(width, height, NULL); }
 void lp_destroy(lp_ctx *c) {
-#ifdef LP_SHPROBE
-    { void sh_report(void); sh_report(); }
-#elif defined(LP_RTPROBE)
-    { void rt_report(void); rt_report(); }
-#endif
-#ifdef LP_PTPROBE
-    { void pt_report(void); pt_report(); }
-#endif
-#ifdef LP_IBCPROBE
-    { void ib_report(void); if (c && !c->nslot) ib_report(); }
-#endif
     if (!c) return;
     if (c->mtot != &c->mtot_v) *c->mtot -= c->mem; /* a slot: leaves the root's count */
     free(c->cur); free(c->ref); free(c->mvx); free(c->mvy); free(c->ibx); free(c->iby); free(c->qd); for (int k = 0; k < 2; k++) { free(c->ibt[k].g); free(c->ibt[k].next); free(c->ibt[k].head); } free(c->mfr); free(c->mref); for (int k = 0; k < PAN_MAX; k++) free(c->pan[k]); free(c->pkind); free(c->ckind);
@@ -1287,32 +1276,11 @@ typedef struct enc_slice_s {
 #define QSYM(CTX, S, ST) do { const int q_ = (CTX), s_ = (S); \
         es->sym[es->nsym++] = (uint32_t)q_ | (uint32_t)s_ << 8 | (uint32_t)(ST) << 12; es->fc[q_][s_]++; } while (0)
 static inline void put_lsb(bw_t *lb, unsigned v) { const int nr = nraw_tab[v]; bw_put(lb, v & ((1u << nr) - 1), nr); }
-#ifdef LP_DUMP
-#include <stdio.h>
-#endif
-#ifdef LP_DUMP /* analysis only (1 thread, 1 slice): per payload tile, tile id + per pixel/channel sym, ctx (255 = zero block), nraw, low bits */
-static FILE *g_dump; static int g_tid[1 << 14], g_tbase, g_frame;
-#endif
 static void code_group(enc_slice *es, uint8_t (*r)[3][TP], int k, bw_t *lb) {
     mag_t m[KT][3];
     uint8_t z[KT][3][16];
     for (int t = 0; t < k; t++)
         for (int ch = 0; ch < 3; ch++) { mag_fill(m[t][ch], r[t][ch]); zero_flags(r[t][ch], z[t][ch]); }
-#ifdef LP_DUMP
-    if (!g_dump) g_dump = fopen(getenv("LP_DUMP_FILE") ? getenv("LP_DUMP_FILE") : "lp_dump.bin", "wb");
-    for (int t = 0; t < k; t++) {
-        const uint16_t hd[2] = {(uint16_t)g_frame, (uint16_t)g_tid[g_tbase + t]};
-        uint8_t rec[3][TP][4];
-        for (int ch = 0; ch < 3; ch++) for (int i = 0; i < TP; i++) {
-            const int b = ((i >> 6) << 2) | ((i & 15) >> 2), p = MP(i), v = r[t][ch][i];
-            const int bq = ch == 1 ? 0 : bq_tab[m[t][1][p]];
-            rec[ch][i][0] = (uint8_t)sym_tab[v]; rec[ch][i][1] = z[t][ch][b] ? 255 : (uint8_t)ctx_p(m[t][ch], bq, p);
-            rec[ch][i][2] = (uint8_t)nraw_tab[v]; rec[ch][i][3] = (uint8_t)(v & ((1u << nraw_tab[v]) - 1));
-        }
-        fwrite(hd, sizeof hd, 1, g_dump); fwrite(rec, sizeof rec, 1, g_dump);
-    }
-    g_tbase += k;
-#endif
     for (int b = 0; b < 16; b++)
         for (int t = 0; t < k; t++) QSYM(fctx(z[t][1], NULL, b), z[t][1][b], t);
     for (int b = 0; b < 16; b++)
@@ -1340,9 +1308,6 @@ static void code_group(enc_slice *es, uint8_t (*r)[3][TP], int k, bw_t *lb) {
 }
 static void code_row(lp_ctx *c, enc_slice *es, bw_t *lb) {
     (void)c;
-#ifdef LP_DUMP
-    g_tbase = 0;
-#endif
     for (int g = 0; g < es->nrow; g += KT) code_group(es, es->rowres + g, es->nrow - g < KT ? es->nrow - g : KT, lb);
     es->nrow = 0;
 }
@@ -2468,131 +2433,6 @@ typedef struct enc_job_s {
     unsigned npay, ncc, pcuse, nmref, nibc, nsplit, ntry; uint64_t msave, mcost; /* nmref: tiles coded from the panel, msave / mcost: their saving / all costs (1/16 bit); pcuse: tiles coded with a vector only phase correlation offered */
 } enc_job;
 
-#ifdef LP_PTPROBE /* analysis only: 8x8 partitions (4 vectors per 16x16 tile, quarter-pel), gain vs the chosen tile;
-                      pass 0: t-1 only, pass 1: each quarter also picks its own panel frame (+1B side per quarter) */
-#include <stdio.h>
-static double g_pt_n, g_pt_base, g_pt_w[2][3], g_pt_g[2][3];
-static unsigned qsad8(const lp_ctx *c, int x0, int y0, int q, int px, int py, int fl, uint8_t *tmp) {
-    const int ix = px >> 2, iy = py >> 2, fr = (px & 3) | (py & 3) << 2;
-    if (ix < -127 || ix > 127 || iy < -127 || iy > 127) return UINT_MAX;
-    if (fr) fetch_sub(c, x0 + ix, y0 + iy, fr | fl << 4, tmp); else fetch(c, x0 + ix, y0 + iy, tmp);
-    const int ox = (q & 1) * 8, oy = (q >> 1) * 8; unsigned s = 0;
-    for (int y = oy; y < oy + 8; y++) {
-        const uint8_t *a = c->cur + (size_t)(y0 + y) * c->stride + (size_t)(x0 + ox) * 3, *b = tmp + y * TROW + ox * 3;
-        for (int i = 0; i < 24; i++) s += (unsigned)abs(a[i] - b[i]);
-    }
-    return s;
-}
-static unsigned pt_quarter(const lp_ctx *c, int x0, int y0, int q, const int *cx, const int *cy, int qx0, int qy0, int d, uint8_t *out) {
-    uint8_t tmp[T * TROW];
-    static const int dd[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}};
-    int sx[9] = {qx0, 4 * cx[0], 4 * cx[1], 4 * cx[2], 4 * cx[3], qx0 * d, 4 * cx[0] * d, 4 * cx[1] * d, 0}, sy[9] = {qy0, 4 * cy[0], 4 * cy[1], 4 * cy[2], 4 * cy[3], qy0 * d, 4 * cy[0] * d, 4 * cy[1] * d, 0};
-    unsigned bs = UINT_MAX; int bx = 0, by = 0, bf = 0;
-    for (int i = 0; i < (d > 1 ? 9 : 5); i++) { unsigned s1 = qsad8(c, x0, y0, q, sx[i], sy[i], 0, tmp); if (s1 < bs) { bs = s1; bx = sx[i]; by = sy[i]; } }
-    if (bs == UINT_MAX) return bs;
-    for (int step = 16; step >= 1 && bs; step >>= 1)
-        for (int moved = 1, it = 0; moved && it < 8; it++) {
-            moved = 0; const int ox = bx, oy = by;
-            for (int j = 0; j < 8; j++) { const unsigned s1 = qsad8(c, x0, y0, q, ox + dd[j][0] * step, oy + dd[j][1] * step, 0, tmp);
-                if (s1 < bs) { bs = s1; bx = ox + dd[j][0] * step; by = oy + dd[j][1] * step; moved = 1; } }
-        }
-    if ((bx | by) & 3) { unsigned s1 = qsad8(c, x0, y0, q, bx, by, 1, tmp); if (s1 < bs) { bs = s1; bf = 1; } }
-    qsad8(c, x0, y0, q, bx, by, bf, tmp);
-    const int ox = (q & 1) * 8, oy = (q >> 1) * 8;
-    for (int y = oy; y < oy + 8; y++) memcpy(out + y * TROW + ox * 3, tmp + y * TROW + ox * 3, 24);
-    return bs;
-}
-static int pt_cost(const lp_ctx *c, int x0, int y0, const uint8_t *pred) {
-    uint8_t raw[3][TP], res[3][TP];
-    mc_residual(c, x0, y0, pred, raw);
-    int pc = INT_MAX;
-    for (int cc = 0; cc <= 1; cc++) { int v = eval_bounded(c, raw, 0, cc, res, 384, INT_MAX); if (v < pc) pc = v; }
-    return pc;
-}
-static void pt_probe(lp_ctx *c, int x0, int y0, const int *cx, const int *cy, int qx0, int qy0, int bestcost) {
-    uint8_t pred[T * TROW], cand[T * TROW];
-    static const int side[3] = {256 + 3 * 128, 256 + 6 * 128, 256 + 9 * 128}; /* own vector 2B + 3 more at 1/2/3 B */
-    g_pt_n++; g_pt_base += bestcost / 128.0;
-    for (int pass = 0; pass < 2; pass++) {
-        const int nref = pass ? 1 + c->pan_n : 1;
-        int nonzero = 0;
-        for (int q = 0; q < 4; q++) {
-            unsigned bq = UINT_MAX;
-            for (int r = 0; r < nref; r++) {
-                tl_mref = r ? c->pan[r - 1] : NULL;
-                const unsigned s1 = pt_quarter(c, x0, y0, q, cx, cy, qx0, qy0, r + 1, cand);
-                if (s1 < bq) { bq = s1; nonzero += r && q == 0 ? 0 : 0; const int ox = (q & 1) * 8, oy = (q >> 1) * 8;
-                    for (int y = oy; y < oy + 8; y++) memcpy(pred + y * TROW + ox * 3, cand + y * TROW + ox * 3, 24); }
-            }
-            tl_mref = NULL;
-        }
-        const int pc = pt_cost(c, x0, y0, pred), extra = pass ? 4 * 128 : 0;
-        for (int k = 0; k < 3; k++) if (pc != INT_MAX && pc + side[k] + extra < bestcost) { g_pt_w[pass][k]++; g_pt_g[pass][k] += (bestcost - pc - side[k] - extra) / 128.0; }
-        (void)nonzero;
-    }
-}
-void pt_report(void) {
-    for (int p = 0; p < 2; p++)
-        fprintf(stderr, "PT%s tiles %.0f base %.0fB | side 1B/vec: win %.0f gain %.0fB | 2B: win %.0f gain %.0fB | 3B: win %.0f gain %.0fB\n", p ? "panel" : "t1",
-                g_pt_n, g_pt_base, g_pt_w[p][0], g_pt_g[p][0], g_pt_w[p][1], g_pt_g[p][1], g_pt_w[p][2], g_pt_g[p][2]);
-}
-#endif
-#ifdef LP_IBCPROBE /* analysis only (1 slice): exact intra block copy. Per frame, hash every 16x16 and 8x8 block position of
-   cur; per coded tile, look for an exact copy of the whole tile (IBC16) or of each 8x8 quarter (IBC8) in the already coded
-   part of the same frame (source fully above the tile row, or fully left of the tile within it). Gain vs the encoder's
-   cost of the tile's chosen coding; side cost: IBC16 4 B per tile; IBC8 as a partition: 1 B + 3 B per exact quarter,
-   the other quarters keep their share of the tile's cost (an upper bound: their cost is not re-searched as 8x8). */
-#include <stdio.h>
-static uint64_t *g_ib_h[2]; static int32_t *g_ib_head[2], *g_ib_next[2]; static int g_ib_w, g_ib_hh, g_ib_lg = 20;
-static double g_ib_st[2][8]; /* [key][0 tiles coded, 1 cost, 2 ibc16 hits, 3 ibc16 gain, 4 quarters hit, 5 ibc8 gain, 6 tiles with >=1 quarter] */
-static uint64_t ib_hash(const uint8_t *p, size_t stride, int n) {
-    uint64_t h = 0x9E3779B97F4A7C15ull;
-    for (int y = 0; y < n; y++, p += stride) for (int i = 0; i < 3 * n; i += 8) { uint64_t v = 0; memcpy(&v, p + i, (3 * n - i) < 8 ? (size_t)(3 * n - i) : 8); h = (h ^ v) * 0xC2B2AE3D27D4EB4Full; h ^= h >> 29; }
-    return h | 1;
-}
-static void ib_build(const lp_ctx *c) {
-    const int W = c->pw, H = c->ph; const size_t N = (size_t)W * H;
-    if (g_ib_w != W || g_ib_hh != H) {
-        for (int k = 0; k < 2; k++) { free(g_ib_h[k]); free(g_ib_head[k]); free(g_ib_next[k]);
-            g_ib_h[k] = malloc(N * 8); g_ib_next[k] = malloc(N * 4); g_ib_head[k] = malloc(((size_t)1 << g_ib_lg) * 4); }
-        g_ib_w = W; g_ib_hh = H;
-    }
-    for (int k = 0; k < 2; k++) {
-        const int n = k ? 8 : 16;
-        memset(g_ib_head[k], 0xFF, ((size_t)1 << g_ib_lg) * 4);
-        for (int y = 0; y + n <= H; y++) for (int x = 0; x + n <= W; x++) {
-            const size_t i = (size_t)y * W + x; const uint64_t h = ib_hash(c->cur + (size_t)y * c->stride + (size_t)x * 3, c->stride, n);
-            g_ib_h[k][i] = h; const uint32_t b = (uint32_t)((h * 0x9E3779B97F4A7C15ull) >> (64 - g_ib_lg));
-            g_ib_next[k][i] = g_ib_head[k][b]; g_ib_head[k][b] = (int32_t)i;
-        }
-    }
-}
-/* exact causal match of the n x n block at (bx,by) inside tile (x0,y0): source fully above the tile row, or fully left */
-static int ib_find(const lp_ctx *c, int k, int bx, int by, int x0, int y0) {
-    const int n = k ? 8 : 16, W = g_ib_w; const size_t i0 = (size_t)by * W + bx; const uint64_t h = g_ib_h[k][i0];
-    int steps = 0;
-    for (int32_t j = g_ib_head[k][(uint32_t)((h * 0x9E3779B97F4A7C15ull) >> (64 - g_ib_lg))]; j >= 0 && steps < 512; j = g_ib_next[k][j], steps++) {
-        if (g_ib_h[k][j] != h) continue;
-        const int sx = j % W, sy = j / W;
-        if (!(sy + n <= y0 || (sx + n <= x0 && sy + n <= y0 + T))) continue;
-        int same = 1;
-        for (int y = 0; y < n && same; y++) same = !memcmp(c->cur + (size_t)(sy + y) * c->stride + (size_t)sx * 3, c->cur + (size_t)(by + y) * c->stride + (size_t)bx * 3, (size_t)n * 3);
-        if (same) return 1;
-    }
-    return 0;
-}
-static void ib_probe(const lp_ctx *c, int key, int x0, int y0, int bestcost) {
-    double *s = g_ib_st[key]; s[0]++; s[1] += bestcost / 128.0;
-    if (ib_find(c, 0, x0, y0, x0, y0)) { s[2]++; const double g = bestcost / 128.0 - 4; if (g > 0) s[3] += g; return; }
-    int q = 0; for (int k = 0; k < 4; k++) q += ib_find(c, 1, x0 + (k & 1) * 8, y0 + (k >> 1) * 8, x0, y0);
-    if (q) { s[4] += q; s[6]++; const double g = bestcost / 128.0 * q / 4 - (1 + 3 * q); if (g > 0) s[5] += g; }
-}
-void ib_report(void) {
-    for (int k = 0; k < 2; k++) { const double *s = g_ib_st[k];
-        fprintf(stderr, "IB%s coded %.0f cost %.0fB | ibc16 tiles %.0f gain %.0fB (%.2f%%) | ibc8 quarters %.0f in %.0f tiles gain %.0fB (%.2f%%)\n",
-                k ? "key" : "P", s[0], s[1], s[2], s[3], s[1] > 0 ? 100 * s[3] / s[1] : 0, s[4], s[6], s[5], s[1] > 0 ? 100 * s[5] / s[1] : 0); }
-}
-#endif
 /* ---------------- intra block copy (encoder): exact 16x16 copies from inside the frame ----------------
    Every 16x16 position of cur gets a 2D rolling polynomial hash (row hash rolled along x, then along y). Hash chains run
    in raster order (head = topmost, leftmost), so a lookup stops at the first source below the tile. Matches are verified. */
@@ -3021,232 +2861,6 @@ static int split_try(lp_ctx *c, int key, int x0, int y0, int ys, const int *cx, 
 #endif
     return got;
 }
-#ifdef LP_RTPROBE /* analysis only (1 encoder thread): rectangular partitions of a 16x16 inter tile, each part with its own
-                       t-1 vector (bilinear quarter-pel). Shapes: H 2x16x8, V 2x8x16, Q 4x8x8 (control: this probe's search),
-                       SH 4x16x4, SV 4x4x16. H / V / Q map onto split quarters and are costed exactly by split_eval (header
-                       coding included); SH / SV need new syntax: residual exact, header 2 B + per new vector 1 B or 3 B. */
-#include <stdio.h>
-enum { RT_H, RT_V, RT_Q, RT_SH, RT_SV, RT_H4, RT_H12, RT_V4, RT_V12, RT_N };
-static const char *rt_name[RT_N] = {"H 16x8", "V 8x16", "Q 8x8", "SH 16x4", "SV 4x16", "H 4|12", "H 12|4", "V 4|12", "V 12|4"};
-static double g_rt_n, g_rt_base, g_rt_w[RT_N][2], g_rt_g[RT_N][2], g_rt_uw[4], g_rt_ug[4], g_rt_cur_split;
-static void rt_rect(int p, int i, int *rx, int *ry, int *rw, int *rh) {
-    switch (p) {
-    case RT_H: *rx = 0; *ry = 8 * i; *rw = 16; *rh = 8; break;
-    case RT_V: *rx = 8 * i; *ry = 0; *rw = 8; *rh = 16; break;
-    case RT_Q: *rx = 8 * (i & 1); *ry = 8 * (i >> 1); *rw = 8; *rh = 8; break;
-    case RT_SH: *rx = 0; *ry = 4 * i; *rw = 16; *rh = 4; break;
-    case RT_SV: *rx = 4 * i; *ry = 0; *rw = 4; *rh = 16; break;
-    default: { const int cut = p == RT_H4 || p == RT_V4 ? 4 : 12, a = i ? cut : 0, l = i ? 16 - cut : cut;
-        if (p == RT_H4 || p == RT_H12) { *rx = 0; *ry = a; *rw = 16; *rh = l; } else { *rx = a; *ry = 0; *rw = l; *rh = 16; } }
-    }
-}
-/* SAD of rect (rx,ry,rw,rh) of tile (x0,y0) predicted from t-1 at quarter-pel (px,py), bilinear; the prediction in tmp */
-static unsigned rt_sad(const lp_ctx *c, int x0, int y0, int rx, int ry, int rw, int rh, int px, int py, uint8_t *tmp) {
-    const int ix = px >> 2, iy = py >> 2, fr = (px & 3) | (py & 3) << 2;
-    if (ix < -127 || ix > 127 || iy < -127 || iy > 127) return UINT_MAX;
-    if (fr) fetch_sub(c, x0 + ix, y0 + iy, fr, tmp); else fetch(c, x0 + ix, y0 + iy, tmp);
-    unsigned s = 0;
-    for (int y = ry; y < ry + rh; y++) {
-        const uint8_t *a = c->cur + (size_t)(y0 + y) * c->stride + (size_t)(x0 + rx) * 3, *b = tmp + y * TROW + rx * 3;
-        for (int i = 0; i < rw * 3; i++) s += (unsigned)abs(a[i] - b[i]);
-    }
-    return s;
-}
-static unsigned rt_search(const lp_ctx *c, int x0, int y0, int rx, int ry, int rw, int rh, const int *sx, const int *sy, int ns, int *vx, int *vy, uint8_t *pred) {
-    static const int dd[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}};
-    uint8_t tmp[T * TROW];
-    unsigned bs = UINT_MAX; int bx = 0, by = 0;
-    for (int i = 0; i < ns; i++) { const int px = sx[i] & ~3, py = sy[i] & ~3; const unsigned s1 = rt_sad(c, x0, y0, rx, ry, rw, rh, px, py, tmp); if (s1 < bs) { bs = s1; bx = px; by = py; } }
-    if (bs == UINT_MAX) return bs;
-    for (int step = 8; step >= 1 && bs; step >>= 1)
-        for (int moved = 1, it = 0; moved && it < 8; it++) {
-            moved = 0; const int ox = bx, oy = by;
-            for (int k = 0; k < 8; k++) { const unsigned s1 = rt_sad(c, x0, y0, rx, ry, rw, rh, ox + 4 * dd[k][0] * step, oy + 4 * dd[k][1] * step, tmp);
-                if (s1 < bs) { bs = s1; bx = ox + 4 * dd[k][0] * step; by = oy + 4 * dd[k][1] * step; moved = 1; } }
-        }
-    for (int step = 2; step >= 1 && bs; step--) {
-        const int ox = bx, oy = by;
-        for (int k = 0; k < 8; k++) { const unsigned s1 = rt_sad(c, x0, y0, rx, ry, rw, rh, ox + dd[k][0] * step, oy + dd[k][1] * step, tmp);
-            if (s1 < bs) { bs = s1; bx = ox + dd[k][0] * step; by = oy + dd[k][1] * step; } }
-    }
-    rt_sad(c, x0, y0, rx, ry, rw, rh, bx, by, tmp);
-    for (int y = ry; y < ry + rh; y++) memcpy(pred + y * TROW + rx * 3, tmp + y * TROW + rx * 3, (size_t)rw * 3);
-    *vx = bx; *vy = by;
-    return bs;
-}
-static lp_quarter rt_q(int vx, int vy) {
-    if (!(vx | vy)) return (lp_quarter){0, 0, Q_COLOC, 0, 0};
-    return (lp_quarter){(int16_t)(vx >> 2), (int16_t)(vy >> 2), Q_MV, 0, (uint8_t)((vx & 3) | (vy & 3) << 2)};
-}
-static void rt_probe(lp_ctx *c, int x0, int y0, const int *cx, const int *cy, int tvx, int tvy, int bestcost, int was_split, const vlist *vl) {
-    uint8_t pred[T * TROW];
-    int cost[RT_N][2];
-    g_rt_n++; g_rt_base += bestcost / 128.0; g_rt_cur_split += was_split;
-    for (int p = 0; p < RT_N; p++) {
-        const int np = p == RT_Q || p == RT_SH || p == RT_SV ? 4 : 2;
-        int vx[4], vy[4];
-        for (int i = 0; i < np; i++) {
-            int rx, ry, rw, rh;
-            rt_rect(p, i, &rx, &ry, &rw, &rh);
-            int sx[8] = {0, tvx, 4 * cx[0], 4 * cx[1], 4 * cx[2], 4 * cx[3], i ? vx[i - 1] : 0, 0}, sy[8] = {0, tvy, 4 * cy[0], 4 * cy[1], 4 * cy[2], 4 * cy[3], i ? vy[i - 1] : 0, 0};
-            if (rt_search(c, x0, y0, rx, ry, rw, rh, sx, sy, 7, &vx[i], &vy[i], pred) == UINT_MAX) { vx[i] = vy[i] = 0; rt_sad(c, x0, y0, rx, ry, rw, rh, 0, 0, pred); }
-        }
-        cost[p][0] = cost[p][1] = INT_MAX;
-        if (p <= RT_Q) { /* exact: split syntax */
-            lp_quarter Q[4]; unsigned qs[4];
-            for (int q = 0; q < 4; q++) { const int i = p == RT_H ? q >> 1 : p == RT_V ? q & 1 : q; Q[q] = rt_q(vx[i], vy[i]); }
-            for (int q = 0; q < 4; q++) qs[q] = q_mv(c, x0, y0, q, 4 * Q[q].dx + (Q[q].fr & 3), 4 * Q[q].dy + (Q[q].fr >> 2), NULL, UINT_MAX);
-            int b = bestcost; split_t sp; uint8_t res[3][TP];
-            if (split_eval(c, 0, x0, y0, Q, qs, 1, 1, vl, &b, &sp, res)) cost[p][0] = cost[p][1] = b;
-        } else { /* strips: new syntax, header estimated */
-            uint8_t raw[3][TP], res[3][TP];
-            mc_residual(c, x0, y0, pred, raw);
-            int rc = INT_MAX;
-            for (int cc = 0; cc <= 1; cc++) { const int v = eval_bounded(c, raw, 0, cc, res, 0, INT_MAX); if (v < rc) rc = v; }
-            int nv = 0;
-            for (int i = 0; i < np; i++) nv += (vx[i] | vy[i]) && !(i && vx[i] == vx[i - 1] && vy[i] == vy[i - 1]);
-            if (rc != INT_MAX) for (int k = 0; k < 2; k++) cost[p][k] = rc + 2 * 128 + nv * (k ? 3 : 1) * 128;
-        }
-        for (int k = 0; k < 2; k++) if (cost[p][k] < bestcost) { g_rt_w[p][k]++; g_rt_g[p][k] += (bestcost - cost[p][k]) / 128.0; }
-    }
-    /* unions: [0] H|V (existing syntax, search only), [1] all shapes at 1 B/vector, [2] all at 3 B/vector,
-       [3] two-part shapes only (H, V, off-centre halves) at 3 B/vector */
-    int u[4] = {bestcost, bestcost, bestcost, bestcost};
-    for (int p = RT_H; p <= RT_V; p++) for (int k = 0; k < 4; k++) if (cost[p][0] < u[k]) u[k] = cost[p][0];
-    for (int p = RT_Q; p < RT_N; p++) { if (cost[p][0] < u[1]) u[1] = cost[p][0]; if (cost[p][1] < u[2]) u[2] = cost[p][1]; if (p >= RT_H4 && cost[p][1] < u[3]) u[3] = cost[p][1]; }
-    for (int k = 0; k < 4; k++) if (u[k] < bestcost) { g_rt_uw[k]++; g_rt_ug[k] += (bestcost - u[k]) / 128.0; }
-}
-void rt_report(void) {
-    fprintf(stderr, "RT tiles %.0f (already split %.0f) cost %.0fB\n", g_rt_n, g_rt_cur_split, g_rt_base);
-    for (int p = 0; p < RT_N; p++)
-        fprintf(stderr, "RT %-8s win %.0f gain %.0fB%s", rt_name[p], g_rt_w[p][0], g_rt_g[p][0], p >= RT_SH ? "" : " (exact)\n"),
-        p >= RT_SH ? fprintf(stderr, " (1B/vec) | win %.0f gain %.0fB (3B/vec)\n", g_rt_w[p][1], g_rt_g[p][1]) : 0;
-    fprintf(stderr, "RT union H|V win %.0f gain %.0fB | all 1B win %.0f gain %.0fB | all 3B win %.0f gain %.0fB | 2-part 3B win %.0f gain %.0fB\n",
-            g_rt_uw[0], g_rt_ug[0], g_rt_uw[1], g_rt_ug[1], g_rt_uw[2], g_rt_ug[2], g_rt_uw[3], g_rt_ug[3]);
-}
-#ifdef LP_SHPROBE /* analysis only: two-source shape families vs a per-pixel oracle. Per split-candidate tile: up to 8
-                     distinct t-1 vectors (from per-part searches), every pair, every mask of each family picked by
-                     SAD + SPLIT_LAMBDA x side bytes, then the family's best pair/mask costed exactly (residual exact,
-                     header estimated: 2 B + 3 B per nonzero vector + shape id bits). Families:
-                     R rect cuts (6), L corner quarters + centre 8x8 (5), W wedges (8 angles x 7 offsets, pixel exact),
-                     G free 4x4-grid mask (16 bits), O per-pixel oracle (no mask cost: the ceiling of any 2-part shape) */
-enum { SF_R, SF_L, SF_W, SF_G, SF_O, SF_N };
-static const char *sf_name[SF_N] = {"rect", "corner", "wedge", "grid4", "oracle"};
-static const int sf_bits[SF_N] = {3, 3, 6, 16, 0};
-#define SH_MAXM 80
-static uint8_t sh_m[SH_MAXM][256]; static int sh_fam[SH_MAXM], sh_nm;
-static double g_sh_w[SF_N + 1], g_sh_g[SF_N + 1], g_sh_mw[SH_MAXM + 1], g_sh_mg[SH_MAXM + 1];
-static void sh_init(void) {
-    if (sh_nm) return;
-    uint8_t m[256];
-    for (int f = 0; f < 3; f++) {
-        int n = f == SF_R ? 6 : f == SF_L ? 5 : 56;
-        for (int k = 0; k < n; k++) {
-            for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
-                int v;
-                if (f == SF_R) { const int cut = 4 * (k % 3 + 1); v = k < 3 ? y < cut : x < cut; }
-                else if (f == SF_L) v = k < 4 ? ((x >> 3) == (k & 1) && (y >> 3) == (k >> 1)) : (x >= 4 && x < 12 && y >= 4 && y < 12);
-                else { const double th = (k / 7) * M_PI / 8, d = 2.0 * (k % 7 - 3);
-                       v = (x + 0.5 - 8) * cos(th) + (y + 0.5 - 8) * sin(th) < d; }
-                m[y * 16 + x] = (uint8_t)v;
-            }
-            int cnt = 0; for (int i = 0; i < 256; i++) cnt += m[i];
-            if (cnt == 0 || cnt == 256) continue;
-            int dup = 0;
-            for (int j = 0; j < sh_nm && !dup; j++) { int same = 1, inv = 1; for (int i = 0; i < 256; i++) { same &= sh_m[j][i] == m[i]; inv &= sh_m[j][i] != m[i]; } dup = same || inv; }
-            if (dup || sh_nm == SH_MAXM) continue;
-            memcpy(sh_m[sh_nm], m, 256); sh_fam[sh_nm++] = f;
-        }
-    }
-}
-static int sh_exact(const lp_ctx *c, int x0, int y0, const uint8_t *pa, const uint8_t *pb, const uint8_t *m) {
-    uint8_t pred[T * TROW], raw[3][TP], res[3][TP];
-    for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) memcpy(pred + y * TROW + x * 3, (m[y * 16 + x] ? pa : pb) + y * TROW + x * 3, 3);
-    mc_residual(c, x0, y0, pred, raw);
-    int rc = INT_MAX;
-    for (int cc = 0; cc <= 1; cc++) { const int v = eval_bounded(c, raw, 0, cc, res, 0, INT_MAX); if (v < rc) rc = v; }
-    return rc;
-}
-static void sh_probe(lp_ctx *c, int x0, int y0, const int *cx, const int *cy, int tvx, int tvy, int bestcost) {
-    static _Thread_local uint8_t pv[8][T * TROW];
-    uint8_t tmp[T * TROW];
-    int vx[8], vy[8], nv = 0;
-    sh_init();
-    g_rt_n++; g_rt_base += bestcost / 128.0;
-    /* candidate vectors: per-part searches of halves, quarters and off-centre halves */
-    static const int shapes[7] = {RT_H, RT_V, RT_Q, RT_H4, RT_H12, RT_V4, RT_V12};
-    for (int si = 0; si < 7; si++) {
-        const int p = shapes[si], np = p == RT_Q ? 4 : 2;
-        for (int i = 0; i < np; i++) {
-            int rx, ry, rw, rh, ax, ay;
-            rt_rect(p, i, &rx, &ry, &rw, &rh);
-            int sx[7] = {0, tvx, 4 * cx[0], 4 * cx[1], 4 * cx[2], 4 * cx[3], 0}, sy[7] = {0, tvy, 4 * cy[0], 4 * cy[1], 4 * cy[2], 4 * cy[3], 0};
-            if (rt_search(c, x0, y0, rx, ry, rw, rh, sx, sy, 6, &ax, &ay, tmp) == UINT_MAX) continue;
-            int dup = 0; for (int j = 0; j < nv; j++) dup |= vx[j] == ax && vy[j] == ay;
-            if (!dup && nv < 8) { vx[nv] = ax; vy[nv] = ay; nv++; }
-        }
-    }
-    if (nv < 2) return;
-    unsigned e[8][256];
-    for (int v = 0; v < nv; v++) {
-        const int ix = vx[v] >> 2, iy = vy[v] >> 2, fr = (vx[v] & 3) | (vy[v] & 3) << 2;
-        if (fr) fetch_sub(c, x0 + ix, y0 + iy, fr, pv[v]); else fetch(c, x0 + ix, y0 + iy, pv[v]);
-        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
-            const uint8_t *a = c->cur + (size_t)(y0 + y) * c->stride + (size_t)(x0 + x) * 3, *b = pv[v] + y * TROW + x * 3;
-            e[v][y * 16 + x] = (unsigned)(abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]));
-        }
-    }
-    /* per family: best (pair, mask, orientation) by SAD + lambda x side */
-    long bsc[SF_N]; int bA[SF_N], bB[SF_N], bmi[SF_N]; uint8_t bm[SF_N][256];
-    for (int f = 0; f < SF_N; f++) { bsc[f] = LONG_MAX; bmi[f] = -1; }
-    for (int a = 0; a < nv; a++) for (int b = a + 1; b < nv; b++) {
-        const int side = 2 + 3 * (!!(vx[a] | vy[a]) + !!(vx[b] | vy[b]));
-        long sA = 0, sB = 0; for (int i = 0; i < 256; i++) { sA += e[a][i]; sB += e[b][i]; }
-        for (int mi = 0; mi < sh_nm; mi++) {
-            long sd = 0; const uint8_t *m = sh_m[mi];
-            for (int i = 0; i < 256; i++) if (m[i]) sd += (long)e[a][i] - (long)e[b][i];
-            const int f = sh_fam[mi]; const long pen = (long)SPLIT_LAMBDA * side + SPLIT_LAMBDA * sf_bits[f] / 8;
-            for (int o = 0; o < 2; o++) { const long sc = (o ? sA - sd : sB + sd) + pen; /* o=0: m -> a; o=1: m -> b */
-                if (sc < bsc[f]) { bsc[f] = sc; bA[f] = o ? b : a; bB[f] = o ? a : b; bmi[f] = mi; memcpy(bm[f], m, 256); } }
-        }
-        long sg = 0, so = 0; uint8_t mg[256], mo[256];
-        for (int by = 0; by < 4; by++) for (int bx = 0; bx < 4; bx++) {
-            long da = 0, db = 0;
-            for (int y = 4 * by; y < 4 * by + 4; y++) for (int x = 4 * bx; x < 4 * bx + 4; x++) { da += e[a][y * 16 + x]; db += e[b][y * 16 + x]; }
-            const int ua = da <= db; sg += ua ? da : db;
-            for (int y = 4 * by; y < 4 * by + 4; y++) for (int x = 4 * bx; x < 4 * bx + 4; x++) mg[y * 16 + x] = (uint8_t)ua;
-        }
-        for (int i = 0; i < 256; i++) { mo[i] = e[a][i] <= e[b][i]; so += mo[i] ? e[a][i] : e[b][i]; }
-        sg += (long)SPLIT_LAMBDA * side + SPLIT_LAMBDA * 2; so += (long)SPLIT_LAMBDA * side;
-        if (sg < bsc[SF_G]) { bsc[SF_G] = sg; bA[SF_G] = a; bB[SF_G] = b; memcpy(bm[SF_G], mg, 256); }
-        if (so < bsc[SF_O]) { bsc[SF_O] = so; bA[SF_O] = a; bB[SF_O] = b; memcpy(bm[SF_O], mo, 256); }
-    }
-    int u = bestcost, uf = -1;
-    for (int f = 0; f < SF_N; f++) {
-        if (bsc[f] == LONG_MAX) continue;
-        const int side = 2 + 3 * (!!(vx[bA[f]] | vy[bA[f]]) + !!(vx[bB[f]] | vy[bB[f]]));
-        const int rc = sh_exact(c, x0, y0, pv[bA[f]], pv[bB[f]], bm[f]);
-        if (rc == INT_MAX) continue;
-        const int cost = rc + side * 128 + sf_bits[f] * 16;
-        if (cost < bestcost) { g_sh_w[f]++; g_sh_g[f] += (bestcost - cost) / 128.0; }
-        if (f != SF_O && cost < u) { u = cost; uf = f; }
-    }
-    if (uf >= 0) { g_sh_w[SF_N]++; g_sh_g[SF_N] += (bestcost - u) / 128.0;
-        const int id = uf == SF_G ? SH_MAXM : bmi[uf]; g_sh_mw[id]++; g_sh_mg[id] += (bestcost - u) / 128.0; }
-}
-void sh_report(void) {
-    if (!g_rt_n) return;
-    fprintf(stderr, "SH tiles %.0f cost %.0fB masks %d\n", g_rt_n, g_rt_base, sh_nm);
-    for (int f = 0; f < SF_N; f++) fprintf(stderr, "SH fam %-6s win %.0f gain %.0fB\n", sf_name[f], g_sh_w[f], g_sh_g[f]);
-    fprintf(stderr, "SH union(R,L,W,G) win %.0f gain %.0fB\n", g_sh_w[SF_N], g_sh_g[SF_N]);
-    for (int i = 0; i <= SH_MAXM; i++) if (g_sh_mw[i]) {
-        if (i == SH_MAXM) { fprintf(stderr, "SHM grid4 - win %.0f gain %.0fB\n", g_sh_mw[i], g_sh_mg[i]); continue; }
-        char bits[65]; for (int j = 0; j < 64; j++) bits[j] = sh_m[i][(j / 8) * 32 + (j % 8) * 2] ? '#' : '.'; bits[64] = 0;
-        fprintf(stderr, "SHM %s %d win %.0f gain %.0fB %s\n", sf_name[sh_fam[i]], i, g_sh_mw[i], g_sh_mg[i], bits);
-    }
-}
-#endif
-#endif
 #ifndef LP_MREF
 #define LP_MREF 1 /* encoder: search the multi-reference panel (decoder always supports it) */
 #endif
@@ -3619,23 +3233,6 @@ static void encode_slice(enc_job *J) {
                     J->ntry++;
                     if (bound > 0 && split_try(c, key, x0, y0, ys, cx, cy, tv && !mr ? mvx : 0, tv && !mr ? mvy : 0, try_cc0, try_cc1, &span, LP_VIDX ? &J->evl : NULL, &bound, &spl, best_res)) { kind = SPLIT_KIND; bestcost = bound; }
                 }
-#ifdef LP_IBCPROBE
-                if (kind >= 0 && (kind & 7) != LP_K_COPYMV && (kind & 7) != LP_K_COPY && (kind & 7) != LP_K_HIST && bestcost > 4 * 128) ib_probe(c, key, x0, y0, bestcost);
-#endif
-#ifdef LP_RTPROBE
-                if (!key && R > 0 && kind >= 0 && kind != IBC_KIND && bestcost > SPLIT_MIN && (kind & 7) != LP_K_COPY && (kind & 7) != LP_K_COPYMV && (kind & 7) != LP_K_HIST) {
-                    const int mvk = (kind & 7) == LP_K_MCRESMV, tvk = mvk || (kind & 7) == LP_K_MCRES;
-#ifdef LP_SHPROBE
-                    sh_probe(c, x0, y0, cx, cy, tvk && !mr && kind != SPLIT_KIND ? 4 * mvx + (mvk ? (arg & 3) : 0) : 0, tvk && !mr && kind != SPLIT_KIND ? 4 * mvy + (mvk ? (arg >> 2 & 3) : 0) : 0, bestcost);
-                    if (0)
-#endif
-                    rt_probe(c, x0, y0, cx, cy, tvk && !mr && kind != SPLIT_KIND ? 4 * mvx + (mvk ? (arg & 3) : 0) : 0, tvk && !mr && kind != SPLIT_KIND ? 4 * mvy + (mvk ? (arg >> 2 & 3) : 0) : 0,
-                             bestcost, kind == SPLIT_KIND, LP_VIDX ? &J->evl : NULL); }
-#endif
-#ifdef LP_PTPROBE
-                if (!key && kind >= 0 && (kind & 7) != LP_K_COPYMV && (kind & 7) != LP_K_COPY && bestcost > 3 * 128) {
-                    const int mv = (kind & 7) == LP_K_MCRESMV; pt_probe(c, x0, y0, cx, cy, mv ? 4 * mvx + (arg & 3) : 4 * mvx, mv ? 4 * mvy + (arg >> 2 & 3) : 4 * mvy, bestcost); }
-#endif
             }
             if (kind == SPLIT_KIND) {
                 hw_putv(J, spl.e, spl.len);
@@ -3662,9 +3259,6 @@ static void encode_slice(enc_job *J) {
             const int has_payload = base == LP_K_CODED || base == LP_K_MCRES || base == LP_K_MCRESMV;
             c->ckind[t] = (uint8_t)base;
             if (has_payload) {
-#ifdef LP_DUMP
-                g_tid[es->nrow] = t; g_frame = c->frame_no;
-#endif
                 J->npay++; J->ncc += (unsigned)cc; memcpy(es->rowres[es->nrow++], best_res, sizeof best_res); }
             /* header kind 5 (never a stream entry: skips are in the skip map) = explicit vector with the bicubic filter */
             const int hk = base == LP_K_MCRESMV && (arg & 16) ? (kind & 8) | LP_K_MCRESMV2 : kind;
@@ -3814,9 +3408,6 @@ static size_t enc_frame(lp_ctx *c, const uint8_t *rgb, const uint8_t *prev, uint
     if (!B) vmap_frame(c, rgb, !c->have_ref); /* batch coding is serial when vmap is on */
     load_padded(c, rgb);
     if (c->vmask) vmap_apply((const uint8_t (*)[256])c->vfwd, c->vmask, c->cur, c->stride / 3 * (size_t)c->ph);
-#ifdef LP_IBCPROBE
-    ib_build(c);
-#endif
     const int ntiles = c->tx * c->ty, key = B ? B->key[bi] : !c->have_ref, S = frame_slices(c);
     int g[4] = {0, 0, c->dom_x, c->dom_y};
     if (key) { c->pan_P = B ? 0 : c->enc_P; if (c->pan_P && !pan_alloc(c, c->pan_P)) c->pan_P = 0; c->pan_n = c->pan_sn = 0; c->mref_quiet = 1; c->mref_fail = c->mref_miss = 0; c->mref_deep = MREF_RAMP; c->mref_init = 1; c->mr_b = c->mr_e = c->mr_s = c->mr_c = 0; } /* starts asleep: live only once a dry run shows it pays */
@@ -3913,10 +3504,6 @@ static size_t enc_frame(lp_ctx *c, const uint8_t *rgb, const uint8_t *prev, uint
     unsigned ibcoded = (unsigned)ntiles;
     for (int s = 0; s < S; s++) { nibc += J[s].nibc; ibcoded -= J[s].st.skipped; }
     if (c->ib_on) c->ib_quiet = nibc >= IBC_MIN && (uint64_t)nibc * (c->cfg.fast ? IBC_SHARE / 8 : IBC_SHARE) >= ibcoded ? 0 : c->ib_quiet + 1;
-#ifdef LP_IBCLOG
-    if (c->ib_on) fprintf(stderr, "IBC f%d key%d hits %u coded %u\n", c->frame_no, key, nibc, ibcoded);
-    { unsigned w_ = 0, t_ = 0; for (int s_ = 0; s_ < S; s_++) { w_ += J[s_].nsplit; t_ += J[s_].ntry; } fprintf(stderr, "SPLIT f%d key%d wins %u tries %u coded %u\n", c->frame_no, key, w_, t_, ibcoded); }
-#endif
     for (int s = 0; s < S; s++) {
         pcuse += J[s].pcuse; nmref += J[s].nmref; msave += J[s].msave; mcost += J[s].mcost; if (J[s].mdeep > mdeep) mdeep = J[s].mdeep;
         for (int q = 0; q < NCTX; q++) for (int y = 0; y < NS; y++) c->fc[q][y] += c->es[s].fc[q][y];
@@ -3934,10 +3521,6 @@ static size_t enc_frame(lp_ctx *c, const uint8_t *rgb, const uint8_t *prev, uint
     const size_t skl = skm_write(c, skipmap, c->skm, !B); /* batch: frames in parallel, no previous-frame context */
     p = skipmap + skl;
     memcpy(c->pskip, c->skm, nbm);
-#ifdef LP_HDUMP /* analysis only: skip map per frame (key, tx, ty, bitmap) */
-    { static FILE *sf; if (!sf) sf = fopen(getenv("LP_SDUMP_FILE") ? getenv("LP_SDUMP_FILE") : "lp_sdump.bin", "wb");
-      const uint32_t m[3] = {(uint32_t)key, (uint32_t)c->tx, (uint32_t)c->ty}; fwrite(m, 4, 3, sf); fwrite(c->skm, 1, nbm, sf); fflush(sf); }
-#endif
     { uint8_t *tk = c->pkind; c->pkind = c->ckind; c->ckind = tk; }
     c->cc_prev_pct = npay ? (int)(100 * ncc / npay) : 50;
     if (run_pc) c->pc_quiet = pcuse >= PC_MIN && pcuse * PC_DIV >= (unsigned)(ntiles - nskip) ? 0 : c->pc_quiet + 1;
@@ -3988,10 +3571,6 @@ static size_t enc_frame(lp_ctx *c, const uint8_t *rgb, const uint8_t *prev, uint
     uint64_t hsum = 0, msum = 0, lsum = 0;
     for (int s = 0; s < S; s++) {
         const size_t hl = J[s].hac ? J[s].hcl : (size_t)(J[s].hw.p - J[s].h0), ml = J[s].ml, ll = (size_t)(J[s].lb.p - J[s].l0);
-#ifdef LP_HDUMP /* analysis only: per slice header stream (frame, key, tiles, ncoded, len, bytes) */
-        { static FILE *hf; if (!hf) hf = fopen(getenv("LP_HDUMP_FILE") ? getenv("LP_HDUMP_FILE") : "lp_hdump.bin", "wb");
-          const uint32_t m[4] = {(uint32_t)c->efno, (uint32_t)key, (uint32_t)ntiles, (uint32_t)hl}; fwrite(m, 4, 4, hf); fwrite(J[s].h0, 1, hl, hf); fflush(hf); }
-#endif
         put32(stab + 12 * s, hl | (size_t)J[s].hflag << 31 | (size_t)J[s].hac << 30); put32(stab + 12 * s + 4, ml); put32(stab + 12 * s + 8, ll);
         memcpy(p, J[s].hac ? J[s].hc : J[s].h0, hl); p += hl;
         memcpy(p, J[s].ms, ml); p += ml;

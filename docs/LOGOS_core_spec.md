@@ -3221,7 +3221,26 @@ that size, 0 on two clips). Against real coders on the same luma frames, in bits
 Its "% saved" figures are against raw bits, not against a real coder; against one they are 3–47% behind logos_pack.
 Nothing to take from the bucketing.
 
-**Worth a measurement here, not adopted:** rectangular partitions (8×16, 16×8, 4×16, 16×4). Its report: −9 to −13% on
-screen-content frame 0 inside v6.3, −1.4 to −4.9% on natural content. logos_pack already splits a tile into 8×8
-quarters for references (§ on 8×8 partitions); 16×8 / 8×16 halves would be a cheaper split signal. A gain inside a
-codec 1.1–2.8× larger does not transfer as is; it needs its own probe on logos_pack's header and residual coding.
+**Rectangular partitions: already measured here (§65), correction.** An earlier draft of this section listed them
+as untested. They were probed in §65 (`LP_RTPROBE`, `results/rect_probe.txt`, 17 clips): halves 16×8 / 8×16 give −0.14%
+on real clips, all shapes −0.39%, nearly all of it on motion edges of synthetic clips. The two-part cut it pointed at is
+covered by the mask split (§67). The −9 to −13% that `gem` reports is an intra gain inside a codec 1.1–2.8× larger;
+in logos_pack's inter coding the same shapes are worth well under 1%. Nothing from `gem` is open here.
+
+## 84. Probe code removed from the release source
+
+Rule: a probe leaves `src/` once it has produced its result (spec section + results file). Removed from
+`src/logos_pack.c` (4,892 → 4,471 lines, −421): the analysis-only compile switches `LP_PTPROBE` (8×8 partitions, §60),
+`LP_RTPROBE` (rectangular partitions, §65), `LP_SHPROBE` (shape families, §66), `LP_IBCPROBE` / `LP_IBCLOG` (intra block
+copy, §59), `LP_DUMP` (payload dump, entropy-context probes) and `LP_HDUMP` (skip-map and header dumps, §52, §61). None
+was compiled into a normal build. Their code is in git history (`logos_pack/src/logos_pack.c` at d643dd8) and in the
+saved versions under `tests/bench/versions/`.
+
+Kept, because they are not probes: tuning constants that the tuning matrix still compiles variants of
+(`scripts/tune_variants.txt`: `MREF_FORCE`, `LP_QFILT`, gate constants), encoder ablation switches of built features
+(`LP_VIDX`, `LP_SUBPEL`, `LP_GCACHE`, `LP_MREF`), and `PC_PROBE` / `MREF_PROBE`, which are gate cadences in the
+encoder, not analysis code.
+
+Check before the push: encoded bytes and decoded output identical before and after on 8 clips (sc, mc3, csgo, bbb,
+ducks 8-bit; smithy, nocturne, sparkselevator 10-bit; 20 frames, 1 and 4 threads); gcc and clang `-Wall -Wextra
+-Werror` clean; ctest 3/3; full hard-test suite (sanitizers, fuzz, TSan, thread and compiler identity) rerun.
