@@ -3,6 +3,7 @@
    trips exactly at odd sizes; version-1 headers read as RGB; invalid layouts and damaged planar records are refused */
 #include "lgf.h"
 #include "logos_pack.h"
+#include "lowpair.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,36 @@ static void frame(int t, uint8_t *p) {
         uint8_t *q = p + ((size_t)y * W + x) * 3;
         q[0] = (uint8_t)(x + 2 * t); q[1] = (uint8_t)(y * 3 + t); q[2] = (uint8_t)((x ^ y) + (((x - t) / 8 + y / 8) & 1) * 90);
     }
+}
+/* version 3 (P5c) files stay readable: records built from public parts (the 8-bit codec for the base, lowpair.h for
+   the low pairs), written with a version-3 header, decoded by the current codec */
+static void v3_case(const lgf_header *lh, const uint8_t *pics, size_t pb, int nf, uint8_t *out) {
+    lgf_header h8 = *lh; h8.depth = 8; lgf_header h3 = *lh; h3.version = 3;
+    const size_t n = pb / 2; const int np = lgf_planes(lh);
+    uint8_t *hi = malloc(n), *lo = malloc(n); lowpair *lp[3] = {0}; uint32_t pw[3], ph[3]; size_t off[3], o = 0, cap = 0;
+    lgf_codec *c8 = lgf_codec_create(&h8, NULL);
+    for (int p = 0; p < np; p++) { lgf_plane_dims(lh, p, &pw[p], &ph[p]); off[p] = o; o += (size_t)pw[p] * ph[p]; lp[p] = lowpair_create(pw[p], ph[p]); cap += lowpair_cap(pw[p], ph[p]); }
+    cap += 5 + (c8 ? lgf_codec_frame_cap(c8) : 0);
+    uint8_t *rec = malloc(cap); FILE *f = tmpfile(); lgf_writer *w = c8 ? lgf_open_write(f, &h3) : NULL;
+    CHECK(c8 && w, "v3 writer");
+    for (int t = 0; w && t < nf; t++) {
+        for (size_t i = 0; i < n; i++) { const uint32_t v = (uint32_t)pics[pb * t + 2 * i] | (uint32_t)pics[pb * t + 2 * i + 1] << 8; hi[i] = (uint8_t)(v >> 2); lo[i] = (uint8_t)(v & 3); }
+        const int key = t % 5 == 0; const size_t a = lgf_codec_encode(c8, hi, key, rec + 4);
+        for (int i = 0; i < 4; i++) rec[i] = (uint8_t)(a >> 8 * i);
+        size_t q = 4 + a; rec[q++] = (uint8_t)key;
+        for (int p = 0; p < np; p++) q += lowpair_encode(lp[p], hi + off[p], lo + off[p], key, rec + q);
+        CHECK(a && lgf_write_frame(w, rec, q, key), "v3 frame");
+    }
+    CHECK(w && lgf_close_write(w), "v3 close");
+    rewind(f); lgf_header rh; lgf_reader *rd = lgf_open_read(f, &rh);
+    CHECK(rd && rh.version == 3 && rh.depth == 10, "v3 header read");
+    lgf_codec *cd = rd ? lgf_codec_create(&rh, NULL) : NULL; uint8_t *fr; size_t len; int key, t = 0;
+    while (cd && lgf_next(rd, &fr, &len, &key) == 1) { CHECK(lgf_codec_decode(cd, fr, len, out) && !memcmp(out, pics + pb * t, pb), "v3 file decodes exactly"); t++; }
+    CHECK(t == nf, "v3 decoded to the end");
+    CHECK(!cd || lgf_codec_encode(cd, pics, 1, rec) == 0, "v3 codec does not encode");
+    lgf_codec_destroy(cd); if (rd) lgf_close_read(rd); lgf_codec_destroy(c8);
+    for (int p = 0; p < np; p++) lowpair_destroy(lp[p]);
+    fclose(f); free(rec); free(hi); free(lo);
 }
 int main(void) {
     const size_t fb = (size_t)W * H * 3, cap = lp_max_frame_bytes(W, H);
@@ -79,8 +110,10 @@ int main(void) {
     { uint8_t v1[LGF_HDR]; memcpy(v1, all, LGF_HDR); all[20] ^= 1; memcpy(v1, all, LGF_HDR); v1[8] = 1; v1[9] = 0;
       memset(v1 + 48, 0, 12); const uint32_t c = lgf_crc32(v1, 60); for (int i = 0; i < 4; i++) v1[60 + i] = (uint8_t)(c >> 8 * i);
       CHECK(lgf_get_header(v1, &h) && h.layout == LGF_RGB && h.range == 2 && h.width == W, "version 1 header");
-      v1[8] = 4; for (int i = 0; i < 4; i++) v1[60 + i] = (uint8_t)(lgf_crc32(v1, 60) >> 8 * i);
+      v1[8] = 5; for (int i = 0; i < 4; i++) v1[60 + i] = (uint8_t)(lgf_crc32(v1, 60) >> 8 * i);
       CHECK(!lgf_get_header(v1, &h), "future version refused");
+      v1[8] = 4; for (int i = 0; i < 4; i++) v1[60 + i] = (uint8_t)(lgf_crc32(v1, 60) >> 8 * i);
+      CHECK(!lgf_get_header(v1, &h), "version 4 without 10 bits refused");
       v1[8] = 3; for (int i = 0; i < 4; i++) v1[60 + i] = (uint8_t)(lgf_crc32(v1, 60) >> 8 * i);
       CHECK(!lgf_get_header(v1, &h), "version 3 without 10 bits refused");
       CHECK(all[8] == 2, "8-bit file written as version 2"); }
@@ -175,7 +208,7 @@ int main(void) {
         { uint8_t big[2 * 83 * 51 * 3]; memcpy(big, pics, pb); big[0] = 0xFF; big[1] = 0x03; big[3] = 0x04; /* 1024 */
           CHECK(lgf_codec_encode(ce, big, 1, eb) == 0, "sample above 1023 refused"); }
         lgf_codec_destroy(ce); lgf_codec_destroy(ce4);
-        rewind(lf); uint8_t hb[LGF_HDR]; CHECK(fread(hb, 1, LGF_HDR, lf) == LGF_HDR && hb[8] == 3 && hb[56] == 10, "10-bit file is version 3");
+        rewind(lf); uint8_t hb[LGF_HDR]; CHECK(fread(hb, 1, LGF_HDR, lf) == LGF_HDR && hb[8] == 4 && hb[56] == 10, "10-bit file is version 4");
         rewind(lf); lgf_header rh; lgf_reader *lr = lgf_open_read(lf, &rh);
         CHECK(lr && rh.depth == 10 && rh.layout == lh.layout && rh.frames == (uint32_t)NF && rh.transfer == 16, "10-bit header");
         const lgf_key *lk; uint32_t lnk = 0;
@@ -203,9 +236,62 @@ int main(void) {
             }
             lgf_codec_destroy(cd);
         }
+        /* pipelined decode (lgf_codec_push), 1 and 4 threads: every picture in order; reset and push from keyframe 1 */
+        for (int th = 0; lr && th < 2; th++) {
+            lgf_codec *cd = lgf_codec_create(&rh, th ? &c4 : &c1); uint8_t *p; size_t len; int key, ok, t = 0, more;
+            lgf_seek_key(lr, 0);
+            do {
+                more = lgf_next(lr, &p, &len, &key) == 1;
+                const uint8_t *q = lgf_codec_push(cd, more ? p : NULL, more ? len : 0, &ok);
+                CHECK(ok, "push ok");
+                if (q) { CHECK(t < NF && !memcmp(q, pics + pb * t, pb), "pushed picture in order"); t++; }
+                if (!more && !q) break;
+            } while (1);
+            CHECK(t == NF, "push decoded every frame");
+            lgf_codec_reset(cd); lgf_seek_key(lr, 1); t = (int)lk[1].frame;
+            for (int i = 0; i < 3; i++) {
+                more = lgf_next(lr, &p, &len, &key) == 1;
+                const uint8_t *q = lgf_codec_push(cd, more ? p : NULL, more ? len : 0, &ok);
+                if (q) { CHECK(!memcmp(q, pics + pb * t, pb), "push after reset"); t++; }
+            }
+            CHECK(t == (int)lk[1].frame + 2, "push lags one record");
+            /* damage: frame 1's last byte cut; frame 0 still comes out, then the error, until a reset */
+            lgf_codec_reset(cd); lgf_seek_key(lr, 0);
+            lgf_next(lr, &p, &len, &key); const uint8_t *q = lgf_codec_push(cd, p, len, &ok);
+            CHECK(ok && !q, "first push: nothing yet");
+            lgf_next(lr, &p, &len, &key); q = lgf_codec_push(cd, p, len - 1, &ok);
+            CHECK(ok && q && !memcmp(q, pics, pb), "picture before a damaged record");
+            q = lgf_codec_push(cd, NULL, 0, &ok); CHECK(!ok && !q, "damage reported on the next push");
+            q = lgf_codec_push(cd, p, len, &ok); CHECK(!ok, "pipeline stays stopped until a reset");
+            lgf_codec_destroy(cd);
+        }
         if (lr) lgf_close_read(lr);
+        v3_case(&lh, pics, pb, NF, out);
         fclose(lf); free(pics); free(out); free(eb); free(eb4);
     }
+    /* several low-pair bands per plane (256K samples per band: 512 x 1100 gray is 3 bands): 1 and 4 threads decode alike */
+    { lgf_header gh; memset(&gh, 0, sizeof gh); gh.width = 512; gh.height = 1100; gh.fps_num = 25; gh.fps_den = 1; gh.layout = LGF_GRAY; gh.depth = 10;
+      gh.matrix = gh.primaries = gh.transfer = gh.range = 2;
+      const size_t pb = lgf_picture_bytes(&gh); uint8_t *pic = malloc(pb * 3), *o1 = malloc(pb), *o4 = malloc(pb);
+      uint32_t rs = 777;
+      for (int t = 0; t < 3; t++) for (size_t i = 0; i < pb / 2; i++) {
+          const uint32_t x = (uint32_t)(i % 512), y = (uint32_t)(i / 512); rs = rs * 1103515245u + 12345u;
+          const uint32_t v = y < 300 ? ((x + y + (uint32_t)t) % 256) * 4 : y < 600 ? (x * 3 + y * 2 + (rs >> 20 & 3)) % 1024 : (rs >> 16) & 1023;
+          pic[pb * t + 2 * i] = (uint8_t)v; pic[pb * t + 2 * i + 1] = (uint8_t)(v >> 8); }
+      lp_config c1, c4; memset(&c1, 0, sizeof c1); c4 = c1; c1.threads = 1; c4.threads = 4;
+      lgf_codec *e = lgf_codec_create(&gh, &c1), *d1 = lgf_codec_create(&gh, &c1), *d4 = lgf_codec_create(&gh, &c4);
+      uint8_t *eb = malloc(lgf_codec_frame_cap(e));
+      lgf_codec *p4 = lgf_codec_create(&gh, &c4); int ok, got = 0;
+      for (int t = 0; t < 3; t++) {
+          const size_t L = lgf_codec_encode(e, pic + pb * t, t == 0, eb);
+          CHECK(L && lgf_codec_decode(d1, eb, L, o1) && lgf_codec_decode(d4, eb, L, o4) && !memcmp(o1, pic + pb * t, pb) && !memcmp(o4, o1, pb), "banded 10-bit plane, 1 and 4 threads");
+          const uint8_t *q = lgf_codec_push(p4, eb, L, &ok);
+          if (q) { CHECK(ok && !memcmp(q, pic + pb * got, pb), "banded push"); got++; }
+      }
+      { const uint8_t *q = lgf_codec_push(p4, NULL, 0, &ok); CHECK(ok && q && !memcmp(q, pic + pb * got, pb), "banded push flush"); got++; }
+      CHECK(got == 3, "banded push: every frame");
+      lgf_codec_destroy(p4);
+      lgf_codec_destroy(e); lgf_codec_destroy(d1); lgf_codec_destroy(d4); free(eb); free(pic); free(o1); free(o4); }
     { lgf_header bh; memset(&bh, 0, sizeof bh); bh.width = 8; bh.height = 8; bh.depth = 10; bh.layout = LGF_RGB;
       CHECK(!lgf_layout_valid(&bh), "10-bit RGB refused"); bh.layout = LGF_PLANAR; bh.csx = 2;
       CHECK(!lgf_layout_valid(&bh), "10-bit 4:1:1 refused"); bh.layout = LGF_GRAY; bh.csx = 0; bh.depth = 12;

@@ -390,19 +390,21 @@ static int cmd_decode(int argc, char **argv) {
     lp_config cfg = dec_cfg(argc, argv);
     lgf_codec *c = lgf_codec_create(&h, &cfg);
     const size_t fb = lgf_picture_bytes(&h);
-    uint8_t *pic = malloc(fb), *fr; size_t len; int key, r = 0, rc = 0; long n = 0;
-    if (!c || !pic) die("decoder create failed");
+    uint8_t *fr; size_t len; int key, r = 0, rc = 0, ok; long n = 0, pushed = 0;
+    if (!c) die("decoder create failed");
     const double t0 = now();
-    while ((limit <= 0 || n < limit) && (r = lgf_next(rd, &fr, &len, &key)) == 1) {
-        if (!lgf_codec_decode(c, fr, len, pic)) { fprintf(stderr, "lgf: frame %ld is damaged (decoder error %d)\n", n, lgf_codec_error(c)); rc = 2; break; }
-        if (fwrite(pic, 1, fb, fo) != fb) { fprintf(stderr, "lgf: write failed\n"); rc = 1; break; }
-        n++;
+    for (;;) {   /* pipelined: a picture comes out one record later (10-bit), NULL pushed at the end flushes */
+        const int more = (limit <= 0 || pushed < limit) && (r = lgf_next(rd, &fr, &len, &key)) == 1;
+        const uint8_t *pic = lgf_codec_push(c, more ? fr : NULL, more ? len : 0, &ok);
+        if (!ok) { fprintf(stderr, "lgf: frame %ld is damaged (decoder error %d)\n", n, lgf_codec_error(c)); rc = 2; break; }
+        if (pic) { if (fwrite(pic, 1, fb, fo) != fb) { fprintf(stderr, "lgf: write failed\n"); rc = 1; break; } n++; }
+        if (more) pushed++; else if (!pic) break;
     }
     if (!rc && r < 0) { fprintf(stderr, "lgf: file damaged or cut after frame %ld\n", n); rc = 2; }
     const double t = now() - t0;
     if (sink.f) { if (reap(&sink) && !rc) { fprintf(stderr, "lgf: ffmpeg failed to write the output\n"); rc = 1; } } else if (fo != stdout) fclose(fo);
     if (!rc) fprintf(stderr, "%ld frames decoded in %.2f s (%.1f fps), %s\n", n, t, n / (t > 0 ? t : 1), lgf_pix_fmt(&h));
-    lgf_close_read(rd); fclose(fi); lgf_codec_destroy(c); free(pic);
+    lgf_close_read(rd); fclose(fi); lgf_codec_destroy(c);
     return rc;
 }
 
@@ -456,13 +458,14 @@ static int cmd_verify(int argc, char **argv) {
     lp_config cfg = dec_cfg(argc, argv);
     lgf_codec *c = lgf_codec_create(&h, &cfg);
     const size_t fb = lgf_picture_bytes(&h);
-    uint8_t *a = malloc(fb), *b = malloc(fb), *wbuf = wide ? malloc(2 * fb) : NULL, *fr; size_t len; int key, r = 0; long n = 0, bad = -1; double td = 0;
-    if (!c || !a || !b || (wide && !wbuf)) die("decoder create failed");
-    while ((r = lgf_next(rd, &fr, &len, &key)) == 1) {
-        const double t0 = now(); const int ok = lgf_codec_decode(c, fr, len, a); td += now() - t0;
-        if (!ok) { bad = n; break; }
-        if (!read_pic(fs, b, fb, wbuf) || memcmp(a, b, fb)) { bad = n; break; }
-        n++;
+    uint8_t *b = malloc(fb), *wbuf = wide ? malloc(2 * fb) : NULL, *fr; size_t len; int key, r = 0, dok; long n = 0, bad = -1; double td = 0;
+    if (!c || !b || (wide && !wbuf)) die("decoder create failed");
+    for (;;) {   /* pipelined as in decode */
+        const int more = (r = lgf_next(rd, &fr, &len, &key)) == 1;
+        const double t0 = now(); const uint8_t *a = lgf_codec_push(c, more ? fr : NULL, more ? len : 0, &dok); td += now() - t0;
+        if (!dok) { bad = n; break; }
+        if (a) { if (!read_pic(fs, b, fb, wbuf) || memcmp(a, b, fb)) { bad = n; break; } n++; }
+        if (!more && !a) break;
     }
     if (raw) fclose(fs); else { fclose(sc.f); sc.f = NULL; reap(&sc); }
     const int ok = bad < 0 && r == 0 && n > 0;
@@ -472,7 +475,7 @@ static int cmd_verify(int argc, char **argv) {
                ok ? -1 : (bad >= 0 ? bad : n), td, fps, lgf_pix_fmt(&h));
     else if (ok) printf("OK: %ld frames identical to the source (%s, decode %.1f fps)\n", n, lgf_pix_fmt(&h), fps);
     else printf("MISMATCH at frame %ld\n", bad >= 0 ? bad : n);
-    lgf_close_read(rd); fclose(fi); lgf_codec_destroy(c); free(a); free(b); free(wbuf);
+    lgf_close_read(rd); fclose(fi); lgf_codec_destroy(c); free(b); free(wbuf);
     return ok ? 0 : 2;
 }
 

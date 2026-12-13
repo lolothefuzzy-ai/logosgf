@@ -167,7 +167,7 @@ async function open(src, name) {
       while (!st.eof && st.queue.length + st.inflight < AHEAD) {
         const g = st.gen, r = await st.reader.next();
         if (g !== st.gen) continue;
-        if (!r) { st.eof = true; break; }
+        if (!r) { st.eof = true; worker.postMessage({ type: 'flush', gen: st.gen }); break; }   // the decoder keeps one frame in its pipeline
         st.bytes.push(r.data.length); if (st.bytes.length > 60) st.bytes.shift();
         st.inflight++;
         worker.postMessage({ type: 'frame', data: r.data, n: r.n, key: r.key, gen: st.gen }, [r.data.buffer]);

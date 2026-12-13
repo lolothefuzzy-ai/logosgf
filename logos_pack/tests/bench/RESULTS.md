@@ -284,6 +284,63 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## P5d built: static low-pair tables, kernel tiles, bands, pipelined decode (Dec 2026; spec §77)
+
+`.lgf` version 4 for 10-bit files (`src/lowpair4.c`); version 3 files still decode. Contents:
+- static tables (S3 coding; each frame either keeps the tables or sends new ones fitted to it, by enumeration);
+- speculative next contexts and 8×8 kernel tiles;
+- low-pair restarts at keyframes only;
+- planes split into bands of about 256K samples, each decoding on its own thread;
+- `lgf_codec_push`: the low pair of frame t decodes while the base of t+1 decodes.
+
+Setup:
+- P5c and P5d builds on the same frames, as in the P5c table below: 10 frames, 4K: 3.
+- Every file verified identical to its source at 1 and 4 threads.
+- Decode fps from `lgf verify`.
+- Data and script: `results/p5d_bench.jsonl`, `scripts/p5d_bench.py`. Low-pair harness, bands and cuts:
+  `results/lowpair4_{rt,bands,cut}.jsonl`, `scripts/lowpair4_{rt,cut}.c`.
+
+| clip | format | file vs P5c | low pair, bits | decode fps, 4 threads (P5c → P5d) | 1 thread |
+|---|---|---|---|---|---|
+| carmixed | 4:4:4 | −0.05% | 0.0013 → 0.0002 | 16.1 → **35.7** | 7.4 → 18.5 |
+| carmixed | 4:2:0 | +0.03% | 0.458 → 0.458 | 19.3 → **41.4** | 11.3 → 18.2 |
+| nocturne | 4:4:4 | +0.32% | 1.325 → 1.334 | 109.6 → **181.5** | 54.1 → 68.2 |
+| nocturne | 4:2:0 | +0.47% | 1.241 → 1.252 | 126.8 → **190.5** | 85.0 → 107.3 |
+| neon | 4:4:4 | +0.01% | 1.248 → 1.248 | 14.5 → **28.5** | 5.9 → 7.3 |
+| neon | 4:2:0 | +0.09% | 1.481 → 1.484 | 15.7 → **33.4** | 9.2 → 11.0 |
+| cosmos | 4:4:4 | +0.06% | 1.798 → 1.800 | 16.9 → **30.4** | 6.7 → 8.2 |
+| cosmos | 4:2:0 | +0.06% | 1.887 → 1.890 | 19.1 → **37.2** | 10.1 → 12.0 |
+| sparkselevator | 4:4:4 | +0.02% | 1.944 → 1.945 | 31.6 → **48.8** | 12.7 → 15.3 |
+| sparkselevator | 4:2:0 | +0.04% | 1.963 → 1.965 | 36.6 → **77.0** | 21.2 → 23.7 |
+| smithy | 4:4:4 | +0.02% | 1.904 → 1.905 | 14.9 → **25.5** | 5.9 → 7.4 |
+| smithy | 4:2:0 | +0.00% | 1.896 → 1.896 | 16.1 → **32.7** | 9.5 → 11.1 |
+| meridianshore (4K) | 4:4:4 | +0.03% | 1.828 → 1.829 | 3.2 → **5.7** | 1.3 → 1.6 |
+| meridianshore (4K) | 4:2:0 | +0.01% | 1.936 → 1.936 | 3.2 → **6.9** | 2.1 → 2.4 |
+| crowdrun (4K) | 4:4:4 | −0.01% | 1.998 → 1.998 | 3.3 → **5.5** | 1.3 → 1.5 |
+| crowdrun (4K) | 4:2:0 | −0.01% | 1.998 → 1.997 | 3.6 → **6.7** | 2.1 → 2.4 |
+
+**Size**
+- Total bytes are +0.016% (4:4:4) and +0.028% (4:2:0).
+- The FFV1 and x264 ratios of P5c are unchanged.
+
+**Decode with 4 threads**
+- 1.5–2.2× faster than P5c (4K: 1.65–2.2×; 3-frame runs).
+- Neon 1080p 4:4:4: 28.5 fps; the top 8 bits alone decode at about 35 fps.
+- Two full runs differed by up to 25% in single cells (VM); the ranges hold in both.
+
+**Low-pair loop on one thread**
+- 18–20 → 9.2–10.6 ns per sample.
+- On carmixed it is 14.8 → 0.6 (all kernel tiles).
+
+**Encode** is −10…+10% of P5c's time.
+
+**Measured during the build**
+- Restarts every 8 frames cost 0.3–0.5%, while bands of 144 rows cost +0.01% on neon. So bands replace restart chunks.
+- Restarting at scene cuts saves only 0.06% per cut with static tables (−3.5% with the adaptive coder of §74), so it
+  is not built.
+- A third table candidate (fitted to all counts since the restart) gained ≤ 0.001% and cost 3–13% of the encode
+  time, so it was removed.
+
 ## Static low-pair tables: compact coding (Dec 2026; spec §76, P5d step 0)
 
 Restart every 8 frames; bits per pair against the adaptive coder with the same restarts. Table period chosen per chunk
@@ -300,7 +357,7 @@ Restart every 8 frames; bits per pair against the adaptive coder with the same r
 What is left on neon and smithy is lost within-chunk adaptation, not table cost (the ideal static coder is already
 above adaptive there). Adaptive entropy coding of the table differences gains ≤ 0.0002 bits more, so S3 is the format.
 
-## Flashed low-pair kernels (Dec 2026; spec §75, measured, not built)
+## Flashed low-pair kernels (Dec 2026; spec §75, measured; built in P5d, §77)
 
 8×8 tiles whose whole low pair is zero, the previous frame's, or `hi >> 6`, filled with vector stores before the sample
 loop (static tables + speculative contexts). `results/lowpair_kernels.jsonl`, `results/lowpair_kernel_dec.jsonl`.
@@ -312,7 +369,7 @@ loop (static tables + speculative contexts). `results/lowpair_kernels.jsonl`, `r
 | nocturne | 4% | 11.01 → 11.12 | 1.3522 → 1.3534 |
 | smithy, cosmos (grain) | 0% | unchanged | unchanged |
 
-## 10-bit decode speed: overlap, chunks, scene tables (Dec 2026; spec §74, measured, not built)
+## 10-bit decode speed: overlap, chunks, scene tables (Dec 2026; spec §74, measured; built in P5d, §77)
 
 PREFLIGHT C13. Full tables in spec §74. `results/lowpair_{overlap,chunk,static_dec,fast_dec,iso,spec_dec,static_spec}.jsonl`, `results/cpu_clock.txt`;
 `scripts/lowpair_overlap.{sh,c}`, `scripts/lowpair_{chunk,static_dec,fast_dec,iso,spec_dec,static_spec}.c`,
@@ -330,7 +387,7 @@ PREFLIGHT C13. Full tables in spec §74. `results/lowpair_{overlap,chunk,static_
 | Machine check | 3.81 GHz effective on all 4 cores; the adaptive decoder spends about 74 cycles per sample, compute-bound (same ns per sample in cache) |
 | Decoder: leaner adaptive loop (same format) | 7–12% faster, output identical |
 
-Proposed P5d (revised, spec §74 addendum): a low-pair restart bit (every 8 frames and at cuts), a decoder pipeline with
+Proposed P5d (revised, spec §74 addendum; as built, restart chunks became bands, see the P5d section above): a low-pair restart bit (every 8 frames and at cuts), a decoder pipeline with
 chunk workers, speculative contexts, and static tables per scene or chunk (+0.1–1.1% with the upper-bound table cost;
 measure compact table coding first). Projection on 4 cores: about 30 fps 1080p 4:4:4, about 37 fps 4:2:0 (the top-8 speed).
 

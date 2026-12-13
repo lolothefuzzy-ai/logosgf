@@ -9,7 +9,7 @@
 #include <string.h>
 #include <emscripten.h>
 
-typedef struct { lgf_codec *k; lgf_header h; uint8_t *pic; size_t pb; uint8_t *wide; } wdec;  /* wide: 10-bit picture */
+typedef struct { lgf_codec *k; lgf_header h; uint8_t *pic; size_t pb; uint8_t *wide; const uint8_t *last; int ok; } wdec;  /* wide: 10-bit picture; last: the picture wd_rgba converts */
 
 /* hdr: the file's 64-byte header. Returns NULL if it is not a valid header or the decoder cannot be created. */
 EMSCRIPTEN_KEEPALIVE wdec *wd_open(const uint8_t *hdr, int threads) {
@@ -31,12 +31,22 @@ EMSCRIPTEN_KEEPALIVE wdec *wd_open(const uint8_t *hdr, int threads) {
 }
 EMSCRIPTEN_KEEPALIVE int wd_picture_bytes(wdec *d) { return (int)d->pb; }
 /* the picture (lgf_picture_bytes, the file's pixel format), or NULL if the frame is damaged */
-EMSCRIPTEN_KEEPALIVE const uint8_t *wd_decode(wdec *d, const uint8_t *in, int len) {
-    if (!d->wide) return lgf_codec_decode(d->k, in, (size_t)len, d->pic) ? d->pic : NULL;
-    if (!lgf_codec_decode(d->k, in, (size_t)len, d->wide)) return NULL;
-    for (size_t i = 0; i < d->pb; i++) { const unsigned v = ((unsigned)d->wide[2 * i] | (unsigned)d->wide[2 * i + 1] << 8) + 2; d->pic[i] = (uint8_t)(v > 1023 ? 255 : v >> 2); }
-    return d->pic;
+static const uint8_t *narrow(wdec *d, const uint8_t *w) {   /* 10-bit picture shown at 8 bits */
+    for (size_t i = 0; i < d->pb; i++) { const unsigned v = ((unsigned)w[2 * i] | (unsigned)w[2 * i + 1] << 8) + 2; d->pic[i] = (uint8_t)(v > 1023 ? 255 : v >> 2); }
+    return d->last = d->pic;
 }
+EMSCRIPTEN_KEEPALIVE const uint8_t *wd_decode(wdec *d, const uint8_t *in, int len) {
+    if (!d->wide) return lgf_codec_decode(d->k, in, (size_t)len, d->pic) ? (d->last = d->pic) : NULL;
+    if (!lgf_codec_decode(d->k, in, (size_t)len, d->wide)) return NULL;
+    return narrow(d, d->wide);
+}
+/* pipelined (lgf_codec_push): the next picture in order, or NULL (none ready yet, or damaged: wd_ok). len < 0 flushes. */
+EMSCRIPTEN_KEEPALIVE const uint8_t *wd_push(wdec *d, const uint8_t *in, int len) {
+    const uint8_t *p = lgf_codec_push(d->k, len >= 0 ? in : NULL, len >= 0 ? (size_t)len : 0, &d->ok);
+    if (!p) return NULL;
+    return d->wide ? narrow(d, p) : (d->last = p);
+}
+EMSCRIPTEN_KEEPALIVE int wd_ok(wdec *d) { return d->ok; }
 
 /* 2D-canvas fallback: the last picture as RGBA. YUV uses the file's matrix and range (unknown: BT.709 from 720 lines,
  * else BT.601; limited range, but full for gray as ffmpeg), chroma by nearest sample. The WebGL path interpolates chroma bilinearly instead. */
@@ -53,7 +63,7 @@ static void coefs(const lgf_header *h, double *kr, double *kb) {
 }
 static inline uint8_t clamp8(double v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)(v + 0.5); }
 EMSCRIPTEN_KEEPALIVE void wd_rgba(wdec *d, uint8_t *o) {
-    const lgf_header *h = &d->h; const uint32_t W = h->width, H = h->height; const uint8_t *p = d->pic;
+    const lgf_header *h = &d->h; const uint32_t W = h->width, H = h->height; const uint8_t *p = d->last ? d->last : d->pic;
     if (h->layout == LGF_RGB) {
         for (size_t i = 0, n = (size_t)W * H; i < n; i++) { o[4 * i] = p[3 * i]; o[4 * i + 1] = p[3 * i + 1]; o[4 * i + 2] = p[3 * i + 2]; o[4 * i + 3] = 255; }
         return;

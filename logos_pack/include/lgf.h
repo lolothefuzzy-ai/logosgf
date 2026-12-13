@@ -1,7 +1,7 @@
 /* lgf: the .lgf container for logos_pack streams (little-endian throughout).
  *
  * Header, 64 bytes:
- *   0  "LOGOSGF\0"      8  u16 version (1, 2; 3 for 10-bit files)      10 u16 header size (64)
+ *   0  "LOGOSGF\0"      8  u16 version (1, 2; 3 or 4 for 10-bit files)  10 u16 header size (64)
  *   12 u32 width        16 u32 height           20 u32 fps numerator     24 u32 fps denominator
  *   28 u32 frame count (0 = unknown: written while streaming, or the writer stopped early)
  *   32 u64 index offset (0 = no index)          40 u32 flags (bit 0: index present)
@@ -15,16 +15,17 @@
  *   49 u8 chroma shift x (csx)   50 u8 chroma shift y (csy)   (PLANAR: 1,1 = 4:2:0; 1,0 = 4:2:2)
  *   51 u8 matrix coefficients  52 u8 colour primaries  53 u8 transfer characteristics  (ITU-T H.273 codes, 2 = unknown)
  *   54 u8 range (0 limited, 1 full, 2 unknown)  55 u8 chroma location (H.273 chroma_sample_loc_type + 1; 0 unknown)
- *   56 u8 bits per sample stored: 8, or 10 (version 3; not RGB, 4:1:1 or 4:1:0). A source with other depths above 8 is
- *        refused or stored truncated to its top 8 bits (flag bit 1)
+ *   56 u8 bits per sample stored: 8, or 10 (versions 3, 4; not RGB, 4:1:1 or 4:1:0). Sources of other depths above 8
+ *        are refused or stored truncated to their top 8 bits (flag bit 1)
  *   57..59 reserved (0)      60 u32 CRC-32 of bytes 0..59
  * flags: bit 0 index present; bit 1 samples truncated to 8 bits (not lossless against the source); bit 2 converted
  *   to RGB from another pixel format (not lossless against the source's own samples).
  * Frame record: u32 size | key << 31, then size bytes: one logos_pack frame (it carries its own CRC), or for PLANAR
  *   u32 luma length, the luma frame, the chroma frame.
- *   10 bits: u32 base length, the base (the 8-bit record above, of the top 8 bits of every sample), u8 flags (bit 0:
- *   key: the low-pair tables reset), then per plane (Y, U, V; GRAY: Y) its low-pair record (include/lowpair.h,
- *   spec §72-73).
+ *   10 bits: u32 base length, the base (the 8-bit record above, of the top 8 bits of every sample), u8 flags, then per
+ *   plane (Y, U, V; GRAY: Y) its low-pair record. Version 4: flags bit 0 = low-pair restart (every keyframe; an
+ *   encoder may restart elsewhere too), records of include/lowpair4.h (spec §77). Version 3: flags bit 0 = key (the
+ *   low-pair tables reset), records of include/lowpair.h (spec §72-73); read only.
  * Index (optional, after the last frame): "LGFI", u32 n, n x { u32 frame number, u64 byte offset of its record } for
  *   every keyframe, u32 CRC-32 of the entries; then a 16-byte trailer at the very end of the file:
  *   u64 index offset, u32 n, "LGFX". A player reads the trailer with one ranged read to seek; a file without an index
@@ -38,7 +39,7 @@
 #include "logos_pack.h"
 
 #define LGF_HDR 64
-#define LGF_VERSION 3
+#define LGF_VERSION 4
 #define LGF_TRAILER 16
 
 enum { LGF_RGB = 0, LGF_YUV444 = 1, LGF_PLANAR = 2, LGF_GRAY = 3 };
@@ -49,6 +50,7 @@ typedef struct {
     uint32_t width, height, fps_num, fps_den, frames, flags, max_frame;
     uint64_t index_offset;
     uint8_t layout, csx, csy, matrix, primaries, transfer, range, chroma_loc, depth;
+    uint16_t version;   /* set by lgf_get_header; writers leave it 0 (10-bit files are written as version 4) */
 } lgf_header;
 
 typedef struct { uint32_t frame; uint64_t offset; } lgf_key;
@@ -87,6 +89,12 @@ lgf_codec *lgf_codec_create(const lgf_header *h, const lp_config *cfg); /* cfg m
 size_t lgf_codec_frame_cap(const lgf_codec *c);                         /* largest encoded frame record payload */
 size_t lgf_codec_encode(lgf_codec *c, const uint8_t *pic, int key, uint8_t *out); /* bytes, 0 on failure */
 int    lgf_codec_decode(lgf_codec *c, const uint8_t *in, size_t len, uint8_t *pic); /* 1 ok, 0 damaged */
+/* Pipelined decode (10-bit version 4: the low pairs of one frame decode on worker threads while the next record's
+   base decodes; other files: no lag). Push the records in order, then NULL to flush. Each call returns the next
+   picture in order, or NULL when none is ready yet; the picture stays valid until the next call. *ok = 0: damaged
+   (lgf_codec_error), and every later push fails until lgf_codec_reset. Do not mix with lgf_codec_decode on one codec
+   between resets. */
+const uint8_t *lgf_codec_push(lgf_codec *c, const uint8_t *in, size_t len, int *ok);
 void   lgf_codec_reset(lgf_codec *c);   /* decoder: before decoding from a keyframe after a seek */
 int    lgf_codec_error(const lgf_codec *c);
 size_t lgf_codec_mem(const lgf_codec *c);

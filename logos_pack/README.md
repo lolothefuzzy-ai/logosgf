@@ -8,7 +8,7 @@ change. Current source: v10mask ([VERSIONS.md](tests/bench/VERSIONS.md)).
 - Open items before release: [PREFLIGHT.md](PREFLIGHT.md).
 - Design notes and measurements: `LOGOS_core_spec.md` (§ numbers below).
 - Try it on your own videos: `lgf` CLI and the local test window / browser player in [web/](web/README.md). Videos
-  are stored in their own pixel format (YUV 4:2:0 / 4:2:2 / 4:4:4, gray or RGB; `.lgf` v2, `include/lgf.h`); 10-bit YUV and gray at all 10 bits (`.lgf` v3).
+  are stored in their own pixel format (YUV 4:2:0 / 4:2:2 / 4:4:4, gray or RGB; `.lgf` v2, `include/lgf.h`); 10-bit YUV and gray at all 10 bits (`.lgf` v4; v3 files still decode).
 
 ## Design
 
@@ -32,6 +32,7 @@ both sides code on parallel threads.
 | Integrity | CRC-32C per frame. A bad frame is rejected before it changes decoder state | §46, §48 |
 | Native layouts (`.lgf` v2) | The container stores the source's pixel format: planar YUV as a luma and a chroma stream, 4:4:4 as U,Y,V, gray; colour tags kept; the player converts for display only | §68, §71 |
 | 10-bit (`.lgf` v3) | Top 8 bits through this codec; the low 2 bits as one 4-symbol state, adaptive range coder, table keyed by tile activity × previous-frame pair × relative state (`src/lowpair.c`); "low pair unchanged" tile flag; raw fallback per plane | §69, §72, §73 |
+| 10-bit decode (`.lgf` v4) | Static low-pair tables per context (compact table records, chosen per frame), speculative next contexts, 8×8 kernel tiles (zero / previous frame / top 8 bits >> 6), planes in bands that decode on worker threads, base of frame t+1 decoded while the low pair of t decodes (`src/lowpair4.c`, `lgf_codec_push`); v3 files still decode | §74–77 |
 | Memory cap | Counted decoder allocations against `mem_limit` (default 1 GiB); `LP_E_MEMLIMIT` instead of allocating. `lp_decode_mem` / `lp_frame_info` size a stream first | §62 |
 | Frame-parallel batches | `lp_encode_frames` / `lp_decode_frames`. Runs only with history and panel off (AUDIT_V1 5.3) | §29–34 |
 | Encoder speed | Cost cache for the G channel; `fast = 1` preset | RESULTS § V1 |

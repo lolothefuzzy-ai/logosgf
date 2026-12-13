@@ -2654,3 +2654,179 @@ built with the same restarts:
   Elias-gamma differences.
 - Modes and precision classes are adaptively coded.
 - A table holds until the next table change (encoder: period 1, 2 or 8 frames by enumeration) or the next restart.
+
+## 77. P5d: static low-pair tables, kernel tiles, bands and pipelined decode (built)
+
+10-bit files are now written as `.lgf` version 4. The base layer (the top 8 bits) is unchanged. The low pair is coded
+by a new module with static tables (§74, §76), speculative next contexts (§74) and kernel tiles (§75). Planes split
+into bands that decode in parallel, and the low pair of a frame decodes while the next frame's base decodes.
+Version 3 files still decode (read only, `src/lowpair.c`). 8-bit files stay version 2. Code: `src/lowpair4.c`,
+`include/lowpair4.h`, `src/lgf.c`, `include/lgf.h`, `tools/lgf.c`, `web/wasm/lgf_wasm.c`,
+`web/static/decoder_worker.js`.
+
+**Format** (full description in `include/lowpair4.h` and `include/lgf.h`):
+- Frame record: `u32 base length | base | u8 flags | one low-pair record per plane`.
+  - Flags bit 0 = restart: the low-pair tables and the previous frame are forgotten. The encoder restarts at
+    keyframes only.
+- Contexts as §72: fine context i = k·32 + p·8 + r (2048); coarse ((k >> 3)·4 + p)·8 + r (256).
+- **Static tables.** Every fine context has one table of 4 entries ≥ 1 summing to 4096. Range coder with
+  r = range >> 12; no table changes while a plane decodes.
+  - The decoder computes the 4 possible next contexts while the current symbol decodes, packed 4 bits each, and
+    picks one with `(R >> 4·sym) & 7` (§74 speculative contexts).
+- **Table record** (S3 of §76, as built), sent when the encoder changes tables:
+  - 8 relative-state tables, 3 raw 12-bit entries each.
+  - Per coarse context: class (adaptive, 11 symbols): the relative-state table, or precision b = 3–12 with 3
+    Elias-gamma differences from the relative-state table rescaled to 2^b.
+  - Per fine context: mode (adaptive, conditioned on the previous context's mode): coarse / keep / own.
+    - Own: precision class (10 symbols); a prior bit (coarse or the current table) when a current table exists;
+      3 Elias-gamma differences.
+  - A table at precision 2^b is used as its entries << (12 − b).
+  - Rescaling is integer: q = max(1, (c·T + n/2) / n); the first largest entry takes the remainder (all T/4 if
+    that leaves it < 1).
+- **Kernel tiles** (8×8, §75): kind 0 coded, 1 all zero, 2 previous frame (not after a restart), 3 = top 8 bits >> 6.
+  - Kinds are coded in raster order, adaptively, by the left tile's kind.
+  - Kernel tiles code no samples. A plane of kernel tiles only codes no samples at all.
+- **Bands:** a plane's rows in bands of B rows (a multiple of 16), each with its own range coder stream.
+  - A band's first row takes the row above as `top8·4 + 2` for its contexts, so bands are independent.
+  - The encoder's default is about 256K samples per band: B = round16(262144 / width). That is 144 rows at 1920
+    wide and 64 at 3840.
+- Plane record: `u8 mode | u32 bytes | payload`.
+  - Mode: raw (4 pairs per byte) or coded, plus flags for table and kernel map.
+  - Coded payload: B/16, the head (table record, then kernel map, in one stream), then each band's stream with its
+    length.
+
+**Encoder** (all choices by enumeration, integers only; §76 rule: no weighting):
+- Per plane and frame, two table candidates:
+  - keep the current tables;
+  - new tables fitted to this frame (a table record may still keep any context's table).
+- Each candidate costs its real coded table bytes plus this frame's data bits (Q16 log2 by repeated squaring,
+  `lg16`).
+- This replaces the 1 / 2 / 8-frame table periods of §76, which needed lookahead.
+- A third candidate, tables fitted to all counts since the restart, was built and measured:
+  - it won only on a few chroma planes, gaining ≤ 0.0009% (sparkselevator) and 0.0001% (meridianshore) of low-pair
+    bits;
+  - it cost up to 29% of the low-pair encode time (nocturne 33 → 22 ns per sample, smithy 21 → 15);
+  - it was removed.
+  - The hard tests also found that `lowpair4_copy` lost those counts (a leak; encoder only, unused by `lgf`). The
+    counts are gone with the candidate.
+- Kernel map: kept when its estimated bits are below the cost of the kernel tiles' samples under the 12-bit tables.
+  - Costing those samples at ideal entropy would make a deterministic context free, so the map was never chosen.
+- A plane whose coded record would not be smaller than raw is sent raw.
+- Output bytes are identical for any thread count and for gcc and clang (Checks).
+
+**Decoder:**
+- Base, then `lowpair4_begin` per plane.
+- Then (plane, band) jobs on worker threads. Each job decodes its band, joins its rows into the 16-bit picture and
+  copies them as the next frame's previous pairs.
+- Then `lowpair4_end`.
+- **Pipeline:** `lgf_codec_push` keeps two picture slots. Frame t's band jobs run while record t+1's base decodes, so
+  pictures come out one record late.
+  - A damaged record still returns the picture before it; the error comes with the next push. Decoding stops until
+    `lgf_codec_reset`.
+  - Used by the `lgf` CLI (decode, verify) and the browser worker (WASM, threaded and single-thread builds).
+
+**Changes from the plan of §74–76, from measurements during the build:**
+- **Bands instead of restart chunks** (`results/lowpair4_bands.jsonl`, `results/lowpair4_rt.jsonl`,
+  `scripts/lowpair4_rt.c`). The planned parallelism was temporal: a restart every 8 frames, chunks decoded
+  on separate cores.
+  - A restart every 8 frames costs 0.3–0.5% low-pair bits. Within a scene, a restart frame costs 1–6% more than the
+    same frame without it.
+  - Bands cost much less. Neon, low-pair bits vs P5c:
+
+    | bands | vs P5c |
+    |---|---|
+    | 1 band | −0.03% |
+    | 144 rows (default) | +0.01% |
+    | 64 rows | +0.06% |
+    | 16 rows | +0.37% |
+
+  - Nocturne (small frames) with 8 bands of 48 rows: +0.25% against one band. Hence a band size in samples, not
+    rows: nocturne gets 1 band.
+  - Restarts are kept only at keyframes, where seeking needs them.
+- **Cut restarts are not built** (`results/lowpair4_cut.jsonl`, `scripts/lowpair4_cut.c`). On a cut clip (neon →
+  smithy → carmixed → neon → smithy, 4 frames each):
+  - Restarting the static tables at each cut gains 0.06% per cut, 0.01% over the clip.
+  - The −3.5% of §74 was for adaptive tables. A static coder already refits its tables at a cut through the
+    per-frame candidates.
+  - A cut gate would have to use the low-pair bits per sample (ratio 1.54 at cuts, ≤ 1.10 elsewhere). The base
+    record size does not separate cuts.
+- **Integer encoder:** the first build used doubles for costs. The Q16 `lg16` keeps decisions identical across
+  compilers.
+
+**Measured** (`results/p5d_bench.jsonl`, `scripts/p5d_bench.py`):
+- The same 8 AOM CTC 10-bit clips as §73, 4:4:4 and 4:2:0, 10 frames (4K: 3).
+- P5c and P5d builds encode the same frames. Every file is verified identical to its source at 1 and 4 threads.
+- Decode fps from `lgf verify`, same machine, run back to back.
+
+| clip | format | file vs P5c | low pair, bits (P5c → P5d) | decode fps 1 thread | decode fps 4 threads |
+|---|---|---|---|---|---|
+| carmixed | 4:4:4 | −0.049% | 0.0013 → 0.0002 | 7.4 → 18.5 | 16.1 → **35.7** |
+| carmixed | 4:2:0 | +0.031% | 0.4575 → 0.4583 | 11.3 → 18.2 | 19.3 → **41.4** |
+| nocturne | 4:4:4 | +0.316% | 1.3255 → 1.3338 | 54.1 → 68.2 | 109.6 → **181.5** |
+| nocturne | 4:2:0 | +0.466% | 1.2410 → 1.2521 | 85.0 → 107.3 | 126.8 → **190.5** |
+| neon | 4:4:4 | +0.006% | 1.2478 → 1.2480 | 5.9 → 7.3 | 14.5 → **28.5** |
+| neon | 4:2:0 | +0.090% | 1.4813 → 1.4844 | 9.2 → 11.0 | 15.7 → **33.4** |
+| cosmos | 4:4:4 | +0.064% | 1.7975 → 1.8002 | 6.7 → 8.2 | 16.9 → **30.4** |
+| cosmos | 4:2:0 | +0.058% | 1.8868 → 1.8897 | 10.1 → 12.0 | 19.1 → **37.2** |
+| sparkselevator | 4:4:4 | +0.023% | 1.9435 → 1.9446 | 12.7 → 15.3 | 31.6 → **48.8** |
+| sparkselevator | 4:2:0 | +0.043% | 1.9630 → 1.9650 | 21.2 → 23.7 | 36.6 → **77.0** |
+| smithy | 4:4:4 | +0.022% | 1.9041 → 1.9049 | 5.9 → 7.4 | 14.9 → **25.5** |
+| smithy | 4:2:0 | +0.004% | 1.8956 → 1.8957 | 9.5 → 11.1 | 16.1 → **32.7** |
+| meridianshore | 4:4:4 | +0.025% | 1.8284 → 1.8294 | 1.3 → 1.6 | 3.2 → **5.7** |
+| meridianshore | 4:2:0 | +0.009% | 1.9356 → 1.9360 | 2.1 → 2.4 | 3.2 → **6.9** |
+| crowdrun | 4:4:4 | −0.009% | 1.9985 → 1.9979 | 1.3 → 1.5 | 3.3 → **5.5** |
+| crowdrun | 4:2:0 | −0.011% | 1.9977 → 1.9970 | 2.1 → 2.4 | 3.6 → **6.7** |
+
+- **Size:** total bytes +0.016% (4:4:4) and +0.028% (4:2:0) against P5c. The FFV1 and x264 ratios of §73 are
+  unchanged at three decimals.
+  - Worst clip: nocturne, +0.32% / +0.47%. It is the smallest frame (table bytes weigh most), and per-sample
+    adaptation helps it most (§72).
+  - Carmixed's low pair is all kernel tiles: −85% low-pair bits.
+- **Decode, 4 threads:** 1.5–2.2× P5c; 4K 1.65–2.2×.
+  - Neon 1080p 4:4:4: 28.5 fps; the top 8 bits alone decode at about 35 fps. §74 projected about 30.
+  - Neon 4:2:0: 33.4 fps against a projected 37.
+  - Variance: an earlier full run of the same builds gave per-cell fps up to 25% apart (short runs on a VM; 4K is
+    3 frames, so the one-record pipeline overlaps little). Every ratio range above holds in both runs within ±0.1×,
+    except 4K, which was 1.4–2.0× in the first run.
+- **Decode, 1 thread:** 1.12–1.26× (carmixed 1.6–2.5×).
+  - With one thread nothing overlaps, so the gain is the low-pair loop alone: 18–20 → 9.2–10.6 ns per sample
+    (carmixed 14.8 → 0.6).
+  - Neon 1 thread, per frame (gprof): base 66 ms, low-pair bands 54 ms, activity 8 ms.
+  - The base is now the larger part of the 10-bit decode.
+- **Encode:** −10…+10% of P5c's time (the top 8 bits take most of it).
+  - The low-pair encoder takes 7–15 ns per sample (nocturne 22: small frames, where table fitting dominates).
+  - Removing the third table candidate cut the whole encode by 3–13%. The bytes are identical except on
+    sparkselevator 4:4:4 (+58 bytes) and meridianshore (+18 bytes).
+
+**Checks.**
+- Unit tests (`tests/test_lowpair4.c`):
+  - sizes 1×1 to 640×480, band heights 16 / 32 / default, four content kinds, restart patterns;
+  - bands decoded in reverse order;
+  - refused records: band index out of range, cut records, a frame without the one before it;
+  - byte-flip fuzz, then recovery at a restart.
+- `tests/test_lgf.c`:
+  - 10-bit files are version 4;
+  - a version 3 file built from the P5c coder decodes exactly, and a version 3 codec refuses to encode;
+  - version 5 and an 8-bit version 4 are refused;
+  - `lgf_codec_push` at 1 and 4 threads: order, seek to a keyframe, a damaged record;
+  - a 512×1100 plane in 3 bands, identical at 1 and 4 threads.
+- Hard tests (PREFLIGHT C6), all clean on the final build:
+  - gcc ASan+UBSan and TSan on all unit tests.
+  - Damage fuzz of v4, v3 and v2 files through decode and push, at 1 and 4 threads, including the low-pair section
+    alone: 596 runs, 4340 damaged frames, 0 faults.
+  - TSan threaded decode, push, CLI decode / verify / encode.
+  - clang UBSan (trap) unit tests and fuzz subset.
+  - clang release build and ctest.
+  - gcc / clang and 1 / 4 thread output identity: same bytes and same decoded pictures.
+  - The first ASan run found the `lowpair4_copy` leak described under Encoder.
+- Browser:
+  - the WASM decoder (rebuilt from the final source) matches the native decode on v4 4:4:4, 4:2:0 and gray 10-bit,
+    8-bit, and a v3 file, through decode and push;
+  - the worker's push protocol keeps order at 1 and 4 threads (SHA of the narrowed pictures equals native);
+  - test-window end to end (4:2:0, 4:4:4, 8-bit) with 0 page errors.
+
+**Next:**
+- The 10-bit decode is now limited by the base layer (§74: about 12 ns per sample for the 8-bit layer).
+- Remaining low-pair work is the data-parallel part (activity, join, copies: about 8 ms per 1080p 4:4:4 frame) with
+  SIMD (§75).
+- A deeper pipeline, two records ahead, would help 4K at 4 threads and above.
