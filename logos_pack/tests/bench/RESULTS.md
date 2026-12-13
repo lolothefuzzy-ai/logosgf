@@ -284,6 +284,13 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## GPU split points (Dec 2026; spec §82, measured, nothing built)
+
+`scripts/s1_gpu_units.py`, `results/s1_gpu_units.jsonl`, chart `charts/s1_gpu_units.png` (`scripts/s1_gpu_plot.py`).
+A checkpoint (8 rANS states + 2 offsets, 38 B) at a group boundary makes that group an independent decode unit.
+Largest-frame units and metadata cost, checkpoint every group: csgo 2040 / 3.3%, neon8 1799 / 6.4%, bbb 1530 / 7.4%,
+mc3 1404 / 10.7%, ducks 900 / 2.3%, sc 858 / 6.6%. Every 4 groups: 355–512 units, 0.6–2.6%. Today: 6–9 (slices).
+
 ## SIMD tile lanes (Dec 2026; spec §81, probe, nothing built)
 
 `scripts/s1_simd_probe.py`, `results/s1_simd.jsonl`, charts `charts/s1_simd_time.png` and `charts/s1_simd_instr.png`

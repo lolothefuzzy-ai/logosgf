@@ -3122,3 +3122,55 @@ serial chain.
 latency (§79, §80). No format change leaves more chains than the lockstep tiles. What remains without one: two
 independent streams per thread, i.e. two slices' groups interleaved in one loop (8 scalar chains), for the
 1-thread case and for threads that hold several slices. Not built.
+
+## 82. GPU / tensor decode: where the parallelism is and what it costs (measured; no GPU here)
+
+The question: §79–81 show the symbol decoder is limited by the number of independent chains, and the format gives 4
+(8) per group. A GPU hides chain latency with occupancy, so the question becomes: how many independent units can a
+frame offer, and at what cost? No GPU is available in this environment (no device), so this section measures the
+format side and lays out the gaps; GPU throughput itself is not measured.
+
+**What already parallelises.** Contexts reset at every 4-tile group (`m` and the zero flags start at 0), and the
+model tables are fixed for a whole frame (counts join `LP_DELAY` frames late). Between groups only the rANS states
+(8 × 32 bit) and the two stream positions (MSB bytes, LSB bits) carry over. Today the only start points are the 6–9
+slice starts.
+
+**Split points as metadata** (`scripts/s1_gpu_units.py`, `results/s1_gpu_units.jsonl`, chart
+`tests/bench/charts/s1_gpu_units.png`). A checkpoint at a group boundary (8 states + 2 offsets, 38 B) makes that
+group a start point. Per checkpoint interval G (groups between checkpoints), 1080p:
+
+| file | G = 1: units in the largest frame | metadata, % of file | G = 4 | G = 16 |
+|---|---|---|---|---|
+| csgo | 2040 | 3.3% | 512 / 0.8% | 131 / 0.20% |
+| neon8 | 1799 | 6.4% | 452 / 1.6% | 116 / 0.39% |
+| bbb | 1530 | 7.4% | 387 / 1.8% | 100 / 0.41% |
+| mc3 | 1404 | 10.7% | 355 / 2.6% | 92 / 0.56% |
+| ducks | 900 | 2.3% | 225 / 0.6% | 57 / 0.13% |
+| sc | 858 | 6.6% | 215 / 1.6% | 55 / 0.38% |
+
+- GPU-scale parallelism (1000+ units, each 4–8 cooperating lanes, so 4k–16k threads) needs a checkpoint at nearly
+  every group: 2–11% of the file. Small files pay most (the 38 B is fixed per group, the payload is not).
+- Recoil (Lin et al., ICPP 2023) carries such checkpoints as metadata beside an unchanged rANS bitstream, and lets a
+  server drop or merge them to match the decoder. Applied here: an optional side record in the container. CPU decoders
+  ignore it and pay nothing; only a GPU-bound stream carries the 2–11%. The core bitstream does not change.
+- More units per frame: frames t+1 … t+`LP_DELAY` use tables already known, so their entropy decode can be batched
+  with frame t's on the GPU (reconstruction still waits for references).
+
+**Gaps to a GPU decoder** (reference systems: DietGPU and Recoil for GPU rANS, about 90–400 GB/s on data-centre GPUs by
+their authors' figures, with fixed tables and independent or split streams; HTJ2K / nvJPEG2000 for a lossless image
+coder built around independent code blocks, with tier-2 parsing on the CPU):
+
+| gap | current | needed | reference |
+|---|---|---|---|
+| entropy start points | slice starts (6–9 per frame) | checkpoint per group, as side metadata | Recoil |
+| refill order inside a group | 4/8 states share one stream in lane order | warp-level prefix sum over lanes needing a refill | DietGPU, Recoil |
+| tables on device | `slut` 712 KiB + `fcum` per frame | upload once per frame (fixed within it) | all |
+| header / skip-map parse | serial per slice, cheap | stay on CPU, pass group metadata to the GPU | nvJPEG2000 (tier 2 on CPU) |
+| low bits | per group, after the symbols | independent per group once its offset is known (in the checkpoint) | — |
+| reconstruction | row order, MED prediction from neighbours, motion and history copies | wavefront over tiles (anti-diagonals) + copy kernels | HTJ2K GPU decoders |
+| tile store / history | CPU hash table | device hash table or CPU-resolved copy lists | — |
+| browser | WASM + WebGL draw | WebGPU compute (the player's target) | — |
+
+**Next steps.** (1) Encoder writes optional group checkpoints in a side record (container addition, CPU decode
+unchanged, byte-identical pictures). (2) A CPU reference that decodes from checkpoints in any order, to prove the
+split. (3) A GPU entropy kernel (CUDA or WebGPU), which needs a GPU-equipped environment. Not started.
