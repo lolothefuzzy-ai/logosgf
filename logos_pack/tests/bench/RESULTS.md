@@ -284,6 +284,21 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## SIMD tile lanes (Dec 2026; spec §81, probe, nothing built)
+
+`scripts/s1_simd_probe.py`, `results/s1_simd.jsonl`, charts `charts/s1_simd_time.png` and `charts/s1_simd_instr.png`
+(`scripts/s1_simd_plot.py`). Identical output in every run. Time / scalar, median of 5 alternating rounds:
+
+| variant | file | 1 thread | 4 threads |
+|---|---|---|---|
+| plane-1 pass, 4 lanes | mc3 / bbb / csgo / neon8 | 1.12 / 1.04 / 1.18 / 1.17 | 1.08 / 1.05 / 1.10 / 1.06 |
+| plane-0/2 pass, 8 lanes | | 1.05 / 1.15 / 1.09 / 1.12 | 1.11 / 1.07 / 1.02 / 1.00 |
+| both, gathers | | 1.23 / 1.18 / 1.21 / 1.31 | 1.11 / 1.19 / 1.19 / 1.21 |
+| both, scalar loads | | 1.15 / 1.15 / 1.18 / 1.13 | 1.03 / 1.12 / 1.10 / 1.08 |
+
+csgo instructions / scalar (callgrind): 0.92, 0.83, 0.74, 0.80. Fewer instructions, more time: lanes put the 4 tile
+chains into one longer chain.
+
 ## Symbol speed: per-symbol cost (Dec 2026; spec §80, nothing built)
 
 Breakdown by removal (`scripts/s1_symbol_ablation.py`, `results/s1_symbol_cost.jsonl`; replayed symbols, identical

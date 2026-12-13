@@ -3079,3 +3079,46 @@ format change: decode the lockstep tiles' states as SIMD lanes. The format alrea
 plane-0/2 pass) in lockstep from one byte stream with refills read in tile order, the layout fast SIMD rANS decoders
 use (interleaved N-way rANS with lane-order refill compaction). The tables are fixed for the frame, so gathers are
 safe. Open: zero-block lanes (masking) and per-lane contexts (gathers). Not started.
+
+## 81. SIMD tile lanes for the symbol decoder (probe, measured, not built)
+
+The question (§80's lead): the group decoder runs about 66 instructions per symbol at near the core's retire width.
+Decoding the lockstep tiles as vector lanes should cut instructions without a format change. Does it cut time?
+
+**Probe** (`docs/bench/scripts/s1_simd_probe.py` patches a copy of the tree; `LP_SIMD` picks the mode at run time,
+so the A/B compares one binary):
+- Plane-1 magnitudes as 4 lanes (one per tile); plane-0/2 magnitudes as 8 lanes in refill order (tile 0 plane 0,
+  tile 0 plane 2, tile 1 plane 0, ...).
+- Per step and lane: the context from a transposed copy of the tiles' magnitudes (the 3 neighbours of all lanes are 3
+  word loads), `hq_tab`, `slut` and a packed `freq | cum << 16` entry by AVX2 gather, the state update by one vector
+  multiply, the 16-bit refill for the lanes that need it in lane order (`pshufb` table indexed by the lane mask,
+  pointer += 2 × popcount). Zero-block lanes are masked; counts stay scalar. Unchecked path only.
+- Variant B: the same with each gather replaced by scalar loads into a vector.
+- Output: identical in every mode, on mc3, bbb, csgo and neon8 at 1 and 4 threads (and through every A/B run).
+
+**Results** (`s1_simd.jsonl`; charts `tests/bench/charts/s1_simd_time.png`, `s1_simd_instr.png`; median of 5
+alternating rounds; time / scalar, so above 1 is slower; Xeon 2.8 GHz host):
+
+| variant | 1 thread | 4 threads | csgo instructions / scalar |
+|---|---|---|---|
+| plane-1 pass, 4 lanes | 1.04–1.18× | 1.05–1.10× | 0.92 |
+| plane-0/2 pass, 8 lanes | 1.05–1.15× | 1.00–1.11× | 0.83 |
+| both passes, gathers | 1.18–1.31× | 1.11–1.21× | 0.74 (group decoder 0.60) |
+| both passes, scalar loads (B) | 1.13–1.18× | 1.03–1.12× | 0.80 |
+
+The scalar mode of the probe binary times the same as the current build (1.00×, 1.01×).
+
+**Why it loses.** Within a tile, each symbol's context needs the previous symbol's magnitude, so each tile is one
+serial chain.
+- Scalar: the 4 tiles' chains are independent and the core overlaps them freely.
+- Vector: the tiles advance together, so a step is one long chain: magnitude-word load → `hq` gather → `slut` gather
+  → `fcum` gather → multiply → refill mask, `movemask`, table `pshufb`, blend → store that the next step reloads.
+- That trades instructions, which were not the limit, for chain latency, which was. Gathers make the chain longer
+  still (B, without them, recovers about a third of the loss but stays slower).
+- Fast SIMD rANS decoders win with 16–32 independent states and fixed contexts. This format has 4 states (8 in the
+  plane-0/2 pass), each with a context from its own previous symbols: too few independent chains for lanes to pay.
+
+**Consequence.** The per-symbol limit is the number of independent chains in flight, not instructions or table
+latency (§79, §80). No format change leaves more chains than the lockstep tiles. What remains without one: two
+independent streams per thread, i.e. two slices' groups interleaved in one loop (8 scalar chains), for the
+1-thread case and for threads that hold several slices. Not built.
