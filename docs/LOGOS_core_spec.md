@@ -3038,3 +3038,44 @@ or model change? Three probes, each on a patched copy of the S1 tree, timed agai
   instructions; the L1 first-level table above already gets 89–93% of symbols on the fast path and is slower. Not built.
 - About 90% of the per-symbol time is the rest: context from neighbours, state arithmetic, renormalisation reads and
   the count update. Faster decoding there means less work per symbol, not earlier loads.
+
+## 80. Symbol speed: where the per-symbol time goes (measured)
+
+The question: the MSB group decoder (`decode_group`) is the largest part of the frame. What does each symbol cost,
+and which part can be made cheaper without a format or model change? Host: Xeon 2.8 GHz, 4 vCPU (as the §79
+addendum; noisier than the §78 host). Scripts `s1_symbol_ablation.py` (built on `s1_oracle_probe.py`), results
+`s1_symbol_cost.jsonl`.
+
+**Breakdown by removal.** Replayed symbols do not depend on the model, so the replay build can drop parts of the
+per-symbol work and still decode the same pictures (checked at every level). Each level is a separate compiled copy
+of the loop. Share of the whole frame at 1 thread (5 rounds; marginal costs, so approximate):
+
+| part | mc3 | bbb | csgo | neon8 |
+|---|---|---|---|---|
+| `slut` read | 14% | 10% | 11% | 7% |
+| rANS state update + 16-bit refill | 13% | 17% | 25% | 20% |
+| count update + context from neighbours | 5% | 9% | 15% | 11% |
+| loop skeleton (zero flags, magnitudes, output stores) | 14% | 4% | 8% | 10% |
+| **group decoder total** | **46%** | **40%** | **58%** | **48%** |
+| rest of the frame (low bits, reconstruction, headers, store) | 54% | 60% | 42% | 52% |
+
+**Instruction count** (callgrind, csgo, one pass, 200 M symbols): the group decoder runs 13.1 G instructions, about
+**66 per symbol**. By line: refill 13.8, context from neighbours 11.2, state update 7.7, `slut` read with its
+address 5.7, `cum` row address 5.3, count update 4.6, slot mask 2.1; the rest is loop and index bookkeeping. The
+4-tile state array lives on the stack (runtime tile index).
+- At about 58% of csgo's 1.42 s, that is 4.5–5.7 instructions per cycle (2.8 GHz nominal): near the core's retire
+  width. The loop is throughput-bound, not latency-bound. This is why every latency change (§79: huge page, pinning,
+  L1 first-level table, perfect prefetch) gave little or nothing: only fewer instructions per symbol can help.
+
+**Instruction-level rewrites tried** (identical output; none built):
+- `freq | cum << 16` in one 32-bit entry (one load, no subtract): 12.90 G instructions (−1.7%); time 0.93–1.12×.
+- That plus one 64-byte context stride for `fcum`, `cnt` and `slut` (one scaled index instead of ×34, ×64, ×4096):
+  12.53 G (−4.5%, about 3 per symbol); time 0.98–1.03× over 7 rounds. Below the noise; not built.
+- Refill as an explicit select: gcc compiles the mask form back to the same `cmov`s as now, and the ternary form to
+  a branch (0.95–1.04×). The current refill is already branch-free.
+
+**What follows.** A measurable gain needs roughly 20% or more fewer instructions per symbol. The lead without a
+format change: decode the lockstep tiles' states as SIMD lanes. The format already decodes 4 tiles (8 states in the
+plane-0/2 pass) in lockstep from one byte stream with refills read in tile order, the layout fast SIMD rANS decoders
+use (interleaved N-way rANS with lane-order refill compaction). The tables are fixed for the frame, so gathers are
+safe. Open: zero-block lanes (masking) and per-lane contexts (gathers). Not started.

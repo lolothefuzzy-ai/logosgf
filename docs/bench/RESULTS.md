@@ -284,6 +284,14 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## Symbol speed: per-symbol cost (Dec 2026; spec §80, nothing built)
+
+Breakdown by removal (`scripts/s1_symbol_ablation.py`, `results/s1_symbol_cost.jsonl`; replayed symbols, identical
+pictures; share of the frame at 1 thread): `slut` read 7–14%, rANS update + refill 13–25%, counts + context 5–15%,
+loop skeleton 4–14%; the group decoder 40–58% in all (mc3, bbb, csgo, neon8). csgo: 66 instructions per symbol
+(callgrind), at near the core's retire width. One-load `cum` and a single 64-byte context stride cut 4.5% of the
+instructions and are time-neutral (0.98–1.03×).
+
 ## S1 probes: keeping the symbol table hot (Dec 2026; spec §79, nothing built)
 
 Three patched copies of the S1 tree against S1 (`scripts/s1_lut_probes.py`, `results/s1_lut_probes.jsonl`;
