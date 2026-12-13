@@ -2517,3 +2517,80 @@ for the whole 8-bit layer.
 - Speculative contexts.
 - Static tables per scene or chunk as the low-pair mode (two-pass encoder, table sent per chunk). The adaptive mode is
   kept only if compact table coding cannot bring the scene-table cost under about 0.5%. Measure table coding first.
+
+## 75. Flashed low-pair kernels and SIMD placement (measured, not built)
+
+Question: can blocks whose low pair needs no per-sample decode be "flashed in", i.e. written as prediction XOR a zero
+residual, with one vector store instead of one symbol at a time? And where does SIMD fit? Data:
+`results/lowpair_kernels.jsonl`, `results/lowpair_kernel_dec.jsonl`. Scripts: `scripts/lowpair_kernels.c`,
+`scripts/lowpair_kernel_dec.c`.
+
+**Which predictions can be flashed.** Only predictions that need no decoded neighbour, so a whole block can be computed
+at once:
+- zero;
+- the previous frame's low pair;
+- a function of the top 8 bits. `hi >> 6` is an 8-bit source scaled to 10 bits by bit replication.
+
+A context's most likely symbol cannot be flashed: each sample's context needs the sample before it.
+
+**Census** (all 3 planes, 6 frames; 4K clips 3): fraction of samples in blocks whose whole low pair matches a kernel.
+
+| clip | 4×4 (zero / hi>>6 / previous / any) | 8×8 any | 16×16 any |
+|---|---|---|---|
+| carmixed | 1.000 / 0.202 / 1.000 / **1.000** | 1.000 | 1.000 |
+| neon | 0.129 / 0.066 / 0.201 / 0.216 | 0.185 | 0.142 |
+| nocturne | 0.001 / 0.000 / 0.158 / 0.133 | 0.082 | 0.054 |
+| cosmos | 0.002 / 0.002 / 0.003 / 0.006 | 0.001 | 0 |
+| smithy, sparkselevator, meridianshore, crowdrun | 0 | 0 | 0 |
+
+- "previous" counts frames ≥ 1 only; "any" counts all frames, which is why nocturne's "any" is below its "previous".
+- carmixed's low pair is all zero: an 8-bit source zero-padded to 10 bits.
+  - The coder as built spends 14 ns per sample decoding it.
+  - The existing copy flag needs the top 8 bits unchanged, and the camera moves.
+- Grain clips have no kernels at all.
+
+**Decode with kernel tiles.**
+- Setup:
+  - 8×8 tiles; kind 0 coded, 1 zero, 2 previous frame, 3 hi >> 6; static tables + speculative contexts (§74 addendum).
+  - Kernel tiles are filled before the sample loop. The loop skips them as runs: it rebuilds the up row and computes
+    the next sample's context directly.
+  - A plane with every tile a kernel skips activity and the loop.
+- Flag cost:
+  - kind conditioned on the left tile's kind;
+  - two-pass;
+  - plus 4 × 4 × 12 bits of table per frame.
+
+| clip | kernel tiles | ns per sample, without → with kernels | bits per pair, without → with |
+|---|---|---|---|
+| carmixed | 100% | 9.78 → **0.36** | 0.0011 → 0.0001 |
+| neon | 21% | 11.69 → 10.72 | 1.1448 → **1.1301** (adaptive as built: 1.1367) |
+| nocturne | 4% | 11.01 → 11.12 | 1.3522 → 1.3534 |
+| smithy | 0% | 11.4–11.5 → 11.3–12.1 (3 runs, noise) | 1.8224 → 1.8225 |
+| cosmos | 0.05% | 11.27 → 10.94 | 1.8746 → 1.8747 |
+
+- Kernels are free where absent, cut bits where present (neon −1.3%), and make degenerate 10-bit sources almost free
+  to decode (27×).
+- The previous-frame kernel replaces the copy flag: it does not need the top 8 bits unchanged.
+
+**SIMD placement.**
+- The per-sample decode chain stays scalar: one adaptive or static range step per coded sample.
+- Everything around it is data-parallel:
+  - the kernel fills (memset / memcpy / `hi >> 6`);
+  - the up-row rebuild over flashed runs;
+  - row preparation (`hi << 2`, table base per sample);
+  - activity (1.6 ns per sample today, scalar);
+  - the 4 speculative candidate contexts (4 lanes);
+  - the final 16-bit join.
+- Tables: static fine/coarse resolve into one 2048-entry LUT (16 KB, L1-resident) per scene or chunk, so a coded
+  sample makes one table load.
+- The low-pair coder has no hash tables. The base layer's SIMD (bit-plane transpose, SAD, streaming copies) is
+  unaffected.
+
+**P5d build list (revised).**
+- Low-pair restart bit (every 8 frames, at cuts).
+- Static tables per scene or chunk, one resolved LUT.
+- Speculative contexts.
+- Kernel tiles (8×8: zero / previous frame / hi >> 6), plus a plane mode when every tile is a kernel.
+- SIMD for the data-parallel parts.
+- Decoder pipeline with chunk workers.
+- Measure compact table coding first.

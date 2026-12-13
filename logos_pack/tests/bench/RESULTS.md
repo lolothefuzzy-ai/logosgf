@@ -284,6 +284,18 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## Flashed low-pair kernels (Dec 2026; spec §75, measured, not built)
+
+8×8 tiles whose whole low pair is zero, the previous frame's, or `hi >> 6`, filled with vector stores before the sample
+loop (static tables + speculative contexts). `results/lowpair_kernels.jsonl`, `results/lowpair_kernel_dec.jsonl`.
+
+| clip | kernel tiles | decode ns per sample, without → with | bits per pair, without → with |
+|---|---|---|---|
+| carmixed (8-bit source, zero-padded) | 100% | 9.78 → **0.36** | 0.0011 → 0.0001 |
+| neon | 21% | 11.69 → 10.72 | 1.1448 → **1.1301** |
+| nocturne | 4% | 11.01 → 11.12 | 1.3522 → 1.3534 |
+| smithy, cosmos (grain) | 0% | unchanged | unchanged |
+
 ## 10-bit decode speed: overlap, chunks, scene tables (Dec 2026; spec §74, measured, not built)
 
 PREFLIGHT C13. Full tables in spec §74. `results/lowpair_{overlap,chunk,static_dec,fast_dec,iso,spec_dec,static_spec}.jsonl`, `results/cpu_clock.txt`;
