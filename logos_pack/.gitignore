@@ -1,0 +1,3 @@
+# Build output: web/server.py builds the lgf CLI here on its first run
+build/
+__pycache__/
