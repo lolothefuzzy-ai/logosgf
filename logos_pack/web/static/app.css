@@ -17,7 +17,7 @@ nav a{color:var(--ink2);text-decoration:none;margin-right:14px}nav a.on,nav a:ho
 .tile{border:1px solid var(--ring);border-radius:10px;padding:12px 14px}.tile .k{color:var(--ink2);font-size:12px}
 .tile .v{font-size:24px;font-weight:600;font-variant-numeric:tabular-nums}.tile .n{color:var(--ink2);font-size:12px}
 label{display:inline-flex;align-items:center;gap:6px;margin:4px 16px 4px 0}
-select,input[type=number]{font:inherit;color:var(--ink);background:var(--surf);border:1px solid var(--axis);border-radius:6px;padding:4px 6px}
+select,input[type=number]{font:inherit;color:var(--ink);background:var(--surf);border:1px solid var(--axis);border-radius:6px;padding:4px 6px;max-width:100%;text-overflow:ellipsis}
 button,.btn{font:inherit;border:1px solid var(--axis);background:var(--surf);color:var(--ink);border-radius:8px;padding:7px 14px;cursor:pointer;text-decoration:none;display:inline-block}
 button.primary,.btn.primary{background:var(--s1);border-color:var(--s1);color:#fff}
 button:disabled{opacity:.5;cursor:default}
