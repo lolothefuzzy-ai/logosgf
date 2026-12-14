@@ -284,6 +284,19 @@ Charts: `charts/stress_matrix.png` (every codec × every clip, size relative to 
   - **A1 (fixed after this campaign, bitstream 10):** the campaign builds have no integrity check. Now every frame carries a CRC-32C (4 B) and a corrupted frame is rejected before it changes decoder state.
   - **C2–C6, S1–S3:** see spec §46.
 
+## Long runs and the app end to end (Dec 2026; spec §85)
+
+`scripts/long_run.py` + `scripts/long_check.js`, `results/long_runs.jsonl`; 4 threads, `--key auto`.
+
+| input | frames | encode fps | decode fps | encoder / decoder memory | keyframes | WebAssembly decode |
+|---|---|---|---|---|---|---|
+| real camera 720p50 4:2:0 (4 Xiph sequences joined) | 2000 | 10.3 | 82.4 | 258.5 / 187.4 MiB, flat | 40 (1.0 s, 2.4% of bytes) | all frames, 40 seeks identical; 3 damaged frames resumed at the next keyframe |
+| synthetic 720p60 4:2:0 | 3600 | 30.7 | 348.8 | 168.9 / 105.5 MiB, flat | 60 (1.0 s, 2.2%) | all frames, 60 seeks identical; 3 damaged frames resumed |
+| synthetic 360p30 10-bit 4:2:0 | 1200 | 20.2 | 181.9 | 68.9 / 56.6 MiB, flat | 40 (1.0 s, 3.6%) | (in the app test) |
+
+App end to end: `logos_pack/web/tests/test_app.py` (`ctest -L app`), 38 checks pass in about 20 s, including the
+browser player's canvas compared pixel for pixel with the native decoder after seeks (WebGL, 2D canvas, one thread).
+
 ## Review of the gem branch (Dec 2026; spec §83)
 
 `scripts/gem_compare.sh`, `results/gem_compare.txt`. Its standalone codec (v6.3) against logos_pack, 30 frames 4:4:4,

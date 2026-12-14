@@ -39,19 +39,22 @@ drop.onclick=()=>fileIn.click();
 drop.addEventListener('drop',ev=>{if(ev.dataTransfer.files[0])upload(ev.dataTransfer.files[0])});
 fileIn.onchange=()=>{if(fileIn.files[0])upload(fileIn.files[0])};
 
+// names arrive URI-encoded; esc: text placed into HTML (file names and tool messages are not markup)
+const dn=s=>{try{return decodeURIComponent(s)}catch(e){return String(s)}};
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
 function upload(f){
  $('up').classList.remove('hide');$('upmsg').textContent=`Uploading ${f.name} (${MB(f.size)})…`;
  ['srccard','progcard','rescard'].forEach(i=>$(i).classList.add('hide'));
- const x=new XMLHttpRequest();x.open('POST','/api/upload');x.setRequestHeader('X-Filename',encodeURIComponent(f.name).slice(0,200));
+ const x=new XMLHttpRequest();x.open('POST','/api/upload');x.setRequestHeader('X-Filename',encodeURIComponent(Array.from(f.name).slice(0,120).join('')));
  x.upload.onprogress=e=>{if(e.lengthComputable)$('upbar').style.width=(100*e.loaded/e.total)+'%'};
- x.onload=()=>{const r=JSON.parse(x.responseText);if(x.status!==200){$('upmsg').innerHTML=`<span class="err">${r.error}</span>`;return}
+ x.onload=()=>{const r=JSON.parse(x.responseText);if(x.status!==200){$('upmsg').innerHTML=`<span class="err">${esc(r.error)}</span>`;return}
   $('upmsg').textContent='Uploaded.';showSource(r)};
  x.onerror=()=>$('upmsg').innerHTML='<span class="err">Upload failed</span>';x.send(f);
 }
 const TAG=t=>t&&t!=='unknown'&&t!=='unspecified'?t:null;
 function showSource(j){
  job=j;const p=j.probe,P=p.plan||{},T=P.tags||{},raw=p.width*p.height*3*p.frames;
- $('srccard').classList.remove('hide');$('srcname').textContent=decodeURIComponent(j.name);
+ $('srccard').classList.remove('hide');$('srcname').textContent=dn(j.name);
  const tags=[TAG(T.matrix),TAG(T.range)&&(T.range==='pc'?'full range':'limited range'),TAG(T.primaries)&&'primaries '+T.primaries,TAG(T.transfer)&&'transfer '+T.transfer].filter(Boolean);
  const kv=[['Codec',p.codec],['Pixel format',(p.pix_fmt||'?')+(P.high_depth?' · more than 8 bits':'')],['Colour tags',tags.join(', ')||'none (defaults apply)'],
   ['Size',`${p.width}×${p.height}`],['Frame rate',p.fps+' fps'],['Frames',p.frames.toLocaleString()],['Duration',p.duration+' s'],['File size',MB(p.size)],['As raw RGB',MB(raw)]];
@@ -86,7 +89,7 @@ function watch(id){
   if(p.total){const f=Math.min(1,p.frame/p.total);$('pbar').style.width=(j.state==='encoding'?100*f:100)+'%';
    const eta=p.fps?Math.max(0,(p.total-p.frame)/p.fps):0;
    $('pmsg').textContent=j.state==='encoding'?`frame ${p.frame} of ${p.total} · ${p.fps||0} fps · ${MB(p.bytes||0)} so far · about ${Math.ceil(eta)} s left`:'';}
-  if(j.state==='error'){$('pbar').style.width='0%';$('pmsg').innerHTML=`<span class="err">${j.error}</span>`;$('go').disabled=false;es.close()}
+  if(j.state==='error'){$('pbar').style.width='0%';$('pmsg').innerHTML=`<span class="err">${esc(j.error)}</span>`;$('go').disabled=false;es.close()}
   if(j.results&&j.results.lgf)showResults(j);
   if(j.state==='done'){$('go').disabled=false;es.close();loadJobs()}
  };
@@ -102,9 +105,9 @@ function showResults(j){
  $('tiles').innerHTML=t.map(([k,v,n])=>`<div class="tile"><div class="k">${k}</div><div class="v ${(k==='Lossless check'&&l.verified===false)||(k==='Stored as'&&!lossless)?'err':''}">${v}</div><div class="n">${n}</div></div>`).join('');
  const rows=[['LOGOS (.lgf)',l.lgf_bytes,l.encode_s,'var(--s1)']],errs=[];
  for(const [k,name,col] of [['ffv1','FFV1','var(--s2)'],['x264','x264 lossless','var(--s3)']]){const c=r[k];if(!c)continue;
-  if(c.bytes)rows.push([name,c.bytes,c.encode_s,col]);else if(c.error)errs.push(`${name}: ${c.error}`)}
+  if(c.bytes)rows.push([name,c.bytes,c.encode_s,col]);else if(c.error)errs.push(esc(`${name}: ${c.error}`))}
  cmpChart(rows,l,p,errs);
- $('dl').href=`/files/${j.id}/out.lgf?dl=1`;$('play').href=`/player?src=${encodeURIComponent('/files/'+j.id+'/out.lgf')}&name=${encodeURIComponent(decodeURIComponent(j.name))}`;
+ $('dl').href=`/files/${j.id}/out.lgf?dl=1`;$('play').href=`/player?src=${encodeURIComponent('/files/'+j.id+'/out.lgf')}&name=${encodeURIComponent(dn(j.name))}`;
 }
 function cmpChart(rows,l,p,errs){
  const W=$('cmp').clientWidth||700,L=130,R=150,rh=30,H=rows.length*rh+40,mx=Math.max(...rows.map(r=>r[1]))*1.05;
@@ -123,8 +126,8 @@ async function loadJobs(){
  const js=await (await fetch('/api/jobs')).json();if(!js.length)return;
  $('jobs').classList.remove('muted');
  $('jobs').innerHTML='<table><tr><th>file</th><th>size</th><th>stored as</th><th>state</th><th>.lgf</th><th>ratio</th><th></th></tr>'+js.map(j=>{const l=(j.results||{}).lgf;
-  return `<tr><td>${decodeURIComponent(j.name)}</td><td>${j.probe.width}×${j.probe.height}</td><td>${l?(l.pix_fmt||'rgb24')+(l.lossless===false?' (not lossless)':''):''}</td><td>${j.state}</td><td>${l?MB(l.lgf_bytes):''}</td><td>${l?l.ratio.toFixed(2)+'×':''}</td>`+
-  `<td>${l?`<a href="/player?src=${encodeURIComponent('/files/'+j.id+'/out.lgf')}&name=${encodeURIComponent(decodeURIComponent(j.name))}">play</a> · <a href="/files/${j.id}/out.lgf?dl=1">download</a>`:`<a href="#" onclick="pick('${j.id}');return false">open</a>`}</td></tr>`}).join('')+'</table>';
+  return `<tr><td>${esc(dn(j.name))}</td><td>${j.probe.width}×${j.probe.height}</td><td>${l?(l.pix_fmt||'rgb24')+(l.lossless===false?' (not lossless)':''):''}</td><td>${j.state}</td><td>${l?MB(l.lgf_bytes):''}</td><td>${l?l.ratio.toFixed(2)+'×':''}</td>`+
+  `<td>${l?`<a href="/player?src=${encodeURIComponent('/files/'+j.id+'/out.lgf')}&name=${encodeURIComponent(dn(j.name))}">play</a> · <a href="/files/${j.id}/out.lgf?dl=1">download</a>`:`<a href="#" onclick="pick('${j.id}');return false">open</a>`}</td></tr>`}).join('')+'</table>';
 }
 async function pick(id){const j=await (await fetch('/api/job/'+id)).json();showSource(j);if(j.results&&j.results.lgf)showResults(j)}
 loadJobs();

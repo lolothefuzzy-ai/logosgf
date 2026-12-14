@@ -45,7 +45,13 @@ about a third less encode time).
 
     cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build
 
-Windows: clang-cl or MSVC (the CMake file adds /arch:AVX2).
+Windows: clang-cl or MSVC (the CMake file adds /arch:AVX2), or MinGW-w64. Slice threads need pthreads: MinGW-w64
+with winpthreads has them; an MSVC build without pthreads decodes on one thread (same output). The Windows code paths
+of the `lgf` CLI (child processes without a shell, binary stdout) build cleanly with MinGW `-Werror`; they have not
+yet been run on Windows (spec §85).
+
+`ctest` runs the unit tests and, where Python 3 and ffmpeg are found, the app end to end (`web/tests/test_app.py`).
+Try the codec on your own videos: `python3 web/server.py --open` ([web/README.md](web/README.md)).
 
     ffmpeg -i clip.mkv -frames:v 120 -f rawvideo -pix_fmt rgb24 clip.rgb
     build/lp_bench clip.rgb 1920 1080

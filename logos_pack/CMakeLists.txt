@@ -64,3 +64,12 @@ add_executable(test_lowpair4 tests/test_lowpair4.c)
 target_link_libraries(test_lowpair4 PRIVATE logos_pack)
 lp_opts(test_lowpair4)
 add_test(NAME lowpair4 COMMAND test_lowpair4)
+
+# app end to end (web/tests/test_app.py): server, CLI, WebAssembly decoder and, where node's playwright is installed,
+# the test window and player in Chromium. Added only where Python 3 and ffmpeg are found.
+find_package(Python3 COMPONENTS Interpreter)
+find_program(LOGOS_FFMPEG ffmpeg)
+if(Python3_Interpreter_FOUND AND LOGOS_FFMPEG)
+    add_test(NAME app_end_to_end COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/web/tests/test_app.py --lgf $<TARGET_FILE:lgf>)
+    set_tests_properties(app_end_to_end PROPERTIES TIMEOUT 1200 LABELS app)
+endif()

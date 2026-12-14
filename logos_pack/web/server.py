@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """LOGOS test window and player: local web app (Python standard library + ffmpeg + the lgf CLI).
 
-    python3 web/server.py [--port 8765] [--host 127.0.0.1] [--lgf build/lgf] [--work web/work] [--threads N]
+    python3 web/server.py [--open] [--port 8765] [--host 127.0.0.1] [--lgf build/lgf] [--work web/work] [--threads N]
 
-Then open http://127.0.0.1:8765/ (test window) or /player (streaming player).
+Then open http://127.0.0.1:8765/ (test window) or /player (streaming player); --open does it for you. Without a built
+lgf CLI the server builds it first (CMake), so a fresh checkout starts with this one command.
 Jobs: upload -> probe (ffprobe, and `lgf probe` for what LOGOS will store: native layout, lossless or not) -> encode to .lgf
 (live progress) -> verify + decode timing (one threaded pass) -> optional FFV1 / x264-lossless comparison on exactly the
 samples LOGOS stored (decoded from the .lgf, in its native pixel format). Files are served with HTTP Range support, so the player streams and seeks them.
 """
-import argparse, json, mimetypes, os, re, shutil, subprocess, threading, time, uuid
+import argparse, json, mimetypes, os, re, shutil, subprocess, sys, threading, time, uuid, webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote, unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+LGF_PATHS = ("build/lgf", "build/lgf.exe", "build/Release/lgf.exe", "build/RelWithDebInfo/lgf.exe", "build/Debug/lgf.exe")
 ap = argparse.ArgumentParser()
 ap.add_argument("--port", type=int, default=8765)
 ap.add_argument("--host", default="127.0.0.1")
-ap.add_argument("--lgf", default=os.path.join(HERE, "..", "build", "lgf"))
+ap.add_argument("--lgf", help="the lgf CLI (default: found under build/, built with CMake if missing)")
+ap.add_argument("--open", action="store_true", help="open the test window in the default browser")
 ap.add_argument("--work", default=os.path.join(HERE, "work"))
 ap.add_argument("--max-upload-gb", type=float, default=8)
 ap.add_argument("--threads", type=int, default=min(4, os.cpu_count() or 1), help="decoder slice threads for verify / timing")
@@ -218,8 +222,9 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(end - start + 1))
         if code == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        if download_name:
-            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+        if download_name:   # RFC 6266: an ASCII fallback plus the UTF-8 name
+            ascii_name = re.sub(r'[^A-Za-z0-9 ._()\[\]-]', "_", download_name)
+            self.send_header("Content-Disposition", f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(download_name, safe='')}")
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         if self.command == "HEAD":
@@ -264,7 +269,7 @@ class H(BaseHTTPRequestHandler):
         m = re.match(r"^/files/([0-9a-f]{12})/out\.lgf$", p)
         if m and m.group(1) in JOBS:
             j = JOBS[m.group(1)]
-            dl = os.path.splitext(j.get("name") or "video")[0] + ".lgf" if "dl" in parse_qs(u.query) else None
+            dl = os.path.splitext(unquote(j.get("name") or "video"))[0] + ".lgf" if "dl" in parse_qs(u.query) else None
             return self.send_file(os.path.join(jdir(m.group(1)), "out.lgf"), dl)
         self.send_json({"error": "not found"}, 404)
 
@@ -295,8 +300,11 @@ class H(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
             if n <= 0 or n > A.max_upload_gb * (1 << 30):
                 return self.send_json({"error": "empty or too large upload"}, 413)
-            name = os.path.basename(self.headers.get("X-Filename") or "video")[:200]
-            ext = os.path.splitext(name)[1].lower()
+            # the page sends the name URI-encoded; stored the same way (one canonical encoding, any length cut
+            # before encoding, so the page can always decode it)
+            raw = os.path.basename(unquote(self.headers.get("X-Filename") or "").replace("\\", "/"))[:120] or "video"
+            name = quote(raw, safe=" ()[]-_.,'!~")
+            ext = os.path.splitext(raw)[1].lower()
             if not re.match(r"^\.[a-z0-9]{1,8}$", ext):
                 ext = ".bin"
             jid = uuid.uuid4().hex[:12]
@@ -342,12 +350,45 @@ class H(BaseHTTPRequestHandler):
         self.send_json({"error": "not found"}, 404)
 
 
+def find_or_build_lgf():
+    if A.lgf:
+        if not os.path.exists(A.lgf):
+            raise SystemExit(f"lgf CLI not found at {A.lgf}")
+        return A.lgf
+    for c in LGF_PATHS:
+        if os.path.exists(os.path.join(ROOT, c)):
+            return os.path.join(ROOT, c)
+    if not shutil.which("cmake"):
+        raise SystemExit("lgf CLI not built and cmake not found: install CMake and a C compiler, then rerun "
+                         "(or build it yourself: cmake -S . -B build && cmake --build build --config Release)")
+    print("lgf CLI not built yet: building it with CMake (once)...", flush=True)
+    b = os.path.join(ROOT, "build")
+    for cmd in (["cmake", "-S", ROOT, "-B", b, "-DCMAKE_BUILD_TYPE=Release"],
+                ["cmake", "--build", b, "--config", "Release", "--target", "lgf"]):
+        if subprocess.run(cmd).returncode != 0:
+            raise SystemExit("build failed: " + " ".join(cmd))
+    for c in LGF_PATHS:
+        if os.path.exists(os.path.join(ROOT, c)):
+            return os.path.join(ROOT, c)
+    raise SystemExit("build finished but no lgf executable was found under build/")
+
+
 if __name__ == "__main__":
+    if sys.version_info < (3, 8):
+        raise SystemExit("Python 3.8 or newer is needed")
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-        raise SystemExit("ffmpeg and ffprobe must be on PATH")
-    if not os.path.exists(A.lgf):
-        raise SystemExit(f"lgf CLI not found at {A.lgf} (build it: cmake -S . -B build && cmake --build build)")
+        raise SystemExit("ffmpeg and ffprobe must be on PATH (https://ffmpeg.org/download.html)")
+    A.lgf = find_or_build_lgf()
     load_jobs()
-    srv = ThreadingHTTPServer((A.host, A.port), H)
-    print(f"LOGOS app on http://{A.host}:{A.port}/  (player: /player)", flush=True)
-    srv.serve_forever()
+    try:
+        srv = ThreadingHTTPServer((A.host, A.port), H)
+    except OSError as e:
+        raise SystemExit(f"cannot listen on {A.host}:{A.port} ({e.strerror}); another copy may be running: try --port")
+    url = f"http://{A.host if A.host not in ('0.0.0.0', '::') else '127.0.0.1'}:{A.port}/"
+    print(f"LOGOS app on {url}  (player: {url}player)  Ctrl+C stops it", flush=True)
+    if A.open:
+        threading.Timer(0.5, webbrowser.open, args=(url,)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("stopped")

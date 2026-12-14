@@ -3244,3 +3244,69 @@ encoder, not analysis code.
 Check before the push: encoded bytes and decoded output identical before and after on 8 clips (sc, mc3, csgo, bbb,
 ducks 8-bit; smithy, nocturne, sparkselevator 10-bit; 20 frames, 1 and 4 threads); gcc and clang `-Wall -Wextra
 -Werror` clean; ctest 3/3; full hard-test suite (sanitizers, fuzz, TSan, thread and compiler identity) rerun.
+
+## 85. The test app made usable and tested end to end; long runs; Windows paths of the CLI
+
+**One-command start.** `python3 web/server.py --open` (from `logos_pack/`) finds the `lgf` CLI under `build/` (any
+CMake generator: `lgf`, `lgf.exe`, `Release/lgf.exe`), builds it with CMake when missing, starts the server and opens
+the test window. A taken port gives a one-line message instead of a traceback. Checked from a checkout with no
+`build/` folder.
+
+**Bugs found by the new end-to-end test, fixed.**
+- File names with markup ran as HTML in the job list (`innerHTML` with the decoded name): a file named
+  `<img src=x onerror=…>.mp4` executed script in the test window. Names and tool messages (ffmpeg errors) are now
+  escaped wherever they enter HTML.
+- Long non-ASCII names broke the job list. The page cut the URI-encoded name at 200 characters, which can split a
+  `%XX` escape; `decodeURIComponent` then threw and the whole list failed to render. The page now cuts the name
+  before encoding (whole characters), the server stores one canonical encoding, and decoding cannot throw.
+- Download names came out percent-encoded (`vid%C3%A9o.lgf`). Now RFC 6266: an ASCII fallback plus
+  `filename*=UTF-8''…`.
+All three were reproduced against the old code by the test first (3 FAIL), then fixed (38 PASS).
+
+**End-to-end test** (`web/tests/test_app.py`, also `ctest -L app`; 38 checks, about 20 s). Generates its inputs with
+ffmpeg (H.264 4:2:0, RGB, 10-bit 4:2:0, 12-bit, gray, a PNG still, a non-video file, a hostile name) and runs its own
+server. Server: pages, COOP/COEP, wasm MIME type, no path escape, upload and probe, encode + verify per format,
+12-bit refusal and the 8-bit option, FFV1 / x264 comparison, Range requests (header, suffix), download (re-verified
+against the source), job events, concurrent encode refused (409), jobs kept across a restart, delete. node: the
+WebAssembly decoder against the native one, every frame of 8-bit YUV, RGB, gray and 10-bit (rounded to 8 as the
+player shows it). Chromium (node playwright): the test window driven as a user, the player playing the job to the
+end (60 frames, WebGL, 4 decoder threads, 0 stalls), seeks compared pixel for pixel with the native decoder in
+WebGL, the 2D canvas and one-thread mode, a damaged file resuming at the next keyframe, the hostile name shown as
+text. Optional parts are SKIP where node or playwright are missing.
+
+**Long runs (PREFLIGHT C4).** The `.lgf` container has had keyframes since P1 (`--key auto`: byte-budgeted, 1–10 s
+apart; the decoder resets at each one), so a damaged frame costs at most the rest of its segment; the open part was
+length. `docs/bench/scripts/long_run.py` + `long_check.js`, `results/long_runs.jsonl`, 4 threads:
+
+| input | frames | encode fps | encode memory | verify | decode fps | decoder memory | keyframes | WebAssembly: all frames / seeks / damage |
+|---|---|---|---|---|---|---|---|---|
+| real camera 720p50 4:2:0, 4 sequences joined (Xiph park_joy, old_town_cross, ducks_take_off, in_to_tree) | 2000 | 10.3 | 258.5 MiB, flat | exact | 82.4 | 187.4 MiB, flat | 40, 1.0 s apart, 2.4% of bytes | identical / 40 identical / 3 detected, resumed identical |
+| synthetic 720p60 4:2:0 (testsrc2 through H.264) | 3600 | 30.7 | 168.9 MiB, flat | exact | 348.8 | 105.5 MiB, flat | 60, 1.0 s apart, 2.2% | identical / 60 identical / 3 detected, resumed identical |
+| synthetic 360p30 10-bit 4:2:0 with noise | 1200 | 20.2 | 68.9 MiB, flat | exact | 181.9 | 56.6 MiB, flat | 40, 1.0 s apart, 3.6% | (10-bit: compared in the app test) |
+
+Memory is sampled every 0.2 s: it reaches its level within the first keyframe interval and stays there (25 / 50 /
+75 % / end identical), so no state grows with length. The WebAssembly heap peaks at about 306 MiB at 720p (the tile
+store and panel). Damage: 16 bit flips in each of 3 frames between keyframes; each is caught by its CRC, the frames
+up to the next keyframe are skipped (147 and 177 frames, at most 1 s each) and every later picture is identical to
+the native decode of the intact file. On these inputs `--key auto` always lands at the 1 s floor: keyframes are cheap
+on camera and on synthetic content (2–4% of the bytes), so the 10× budget is reached within a second.
+
+**Windows paths of the CLI.** Read for the first time against a Windows toolchain (MinGW-w64 13, `-Werror`), three
+defects, all in `tools/lgf.c`, none in the codec:
+- ffmpeg / ffprobe were started through `_popen`, i.e. `cmd.exe /c`. A command line with more than two quotes loses
+  its first and last quote there, so `"ffprobe" "-v" … "path"` breaks; cmd also expands `%VAR%` inside quotes. Now
+  `CreateProcess` with a pipe and no shell; each argument is quoted by the C runtime's rules (backslashes before a
+  quote doubled, quotes escaped). Round trip checked on Linux: the quoting function's output parsed back by the
+  runtime's argv rules gives the original arguments for 2002 argument lists (random strings of backslashes, quotes,
+  spaces, tabs, `%`, `&`, `^`, empty arguments): 0 mismatches.
+- `-` as output (raw frames or an `.lgf` on stdout, which the test app pipes into FFV1 / x264) was in text mode:
+  every 0x0A byte would gain a 0x0D. stdin and stdout are now binary.
+- `timespec_get` is missing from MinGW's default runtime; the clock is now `QueryPerformanceCounter` on Windows and
+  `CLOCK_MONOTONIC` elsewhere.
+The CLI and the three unit tests now build with MinGW `-Werror`. They have not been run on Windows: Wine aborts at
+start in this container (glibc `free(): invalid pointer` before any Windows code runs, also for a hello-world). A run
+of `web/tests/test_app.py` on a Windows machine is the remaining check.
+
+Not done in this step, with reasons: C12 (planar encoder speed) changes encoder decisions and needs the full size
+matrix again; 5.3 (batch path) is a decision between making it reachable and removing it (AUDIT_V1 5.3); E3 (freeze)
+waits for both.

@@ -34,16 +34,22 @@
 #ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+#else
+#define WIN32_LEAN_AND_MEAN
+#include <fcntl.h>
+#include <io.h>
+#include <stdint.h>
+#include <windows.h>
+static double now(void) { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (double)c.QuadPart / (double)f.QuadPart; }
 #endif
-
-static double now(void) { struct timespec t; timespec_get(&t, TIME_UTC); return t.tv_sec + t.tv_nsec * 1e-9; }
 static void die(const char *m) { fprintf(stderr, "lgf: %s\n", m); exit(1); }
 
 /* ---- child processes (ffmpeg / ffprobe) without a shell: paths are passed as argv, never interpreted ---- */
-typedef struct { FILE *f; long pid; } child;
+typedef struct { FILE *f; long pid; void *proc; } child;
 #ifndef _WIN32
 static child spawn(char *const argv[], int child_writes) { /* child_writes: we read its stdout; else we write its stdin */
-    int p[2]; child c = {NULL, -1};
+    int p[2]; child c = {NULL, -1, NULL};
     if (pipe(p)) return c;
     pid_t pid = fork();
     if (pid < 0) { close(p[0]); close(p[1]); return c; }
@@ -59,13 +65,56 @@ static child spawn(char *const argv[], int child_writes) { /* child_writes: we r
 }
 static int reap(child *c) { int st = 0; if (c->f) fclose(c->f); c->f = NULL; if (c->pid > 0) waitpid((pid_t)c->pid, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : 1; }
 #else
-static child spawn(char *const argv[], int child_writes) { /* Windows: quoted command line through _popen */
-    char cmd[8192] = ""; child c = {NULL, -1};
-    for (int i = 0; argv[i]; i++) { strncat(cmd, "\"", sizeof cmd - strlen(cmd) - 1); strncat(cmd, argv[i], sizeof cmd - strlen(cmd) - 1); strncat(cmd, "\" ", sizeof cmd - strlen(cmd) - 1); }
-    c.f = _popen(cmd, child_writes ? "rb" : "wb");
+/* Windows: CreateProcess with a pipe and no shell (cmd.exe, which _popen uses, strips quotes and expands %VAR%).
+ * Each argument is quoted so that the child's command-line parser (CommandLineToArgvW / the C runtime) gets it back
+ * unchanged: backslashes before a quote are doubled, a quote is escaped. */
+static int quote_arg(char *cmd, size_t cap, size_t *n, const char *a) {
+    if (*n + 2 >= cap) return 0;
+    cmd[(*n)++] = '"';
+    for (;; a++) {
+        size_t bs = 0;
+        while (*a == '\\') { bs++; a++; }
+        const size_t rep = !*a ? 2 * bs : *a == '"' ? 2 * bs + 1 : bs;   /* before the closing quote / a quote: doubled */
+        if (*n + rep + 4 >= cap) return 0;
+        for (size_t i = 0; i < rep; i++) cmd[(*n)++] = '\\';
+        if (!*a) break;
+        cmd[(*n)++] = *a;
+    }
+    cmd[(*n)++] = '"'; cmd[(*n)++] = ' '; cmd[*n] = 0;
+    return 1;
+}
+static child spawn(char *const argv[], int child_writes) {
+    static char cmd[32768];
+    child c = {NULL, -1, NULL};
+    size_t n = 0;
+    for (int i = 0; argv[i]; i++) if (!quote_arg(cmd, sizeof cmd, &n, argv[i])) return c;
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE rd, wr;
+    if (!CreatePipe(&rd, &wr, &sa, 1 << 20)) return c;
+    HANDLE mine = child_writes ? rd : wr, theirs = child_writes ? wr : rd;
+    SetHandleInformation(mine, HANDLE_FLAG_INHERIT, 0);   /* the child gets only its own end */
+    STARTUPINFOA si; memset(&si, 0, sizeof si); si.cb = sizeof si; si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = child_writes ? GetStdHandle(STD_INPUT_HANDLE) : theirs;
+    si.hStdOutput = child_writes ? theirs : GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi;
+    const BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    CloseHandle(theirs);
+    if (!ok) { CloseHandle(mine); return c; }
+    CloseHandle(pi.hThread);
+    const int fd = _open_osfhandle((intptr_t)mine, (child_writes ? _O_RDONLY : _O_WRONLY) | _O_BINARY);
+    if (fd < 0) { CloseHandle(mine); TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess); return c; }
+    c.f = _fdopen(fd, child_writes ? "rb" : "wb");
+    c.proc = pi.hProcess;
     return c;
 }
-static int reap(child *c) { int r = c->f ? _pclose(c->f) : 1; c->f = NULL; return r; }
+static int reap(child *c) {
+    DWORD code = 1;
+    if (c->f) fclose(c->f);
+    c->f = NULL;
+    if (c->proc) { WaitForSingleObject(c->proc, INFINITE); GetExitCodeProcess(c->proc, &code); CloseHandle(c->proc); c->proc = NULL; }
+    return (int)code;
+}
 #endif
 
 static int ends_with(const char *s, const char *e) { size_t a = strlen(s), b = strlen(e); return a >= b && !strcmp(s + a - b, e); }
@@ -290,7 +339,7 @@ static int cmd_encode(int argc, char **argv) {
     lgf_codec *c = lgf_codec_create(&hd, &cfg);
     if (!c) die("encoder create failed (size or memory)");
 
-    child src = {NULL, -1};
+    child src = {NULL, -1, NULL};
     const int wide = !raw && (hd.flags & LGF_F_TRUNCATED);
     FILE *fi = raw ? fopen(in, "rb") : (src = ffmpeg_reader(in, limit, wide ? wide_fmt(rt->req) : rt->req)).f;
     if (!fi) die("cannot open input");
@@ -365,7 +414,7 @@ static int cmd_decode(int argc, char **argv) {
     if (!rd) die("not an .lgf file (bad header)");
     const char *out = argv[1], *nf = opt(argc, argv, "--frames");
     const long limit = nf ? atol(nf) : 0;
-    child sink = {NULL, -1}; FILE *fo;
+    child sink = {NULL, -1, NULL}; FILE *fo;
     if (!strcmp(out, "-")) fo = stdout;
     else if (ends_with(out, ".rgb") || ends_with(out, ".yuv") || ends_with(out, ".raw")) {
         if (ends_with(out, ".rgb") && h.layout != LGF_RGB) die("the file is stored as YUV / gray: write .yuv or .raw (lgf info shows the pixel format), or an ffmpeg output");
@@ -450,7 +499,7 @@ static int cmd_verify(int argc, char **argv) {
     lgf_header h; lgf_reader *rd = lgf_open_read(fi, &h);
     if (!rd) die("not an .lgf file (bad header)");
     const char *src = argv[1]; const int raw = ends_with(src, ".rgb") || ends_with(src, ".yuv") || ends_with(src, ".raw");
-    child sc = {NULL, -1};
+    child sc = {NULL, -1, NULL};
     const int wide = !raw && (h.flags & LGF_F_TRUNCATED);   /* compare with the top 8 bits, read as at encode time */
     const char *req = lgf_pix_fmt(&h);
     FILE *fs = raw ? fopen(src, "rb") : (sc = ffmpeg_reader(src, (long)h.frames, wide ? wide_fmt(req) : req)).f; /* only the frames the file holds */
@@ -510,6 +559,10 @@ static int cmd_probe(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);   /* "-" = raw frames or an .lgf on stdout: no newline translation */
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
     if (argc < 2) { fprintf(stderr, "usage: lgf encode|decode|info|verify|probe ...\n"); return 1; }
     if (!strcmp(argv[1], "encode")) return cmd_encode(argc - 2, argv + 2);
     if (!strcmp(argv[1], "decode")) return cmd_decode(argc - 2, argv + 2);

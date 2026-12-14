@@ -21,14 +21,38 @@ A local web app for trying LOGOS on your own videos.
 
 ## Run
 
+From `logos_pack/`:
+
 ```bash
-cmake -S . -B build && cmake --build build      # builds the lgf CLI the server calls
-python3 web/server.py                           # http://127.0.0.1:8765/
+python3 web/server.py --open
 ```
 
-Needs Python 3.8+ (standard library only) and ffmpeg / ffprobe on PATH. Uploads and outputs go to `web/work/`
-(`--work DIR` to move them). The server listens on 127.0.0.1 only unless `--host` says otherwise. `--threads N`:
-decoder threads for the verify pass (default: up to 4).
+That is the whole start: on the first run it builds the `lgf` CLI with CMake (`build/`, any generator: `lgf`,
+`lgf.exe` or `Release/lgf.exe` are found), starts the server on http://127.0.0.1:8765/ and opens it in the default
+browser. Ctrl+C stops it. Windows: `py web\server.py --open`.
+
+Needs Python 3.8+ (standard library only), ffmpeg / ffprobe on PATH, and for the first run CMake and a C compiler
+(gcc, clang, or MSVC / clang-cl on Windows). Uploads and outputs go to `web/work/` (`--work DIR` to move them) and
+are listed again after a restart. The server listens on 127.0.0.1 only unless `--host` says otherwise. `--port N` if
+8765 is taken; `--threads N`: decoder threads for the verify pass (default: up to 4); `--lgf PATH`: a CLI built
+elsewhere.
+
+## Test
+
+```bash
+python3 web/tests/test_app.py          # or: ctest --test-dir build -L app
+```
+
+Generates its own inputs with ffmpeg (H.264 4:2:0, RGB, 10-bit, 12-bit, gray, a still image, a non-video file, a
+hostile file name), starts a server on a free port with a temporary work folder, and checks: every page and route
+(cross-origin isolation headers, wasm MIME type, no path escape), upload and probe, encode + verify for each format,
+the 12-bit refusal and the 8-bit option, FFV1 / x264 comparison, HTTP Range requests and download (the downloaded
+file verifies against the source), job events, a second encode refused while one runs, jobs kept across a restart,
+delete. With node: the WebAssembly decoder against the native decoder, frame by frame. With node's `playwright`
+package and its Chromium: the test window driven as a user (choose file, encode, result), the player playing the
+job to the end, seeks compared pixel for pixel with the native decoder (WebGL, 2D canvas, one thread), a damaged
+file resuming at the next keyframe, and the job list showing a file name with markup as plain text. Missing optional
+tools are reported as SKIP. About 20 s; exit code 0 when everything passes.
 
 The browser decoder is prebuilt in two variants with the same output: `static/lgfdec.{js,wasm}` (one thread, any
 page) and `static/lgfdec_mt.{js,wasm}` (pthreads). The threaded one needs SharedArrayBuffer, which browsers give only
